@@ -534,42 +534,63 @@ export function buildMalagasyTaxibe(
   const zFront = bodyL * 0.5;
   const zRear = -bodyL * 0.5;
 
-  const whiteBodyMat = new THREE.MeshStandardMaterial({
+  // Peinture auto avec clearcoat : donne l'aspect vernis humide typique d'une carrosserie
+  // laquée. Le clearcoat capture les reflets anisotropes de l'env map PMREM.
+  const whiteBodyMat = new THREE.MeshPhysicalMaterial({
     color: 0xf4f2ec,
-    roughness: 0.36,
-    metalness: 0.08
+    roughness: 0.48,
+    metalness: 0.0,
+    clearcoat: 1.0,
+    clearcoatRoughness: 0.08,
+    envMapIntensity: 1.1
   });
-  const skyBlueMat = new THREE.MeshStandardMaterial({
+  const skyBlueMat = new THREE.MeshPhysicalMaterial({
     color: 0x1d7ec2,
-    roughness: 0.4,
-    metalness: 0.1
-  });
-  const yellowStripeMat = new THREE.MeshStandardMaterial({
-    color: 0xeab308,
     roughness: 0.42,
-    metalness: 0.08
+    metalness: 0.0,
+    clearcoat: 1.0,
+    clearcoatRoughness: 0.1,
+    envMapIntensity: 1.1
   });
-  const redStripeMat = new THREE.MeshStandardMaterial({
+  const yellowStripeMat = new THREE.MeshPhysicalMaterial({
+    color: 0xeab308,
+    roughness: 0.45,
+    metalness: 0.0,
+    clearcoat: 0.8,
+    clearcoatRoughness: 0.15,
+    envMapIntensity: 1.0
+  });
+  const redStripeMat = new THREE.MeshPhysicalMaterial({
     color: 0xdc2626,
-    roughness: 0.42
+    roughness: 0.45,
+    clearcoat: 0.8,
+    clearcoatRoughness: 0.15,
+    envMapIntensity: 1.0
   });
   const trimMat = new THREE.MeshStandardMaterial({
     color: 0x18181b,
-    roughness: 0.78,
-    metalness: 0.18
+    roughness: 0.75,
+    metalness: 0.2,
+    envMapIntensity: 0.6
   });
+  // Chrome : haute métallicité, faible rugosité, reflets nets de l'env map
   const chromeMat = new THREE.MeshStandardMaterial({
     color: 0xf1f5f9,
-    roughness: 0.16,
-    metalness: 0.92
+    roughness: 0.13,
+    metalness: 1.0,
+    envMapIntensity: 1.3
   });
+  // Verre réaliste : transmission + IOR + rugosité très faible → vitres croustillantes
   const glassMat = new THREE.MeshPhysicalMaterial({
     color: 0x0f172a,
-    roughness: 0.08,
-    metalness: 0.1,
-    transmission: 0.46,
+    roughness: 0.05,
+    metalness: 0.0,
+    transmission: 0.78,
     transparent: true,
-    opacity: 0.62
+    opacity: 0.6,
+    ior: 1.45,
+    thickness: 0.3,
+    envMapIntensity: 1.2
   });
   const interiorMat = new THREE.MeshStandardMaterial({ color: 0x1f1a17, roughness: 0.92 });
   const seatMat = new THREE.MeshStandardMaterial({ color: 0x7c2d12, roughness: 0.82 });

@@ -42,6 +42,19 @@ Accède au jeu sur :
 | **Déploiement permanent GitHub Pages** | `git push` sur `main` → le workflow déploie automatiquement sur `https://<user>.github.io/Taxibe/` |
 | **Déploiement permanent drag-and-drop** | `npm run build` puis dépose `dist/index.html` sur [Netlify Drop](https://app.netlify.com/drop), Vercel, Cloudflare Pages, etc. |
 
+## Carte réelle de Tana (bêta)
+
+Bouton **« Carte réelle de Tana »** dans le menu : conduite libre dans le vrai Centre-ville (Analakely · Anosy · Mahamasina), sur environ 2 × 2,3 km. On y trouve les rues, les bâtiments, le lac Anosy, les parcs et la voie ferrée issus d'OpenStreetMap, plus le relief réel (SRTM 30 m).
+
+- **Commandes :** ZQSD/WASD ou flèches pour conduire, `Maj`/`X` pour le frein à main, `R` pour revenir sur la route, `M` pour la carte (un clic dessus y téléporte le bus), `C` pour la caméra, `H` pour le klaxon.
+- **Google Maps :** les liens « Google Maps » et « Street View » du HUD ouvrent la position exacte du bus, pour comparer. Les données de la carte elles-mêmes viennent d'OpenStreetMap, car les conditions de Google Maps interdisent d'en extraire les données.
+- **Régénérer un secteur :** `node scripts/fetch-osm-sector.mjs centre-ville` réécrit `src/data/sectors/centre-ville.json`. Les réponses brutes des API sont mises en cache dans `node_modules/.cache/taxibe-sectors/` ; ajoutez `--refresh` pour retélécharger.
+- **Ajouter un secteur :**
+  1. Ajoutez une entrée (bbox + point de départ) dans `SECTORS` de `scripts/fetch-osm-sector.mjs` et lancez le script.
+  2. Déclarez le secteur dans `src/engine/realMap/sectors.ts`.
+- **Limites v1 :** tunnels fermés (Ambohidahy, Ambanidia), pas encore de trafic ni de passagers. La hauteur des bâtiments est estimée quand OSM ne la donne pas.
+- **Attribution :** © contributeurs OpenStreetMap (ODbL) ; relief SRTM (NASA) via OpenTopoData.
+
 ## Déployer sur GitHub Pages (automatique au push)
 
 Le fichier `.github/workflows/deploy.yml` déploie ton site dès que tu pousses sur `main`.

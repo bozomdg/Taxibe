@@ -42,6 +42,8 @@ import {
   MultiplayerInGamePanel,
   loadInitialName
 } from './components/MultiplayerMenu';
+import { GraphicsSettings } from './components/GraphicsSettings';
+import { RealMapView } from './components/RealMapView';
 import { peerClient } from './net/peerClient';
 import { useSession } from './net/useSession';
 import type { PlayerSnapshot } from './net/protocol';
@@ -63,6 +65,14 @@ export function App() {
 
   // Modal garage
   const [isGarageOpen, setIsGarageOpen] = useState<boolean>(false);
+
+  // Mode « Carte réelle » (conduite libre sur un secteur OpenStreetMap)
+  const [isRealMapOpen, setIsRealMapOpen] = useState<boolean>(false);
+
+  // Clé de remontage du canvas 3D : incrémentée à chaque changement de profil
+  // graphique pour forcer la reconstruction du renderer avec les nouveaux
+  // paramètres (DPR, shadow map, antialias, env map).
+  const [canvasKey, setCanvasKey] = useState<number>(0);
 
   // Horn trigger counter
   const [hornTrigger, setHornTrigger] = useState<number>(0);
@@ -195,10 +205,25 @@ export function App() {
   );
   const selectedRouteFrame = getRouteFrame(selectedLine.id);
 
+  if (isRealMapOpen) {
+    return (
+      <RealMapView
+        vehicle={selectedVehicle}
+        line={selectedLine}
+        timeOfDay={timeOfDay}
+        onExit={() => {
+          setIsRealMapOpen(false);
+          setIsMenuOpen(true);
+        }}
+      />
+    );
+  }
+
   return (
     <div className="relative w-screen h-screen overflow-hidden bg-[#1C1613] select-none">
       {/* 100vw x 100vh 3D WebGL Madagascar Viewport */}
       <TaxibeCanvas3D
+        key={canvasKey}
         line={selectedLine}
         vehicle={selectedVehicle}
         cameraMode={cameraMode}
@@ -213,6 +238,8 @@ export function App() {
         remoteHornPulse={isMultiplayer ? remoteHornPulse : null}
         onLocalSnapshot={isMultiplayer ? handleLocalSnapshot : undefined}
       />
+
+      <GraphicsSettings onTierChange={() => setCanvasKey((k) => k + 1)} />
 
       <GpsTracker fallbackCoordinates={selectedLine.stops[0]?.gpsCoords ?? '-18.9146,47.5300'} />
 
@@ -728,6 +755,12 @@ export function App() {
           setSelectedLine(line);
           setSelectedVehicle(vehicle);
           setIsMenuOpen(false);
+        }}
+        onPlayRealMap={(vehicle) => {
+          setSelectedVehicle(vehicle);
+          if (session.role) peerClient.leave();
+          setIsMenuOpen(false);
+          setIsRealMapOpen(true);
         }}
         initialName={playerName}
         onNameChange={setPlayerName}

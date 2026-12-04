@@ -2,7 +2,6 @@ import React, { useEffect, useRef } from 'react';
 import * as THREE from 'three';
 import { TaxibeLine, TaxibeVehicleSpec } from '../data/madagascarData';
 import { soundEngine } from '../utils/soundEffects';
-import { createSkyDome } from '../engine/proceduralTextures';
 import {
   buildMalagasyTaxibe,
   buildMalagasyTrafficVehicle
@@ -20,6 +19,10 @@ import { buildTanaCity } from '../engine/tanaCity';
 import { shapeRoad, clearRoadsideObjects, buildRoadOverhaul } from '../engine/roadOverhaul';
 import { buildGhostTaxibe, GhostTaxibeRig, shortestAngle } from '../engine/ghostTaxibe';
 import type { PlayerSnapshot } from '../net/protocol';
+import { readGraphicsQuality } from '../engine/graphicsQuality';
+import { Atmosphere, createAtmosphereSettings, sunDirection } from '../engine/render/atmosphere';
+import { PostPipeline } from '../engine/render/postPipeline';
+import { enhanceSurfaces } from '../engine/render/surfaceDetail';
 
 export type CameraMode = 'chase' | 'cockpit' | 'drone';
 export type CockpitAction = 'beer' | 'toka' | 'cigarette';
@@ -186,12 +189,9 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
     const container = mountRef.current;
     if (!container) return;
 
-    // --- 1. SCENE, SKY DOME & RENDERER ---
+    // --- 1. SCENE, ATMOSPHERE & RENDERER ---
     const scene = new THREE.Scene();
     const isGolden = timeOfDay === 'golden';
-    const fogColor = new THREE.Color(isGolden ? line.skyHorizonHex : '#BFDBFE');
-    scene.background = fogColor;
-    scene.fog = new THREE.FogExp2(fogColor.getHex(), isGolden ? 0.0028 : 0.0024);
 
     const camera = new THREE.PerspectiveCamera(
       62,
@@ -200,62 +200,76 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
       650
     );
 
+    // --- Graphics quality profile (read once at mount) ---
+    const quality = readGraphicsQuality();
+    const dprCap = quality.tier === 'ultra' ? 2 : quality.tier === 'high' ? 1.75 : quality.tier === 'medium' ? 1.35 : 1;
+    const shadowMapSize = quality.tier === 'ultra' ? 4096 : quality.tier === 'high' ? 2048 : quality.tier === 'medium' ? 1024 : 512;
+    const shadowsOn = quality.tier !== 'low';
+    const shadowCamSide = quality.tier === 'ultra' ? 110 : quality.tier === 'high' ? 90 : 70;
+    camera.far = quality.drawDistance;
+    camera.updateProjectionMatrix();
+
+    // L'anticrénelage (MSAA ×4) est fait dans la PostPipeline, pas sur le canvas
     const renderer = new THREE.WebGLRenderer({
-      antialias: true,
-      powerPreference: 'high-performance'
+      antialias: false,
+      powerPreference: 'high-performance',
+      stencil: false
     });
     renderer.setSize(container.clientWidth, container.clientHeight);
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
-    renderer.shadowMap.enabled = true;
-    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-    renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = isGolden ? 1.12 : 1.05;
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, dprCap));
+    renderer.shadowMap.enabled = shadowsOn;
+    // Ombres PCF : douces depuis r182 (PCFSoftShadowMap n'est plus qu'un alias déprécié)
+    renderer.shadowMap.type = THREE.PCFShadowMap;
+    // CRITICAL: PBR correct output. Without this, all colors render dark/gamma-wrong in r152+.
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
     container.innerHTML = '';
     container.appendChild(renderer.domElement);
 
-    const skyDome = createSkyDome(line.skyTopHex, line.skyHorizonHex, isGolden);
-    scene.add(skyDome);
+    // Post-traitement HDR (AO, bloom, brume, ACES, étalonnage) ; null en « low » → rendu direct
+    const post = PostPipeline.create(renderer, scene, camera, { tier: quality.tier });
 
-    // --- 2. HIGHLAND LIGHTING & SUN ---
-    const ambientLight = new THREE.AmbientLight(
-      isGolden ? 0xffdfc4 : 0xf8fafc,
-      isGolden ? 0.7 : 0.9
-    );
+    // --- 2. HIGHLAND LIGHTING, SKY & SUN ---
+    // Soleil haut l'après-midi ; au couchant, bas et de trois-quarts face (ombres longues, contre-jour)
+    const sunDir = isGolden ? sunDirection(38, 13) : new THREE.Vector3(60, 90, -40).normalize();
+
+    // Plus de lumière ambiante uniforme : le remplissage vient du ciel (IBL) + rebond du sol
+    const ambientLight = new THREE.AmbientLight(0xffffff, 0);
     scene.add(ambientLight);
-
-    const hemiLight = new THREE.HemisphereLight(
-      isGolden ? 0xffedd5 : 0xdbeafe,
-      new THREE.Color(line.groundHex).getHex(),
-      0.75
-    );
+    const hemiLight = new THREE.HemisphereLight();
     scene.add(hemiLight);
 
-    const dirLight = new THREE.DirectionalLight(
-      isGolden ? 0xff9f5a : 0xfffbeb,
-      isGolden ? 2.1 : 1.75
-    );
-    dirLight.position.set(65, 95, -50);
-    dirLight.castShadow = true;
-    dirLight.shadow.mapSize.width = 2048;
-    dirLight.shadow.mapSize.height = 2048;
+    const dirLight = new THREE.DirectionalLight();
+    dirLight.position.copy(sunDir).multiplyScalar(150);
+    dirLight.castShadow = shadowsOn;
+    dirLight.shadow.mapSize.width = shadowMapSize;
+    dirLight.shadow.mapSize.height = shadowMapSize;
     dirLight.shadow.camera.near = 10;
-    dirLight.shadow.camera.far = 280;
-    dirLight.shadow.bias = -0.0005;
-    const d = 85;
+    dirLight.shadow.camera.far = 330;
+    dirLight.shadow.bias = -0.0004;
+    dirLight.shadow.normalBias = 0.03;
+    const d = shadowCamSide;
     dirLight.shadow.camera.left = -d;
     dirLight.shadow.camera.right = d;
     dirLight.shadow.camera.top = d;
     dirLight.shadow.camera.bottom = -d;
     scene.add(dirLight);
 
-    const sunMesh = new THREE.Mesh(
-      new THREE.SphereGeometry(20, 24, 24),
-      new THREE.MeshBasicMaterial({
-        color: isGolden ? 0xff7b38 : 0xfef08a,
-        fog: false
-      })
+    // Ciel physique + IBL généré depuis ce ciel + brume/étalonnage cohérents
+    const atmosphere = new Atmosphere(renderer, scene, {
+      tier: quality.tier,
+      sceneFog: !post,
+      exposureBoost: quality.postExposureBoost
+    });
+    atmosphere.apply(
+      createAtmosphereSettings(isGolden ? 'golden' : 'day', sunDir, {
+        groundHex: line.groundHex,
+        fogDensity: isGolden ? 0.0023 : 0.0022,
+        fogFalloff: 0.01
+      }),
+      { sun: dirLight, hemi: hemiLight, ambient: ambientLight }
     );
-    scene.add(sunMesh);
+    post?.setAtmosphere(atmosphere, quality.postExposureBoost);
+    const skyDome = atmosphere.sky;
 
     // --- 3. ROAD SPLINE QUERY FUNCTIONS ---
     const routeFrame = getRouteFrame(line.id);
@@ -291,6 +305,8 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
       isGolden,
       routeFrame ? { sectors: routeFrame.sectors, stopZ: routeFrame.stopZ } : undefined
     );
+    // Les nuages sont désormais dessinés (et éclairés) par le ciel de l'atmosphère
+    clouds.visible = false;
 
     if (routeFrame) {
       const city = buildTanaCity(scene, line, routeFrame, isGolden);
@@ -306,9 +322,13 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
     );
 
     // --- 5. BUILD DENSE, INTELLIGENT MALAGASY TRAFFIC ---
+    // Densité modulée par le profil graphique (Low divise par deux le trafic)
     const trafficCars: TrafficCar[] = [];
-    const densityBoost = Math.max(0.85, line.trafficDensity * 1.65);
-    const numTraffic = Math.max(24, Math.floor((routeLength / 2400) * 28 * densityBoost));
+    const densityBoost = Math.max(0.85, line.trafficDensity * 1.65) * quality.trafficDensity;
+    const numTraffic = Math.max(
+      quality.tier === 'low' ? 10 : 18,
+      Math.floor((routeLength / 2400) * 28 * densityBoost)
+    );
     const trafficTypes: TrafficCar['type'][] = ['2cv', 'brousse', '4l', 'brousse', '2cv'];
 
     for (let t = 0; t < numTraffic; t++) {
@@ -1418,9 +1438,19 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
           const camDist = 10.6;
           // Suivi de la pente de la route pour toujours voir au-dessus de la galerie et des vélos
           const slopeOffsetY = Math.sin(activeRoadPitch) * 3.2;
+          // Micro-vibrations : tangage à l'accélération/freinage, roulis au braquage,
+          // trépidations haute fréquence sur terre/pavés.
+          const speedFactor = Math.min(1, currentKmh / 55);
+          const surfaceBump = phys.surfaceType === 'laterite'
+            ? 0.09
+            : phys.surfaceType === 'cobble'
+              ? 0.055
+              : 0.018;
+          const vibY = Math.sin(now * 0.034) * surfaceBump * speedFactor;
+          const vibX = Math.cos(now * 0.028) * surfaceBump * speedFactor * 0.6;
           const camTargetPos = new THREE.Vector3(
-            pPos.x - Math.sin(followYaw) * camDist,
-            pPos.y + 4.75 + slopeOffsetY + phys.chassisHeave * 0.3,
+            pPos.x - Math.sin(followYaw) * camDist + vibX,
+            pPos.y + 4.75 + slopeOffsetY + phys.chassisHeave * 0.42 + vibY,
             pPos.z - Math.cos(followYaw) * camDist
           );
 
@@ -1436,6 +1466,9 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
             pPos.y + 2.15 - Math.sin(activeRoadPitch) * 12,
             pPos.z + Math.cos(followYaw) * 15
           );
+          // Roulis léger en virage (tiré du steerAngle), pitch dynamique sur freinage/accel
+          camera.rotation.z += -phys.steerAngle * 0.08 * speedFactor;
+          camera.rotation.x += phys.chassisPitch * 0.35;
         } else if (mode === 'cockpit') {
           // Positionnée au niveau des yeux du chauffeur (devant le mesh du conducteur)
           const driverEyeLocal = taxibe.driverEyeLocal.clone();
@@ -1480,10 +1513,9 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
 
         // Keep SkyDome, Sun & Shadow Frustum centered on player
         skyDome.position.copy(pPos);
-        dirLight.position.set(pPos.x + 60, pPos.y + 90, pPos.z - 40);
         dirLight.target.position.set(pPos.x, pPos.y, pPos.z + 18 * phys.routeDir);
+        dirLight.position.copy(dirLight.target.position).addScaledVector(sunDir, 150);
         dirLight.target.updateMatrixWorld();
-        sunMesh.position.set(pPos.x + 85, pPos.y + (isGolden ? 64 : 135), pPos.z + 370);
 
         // --- DISPATCH TELEMETRY TO REACT HUD ---
         hudAccumulator += dt;
@@ -1527,8 +1559,13 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
         soundEngine.stopEngineHum();
       }
 
-      renderer.render(scene, camera);
+      atmosphere.update(dt);
+      if (post) post.render(dt);
+      else renderer.render(scene, camera);
     };
+
+    // Normal maps, filtrage anisotrope et patine sur tout ce qui vient d'être construit
+    enhanceSurfaces(scene, renderer, { tier: quality.tier });
 
     animFrameId = requestAnimationFrame(animate);
 
@@ -1537,6 +1574,7 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
       camera.aspect = container.clientWidth / Math.max(1, container.clientHeight);
       camera.updateProjectionMatrix();
       renderer.setSize(container.clientWidth, container.clientHeight);
+      post?.setSize();
     };
     window.addEventListener('resize', handleResize);
 
@@ -1551,6 +1589,8 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
         rig.dispose();
       });
       ghostRigs.clear();
+      post?.dispose();
+      atmosphere.dispose();
       renderer.dispose();
     };
   }, [line, vehicle, timeOfDay]);

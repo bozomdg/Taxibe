@@ -1359,32 +1359,49 @@ export function buildMalagasyWorld(
     });
   }
 
-  // Particle System
+  // Particle System — fumée diesel et poussière de latérite en sprites doux
+  // qui gonflent et s'estompent ; pétales de jacaranda en petites lamelles.
   const MAX_PARTICLES = 90;
   const pGeo = new THREE.DodecahedronGeometry(0.18, 0);
-  const smokeMat = new THREE.MeshBasicMaterial({
-    color: 0x4b5563,
-    transparent: true,
-    opacity: 0.45
-  });
-  const dustMat = new THREE.MeshBasicMaterial({ color: 0xb45309, transparent: true, opacity: 0.5 });
   const petalMat = new THREE.MeshBasicMaterial({ color: 0xa78bfa, transparent: true, opacity: 0.8 });
+  const puffTex = createPuffTexture();
 
   interface Particle {
-    mesh: THREE.Mesh;
+    mesh: THREE.Object3D;
     vel: THREE.Vector3;
     life: number;
+    maxLife: number;
+    size: number;
     kind: 'smoke' | 'dust' | 'petal';
+    sprite: THREE.SpriteMaterial | null;
   }
   const pool: Particle[] = [];
   for (let i = 0; i < MAX_PARTICLES; i++) {
     const kind: Particle['kind'] = i < 40 ? 'smoke' : i < 65 ? 'dust' : 'petal';
-    const mat = kind === 'smoke' ? smokeMat : kind === 'dust' ? dustMat : petalMat;
-    const m = new THREE.Mesh(pGeo, mat);
+    let m: THREE.Object3D;
+    let sprite: THREE.SpriteMaterial | null = null;
+    if (kind === 'petal') {
+      m = new THREE.Mesh(pGeo, petalMat);
+    } else {
+      sprite = new THREE.SpriteMaterial({
+        map: puffTex,
+        color: kind === 'smoke' ? 0x34322f : 0xa86a44,
+        transparent: true,
+        opacity: 0,
+        depthWrite: false,
+        rotation: Math.random() * Math.PI * 2
+      });
+      m = new THREE.Sprite(sprite);
+    }
     m.visible = false;
     scene.add(m);
-    pool.push({ mesh: m, vel: new THREE.Vector3(), life: 0, kind });
+    pool.push({ mesh: m, vel: new THREE.Vector3(), life: 0, maxLife: 1, size: 1, kind, sprite });
   }
+  const fadePuff = (p: Particle, baseOpacity: number) => {
+    if (!p.sprite) return;
+    const age = 1 - p.life / p.maxLife;
+    p.sprite.opacity = baseOpacity * Math.min(1, age / 0.12) * Math.pow(Math.max(0, 1 - age), 1.3);
+  };
 
   let emitAccum = 0;
   const particles: ParticleSystem = {
@@ -1398,7 +1415,13 @@ export function buildMalagasyWorld(
           p.life -= dt;
           p.mesh.position.addScaledVector(p.vel, dt);
           if (p.kind === 'smoke') {
-            p.mesh.scale.addScalar(dt * 1.4);
+            p.size += dt * 1.7;
+            p.mesh.scale.set(p.size, p.size, 1);
+            fadePuff(p, 0.55);
+          } else if (p.kind === 'dust') {
+            p.size += dt * 2.4;
+            p.mesh.scale.set(p.size, p.size, 1);
+            fadePuff(p, 0.34);
           } else if (p.kind === 'petal') {
             p.vel.x += Math.sin(p.life * 5) * dt * 0.8;
             p.mesh.rotation.x += dt * 2.5;
@@ -1407,18 +1430,24 @@ export function buildMalagasyWorld(
           if (p.life <= 0) p.mesh.visible = false;
         } else if (p.kind === 'smoke' && shouldEmitSmoke) {
           p.life = 0.75 + Math.random() * 0.35;
+          p.maxLife = p.life;
+          p.size = 0.45;
           p.mesh.position.copy(exhaustWorldPos);
-          p.mesh.scale.setScalar(0.55);
+          p.mesh.scale.set(p.size, p.size, 1);
+          fadePuff(p, 0.55);
           p.vel.set((Math.random() - 0.5) * 0.4, 0.8 + Math.random() * 0.4, -1.2);
           p.mesh.visible = true;
         } else if (p.kind === 'dust' && isDusty && speedMs > 2 && Math.random() < 0.25) {
           p.life = 0.6 + Math.random() * 0.3;
+          p.maxLife = p.life;
+          p.size = 1.1;
           p.mesh.position.set(
             busWorldPos.x + (Math.random() - 0.5) * 1.8,
             busWorldPos.y + 0.2,
             busWorldPos.z - 1.5
           );
-          p.mesh.scale.setScalar(0.9);
+          p.mesh.scale.set(p.size, p.size, 1);
+          fadePuff(p, 0.34);
           p.vel.set((Math.random() - 0.5) * 1.6, 1.1 + Math.random() * 0.7, -speedMs * 0.2);
           p.mesh.visible = true;
         } else if (p.kind === 'petal' && hasJacarandas && Math.random() < 0.06) {
@@ -1437,4 +1466,30 @@ export function buildMalagasyWorld(
   };
 
   return { stopVisuals, potholes, particles, clouds };
+}
+
+/** Bouffée de fumée : disque doux irrégulier (alpha), teinté par le SpriteMaterial */
+function createPuffTexture(): THREE.CanvasTexture {
+  const size = 128;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d')!;
+  const blob = (x: number, y: number, r: number, a: number) => {
+    const g = ctx.createRadialGradient(x, y, 0, x, y, r);
+    g.addColorStop(0, `rgba(255,255,255,${a})`);
+    g.addColorStop(0.55, `rgba(255,255,255,${a * 0.45})`);
+    g.addColorStop(1, 'rgba(255,255,255,0)');
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, size, size);
+  };
+  blob(64, 64, 60, 0.75);
+  for (let i = 0; i < 9; i++) {
+    const ang = (i / 9) * Math.PI * 2 + (i % 3) * 0.4;
+    const d = 14 + (i % 4) * 5;
+    blob(64 + Math.cos(ang) * d, 64 + Math.sin(ang) * d, 26 + (i % 3) * 6, 0.32);
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
 }

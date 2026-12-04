@@ -36,6 +36,8 @@ export interface MultiplayerMenuProps {
   onPlaySolo: (line: TaxibeLine, vehicle: TaxibeVehicleSpec) => void;
   /** Multi started — host or client — with the shared line and the local vehicle. */
   onPlayMulti: (line: TaxibeLine, vehicle: TaxibeVehicleSpec) => void;
+  /** Conduite libre sur la carte réelle (OpenStreetMap) d'un secteur de Tana. */
+  onPlayRealMap?: (vehicle: TaxibeVehicleSpec) => void;
   /** Local player's current name (persisted). */
   initialName: string;
   onNameChange: (name: string) => void;
@@ -63,6 +65,7 @@ export const MultiplayerMenu: React.FC<MultiplayerMenuProps> = ({
   isOpen,
   onPlaySolo,
   onPlayMulti,
+  onPlayRealMap,
   initialName,
   onNameChange
 }) => {
@@ -140,6 +143,11 @@ export const MultiplayerMenu: React.FC<MultiplayerMenuProps> = ({
             onSolo={() => setPage('solo')}
             onCreate={() => setPage('create')}
             onJoin={() => setPage('join')}
+            onRealMap={
+              onPlayRealMap
+                ? () => onPlayRealMap(TAXIBE_VEHICLES.find((v) => v.id === vehicleId) || TAXIBE_VEHICLES[0])
+                : undefined
+            }
             name={name}
             setName={setName}
           />
@@ -225,9 +233,10 @@ const RootView: React.FC<{
   onSolo: () => void;
   onCreate: () => void;
   onJoin: () => void;
+  onRealMap?: () => void;
   name: string;
   setName: (n: string) => void;
-}> = ({ onSolo, onCreate, onJoin, name, setName }) => (
+}> = ({ onSolo, onCreate, onJoin, onRealMap, name, setName }) => (
   <div className="p-6 space-y-5">
     <NameInput name={name} setName={setName} />
 
@@ -261,6 +270,24 @@ const RootView: React.FC<{
         <div className="text-xs text-[#D6C7B8] mt-1 leading-snug">Entre un code à 6 caractères.</div>
       </button>
     </div>
+
+    {onRealMap && (
+      <button
+        onClick={onRealMap}
+        className="w-full rounded-2xl p-4 text-left bg-[#2E8B57]/15 hover:bg-[#2E8B57]/25 border border-[#2E8B57]/50 transition cursor-pointer flex items-center gap-4"
+      >
+        <div className="text-2xl">🗺️</div>
+        <div>
+          <div className="text-sm font-display font-bold text-white">
+            Carte réelle de Tana <span className="ml-1 rounded bg-[#2E8B57] px-1.5 py-0.5 text-[10px] uppercase">bêta</span>
+          </div>
+          <div className="text-xs text-[#D6C7B8] mt-1 leading-snug">
+            Conduite libre dans le vrai centre-ville (Analakely, Anosy, Mahamasina) : vraies rues, vrais
+            bâtiments et vrai relief, d’après OpenStreetMap.
+          </div>
+        </div>
+      </button>
+    )}
 
     <div className="text-[11px] text-[#D6C7B8]/70 leading-relaxed">
       Jusqu’à {MAX_PLAYERS} joueurs par session. Les connexions sont directes entre navigateurs

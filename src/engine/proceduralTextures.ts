@@ -133,6 +133,7 @@ export function createAsphaltTexture(baseHex: string, isCobble: boolean): THREE.
   ctx.fillRect(478, 0, 6, 512);
 
   const tex = finalizeTexture(canvas, 1, 1);
+  tex.userData.relief = isCobble ? 1.4 : 0.9; // normal map générée par render/surfaceDetail
   textureCache.set(key, tex);
   return tex;
 }
@@ -175,6 +176,7 @@ export function createLateriteTexture(baseHex: string): THREE.CanvasTexture {
   }
 
   const tex = finalizeTexture(canvas, 8, 8);
+  tex.userData.relief = 0.7;
   textureCache.set(key, tex);
   return tex;
 }
@@ -208,6 +210,7 @@ export function createBrickTexture(baseHex: string): THREE.CanvasTexture {
   }
 
   const tex = finalizeTexture(canvas, 2, 2);
+  tex.userData.relief = 1.2;
   textureCache.set(key, tex);
   return tex;
 }
@@ -233,6 +236,7 @@ export function createRoofTileTexture(): THREE.CanvasTexture {
     }
   }
   const tex = finalizeTexture(canvas, 2, 2);
+  tex.userData.relief = 1.3;
   textureCache.set(key, tex);
   return tex;
 }
@@ -261,6 +265,7 @@ export function createRicePaddyTexture(): THREE.CanvasTexture {
   }
 
   const tex = finalizeTexture(canvas, 3, 3);
+  tex.userData.relief = 0.4;
   textureCache.set(key, tex);
   return tex;
 }
