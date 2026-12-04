@@ -1,0 +1,65 @@
+@import "tailwindcss";
+
+@layer base {
+  body {
+    font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+    background-color: #1C1613;
+    color: #FAF6F0;
+    user-select: none;
+  }
+
+  h1, h2, h3, .font-display {
+    font-family: 'Syne', sans-serif;
+  }
+
+  .font-mono-num {
+    font-family: 'JetBrains Mono', monospace;
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+.hud-glass {
+  background: rgba(28, 22, 19, 0.84);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 1px solid rgba(250, 246, 240, 0.14);
+  box-shadow: 0 12px 32px -4px rgba(15, 10, 8, 0.55);
+}
+
+.hud-glass-warm {
+  background: rgba(42, 33, 28, 0.88);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border: 1px solid rgba(224, 90, 43, 0.32);
+  box-shadow: 0 12px 32px -4px rgba(15, 10, 8, 0.65);
+}
+
+.guardakor-stripe {
+  background-image: repeating-linear-gradient(
+    -45deg,
+    #E05A2B 0px,
+    #E05A2B 8px,
+    #FAF6F0 8px,
+    #FAF6F0 16px,
+    #2E8B57 16px,
+    #2E8B57 24px,
+    #1C1613 24px,
+    #1C1613 32px
+  );
+}
+
+/* Custom subtle scrollbars for modal/drawer */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: rgba(28, 22, 19, 0.6);
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(224, 90, 43, 0.5);
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(224, 90, 43, 0.8);
+}
