@@ -1,0 +1,695 @@
+// =====================================================================
+// Taxibe Multiplayer — Peer Client
+// =====================================================================
+// Thin wrapper over PeerJS that exposes a session-level API to the rest
+// of the app. Two roles:
+//   - host: opens a stable peer id, accepts incoming connections,
+//           owns the authoritative lobby + snapshot fanout.
+//   - client: connects to the host's peer id and relays input.
+//
+// We intentionally keep physics on each client (standard for arcade
+// driving multiplayer). The host still validates: line selection,
+// player count, rate limits, and vehicle choices.
+
+import Peer, { DataConnection, PeerOptions } from 'peerjs';
+import {
+  AnyMsg,
+  ClientMsg,
+  EVENT_RATE_LIMIT_PER_SEC,
+  HostMsg,
+  LobbyState,
+  MAX_PLAYERS,
+  MsgChatBroadcast,
+  MsgHornBroadcast,
+  MsgSnapshots,
+  MsgStart,
+  MsgWelcome,
+  PROTOCOL_VERSION,
+  PlayerProfile,
+  PlayerSnapshot,
+  SNAPSHOT_HZ,
+  colorForId,
+  generateHostPeerId,
+  peerIdFromRoomCode,
+  roomCodeFromPeerId,
+  sanitizeName
+} from './protocol';
+
+export type SessionRole = 'host' | 'client';
+export type SessionPhase = 'idle' | 'connecting' | 'lobby' | 'playing' | 'error';
+
+export interface SessionState {
+  role: SessionRole | null;
+  phase: SessionPhase;
+  myId: string | null;
+  roomCode: string | null;
+  error: string | null;
+  lobby: LobbyState | null;
+  /** Latest snapshot per remote player id. */
+  remoteSnapshots: Record<string, PlayerSnapshot>;
+  /** Peer RTT estimate (ms), hosted side only shows aggregate. */
+  rttMs: number | null;
+  chat: { from: string; name: string; msg: string; t: number }[];
+}
+
+export type SessionListener = (s: SessionState) => void;
+
+const INITIAL_STATE: SessionState = {
+  role: null,
+  phase: 'idle',
+  myId: null,
+  roomCode: null,
+  error: null,
+  lobby: null,
+  remoteSnapshots: {},
+  rttMs: null,
+  chat: []
+};
+
+const CHAT_HISTORY_LIMIT = 40;
+
+/**
+ * Explicit PeerJS config:
+ *  - Use the public broker but with retries and a more generous ICE pool.
+ *  - Provide known-good STUN servers so ICE candidate gathering works even
+ *    when the broker's default ICE config is stripped.
+ *  - `debug: 2` while developing so you see "connected to broker", "data
+ *    channel open" etc. in the browser console (F12). Set to 0 for a
+ *    silent production build.
+ */
+const PEER_OPTIONS: PeerOptions = {
+  debug: 2,
+  config: {
+    iceServers: [
+      { urls: 'stun:stun.l.google.com:19302' },
+      { urls: 'stun:stun1.l.google.com:19302' },
+      { urls: 'stun:global.stun.twilio.com:3478' }
+    ]
+  }
+};
+
+/** One place to log everything the net layer does. */
+function netLog(...args: unknown[]): void {
+
+  console.log('%c[taxibe-net]', 'color:#F4A236;font-weight:bold', ...args);
+}
+
+export class PeerClient {
+  private peer: Peer | null = null;
+  private state: SessionState = { ...INITIAL_STATE };
+  private listeners = new Set<SessionListener>();
+
+  /** Role-dependent handles. */
+  private hostConn: DataConnection | null = null; // client-side only
+  private clientConns = new Map<string, DataConnection>(); // host-side only
+
+  /** Host-side: profiles keyed by peer id (including host itself). */
+  private profiles = new Map<string, PlayerProfile>();
+
+  /** Host-side rate-limit tokens per client. */
+  private eventBuckets = new Map<string, { tokens: number; lastRefill: number }>();
+
+  /** Snapshot throttling. */
+  private lastSnapshotSent = 0;
+  private pendingLocalSnapshot: PlayerSnapshot | null = null;
+  private latestHostSnapshotBatch: Record<string, PlayerSnapshot> = {};
+  private snapshotTimer: number | null = null;
+
+  // (Local profile is kept on the Peer connection only; no field needed here.)
+
+  // ------------------------------------------------------------------
+  // Public API
+  // ------------------------------------------------------------------
+  subscribe(fn: SessionListener): () => void {
+    this.listeners.add(fn);
+    fn(this.state);
+    return () => this.listeners.delete(fn);
+  }
+
+  getState(): SessionState {
+    return this.state;
+  }
+
+  async host(opts: { name: string; vehicleId: string; lineId: string }): Promise<void> {
+    this.teardown();
+    const name = sanitizeName(opts.name) || 'Chauffeur';
+    const hostId = generateHostPeerId();
+
+    this.update({
+      role: 'host',
+      phase: 'connecting',
+      myId: hostId,
+      roomCode: roomCodeFromPeerId(hostId),
+      error: null,
+      lobby: null,
+      remoteSnapshots: {},
+      rttMs: null,
+      chat: []
+    });
+
+    try {
+      netLog('host: opening peer id', hostId);
+      this.peer = new Peer(hostId, PEER_OPTIONS);
+      await this.waitForOpen(this.peer);
+      netLog('host: broker open, waiting for peers');
+
+      // Register the host itself as a player.
+      const hostProfile: PlayerProfile = {
+        id: hostId,
+        name,
+        vehicleId: opts.vehicleId,
+        color: colorForId(hostId),
+        isHost: true,
+        joinedAt: Date.now()
+      };
+      this.profiles.set(hostId, hostProfile);
+
+      this.update({
+        phase: 'lobby',
+        lobby: {
+          phase: 'lobby',
+          lineId: opts.lineId,
+          hostId,
+          players: [hostProfile]
+        }
+      });
+
+      this.peer.on('connection', (conn) => this.onIncomingConnection(conn));
+      this.peer.on('error', (err) => this.onPeerError(err));
+      this.startSnapshotLoop();
+    } catch (err) {
+      this.update({ phase: 'error', error: String((err as Error).message || err) });
+    }
+  }
+
+  async join(opts: { name: string; vehicleId: string; roomCode: string }): Promise<void> {
+    this.teardown();
+    const name = sanitizeName(opts.name) || 'Chauffeur';
+
+    this.update({
+      role: 'client',
+      phase: 'connecting',
+      myId: null,
+      roomCode: opts.roomCode.toUpperCase(),
+      error: null,
+      lobby: null,
+      remoteSnapshots: {},
+      rttMs: null,
+      chat: []
+    });
+
+    try {
+      netLog('join: opening ephemeral peer id');
+      this.peer = new Peer(PEER_OPTIONS);
+      const myId = await this.waitForOpen(this.peer);
+      netLog('join: broker open, my id =', myId, '→ connecting to', opts.roomCode);
+
+      this.update({ myId });
+
+      const conn = this.peer.connect(peerIdFromRoomCode(opts.roomCode), {
+        reliable: true,
+        metadata: { v: PROTOCOL_VERSION }
+      });
+
+      this.hostConn = conn;
+
+      conn.on('open', () => {
+        netLog('join: data channel open → hello');
+        this.sendToHost({
+          t: 'hello',
+          v: PROTOCOL_VERSION,
+          name,
+          vehicleId: opts.vehicleId,
+          color: colorForId(myId)
+        });
+      });
+      conn.on('data', (data) => this.onMessageFromHost(data as AnyMsg));
+      conn.on('close', () => { netLog('join: data channel closed'); this.onHostDisconnected('closed'); });
+      conn.on('error', (err) => { netLog('join: data channel error', err); this.onHostDisconnected(String(err?.message || err)); });
+
+      this.peer.on('error', (err) => this.onPeerError(err));
+      this.startSnapshotLoop();
+    } catch (err) {
+      this.update({ phase: 'error', error: String((err as Error).message || err) });
+    }
+  }
+
+  /** Host-only: set the active line (before start). */
+  setLine(lineId: string): void {
+    if (this.state.role !== 'host' || !this.state.lobby) return;
+    if (this.state.lobby.phase !== 'lobby') return;
+    this.updateLobby({ lineId });
+  }
+
+  /** Host-only: start the match. */
+  startGame(): void {
+    if (this.state.role !== 'host' || !this.state.lobby) return;
+    if (this.state.lobby.phase !== 'lobby') return;
+    const msg: MsgStart = {
+      t: 'start',
+      lineId: this.state.lobby.lineId,
+      serverTime: Date.now()
+    };
+    this.updateLobby({ phase: 'playing' });
+    this.broadcastHost(msg);
+    this.update({ phase: 'playing' });
+  }
+
+  /** Change local vehicle (host or client). */
+  setVehicle(vehicleId: string): void {
+    if (this.state.role === 'host') {
+      const me = this.profiles.get(this.state.myId!);
+      if (me) {
+        me.vehicleId = vehicleId;
+        this.rebuildHostLobby();
+      }
+    } else {
+      this.sendToHost({ t: 'set-vehicle', vehicleId });
+    }
+  }
+
+  /** Called every physics tick with the latest local vehicle state. */
+  pushLocalSnapshot(snap: Omit<PlayerSnapshot, 'id' | 'tSent'>): void {
+    if (!this.state.myId) return;
+    this.pendingLocalSnapshot = {
+      ...snap,
+      id: this.state.myId,
+      tSent: Date.now()
+    };
+  }
+
+  /** Broadcast horn event to all peers. */
+  sendHorn(): void {
+    if (!this.state.myId) return;
+    if (this.state.role === 'host') {
+      this.broadcastHost({ t: 'horn-b', from: this.state.myId });
+    } else {
+      this.sendToHost({ t: 'horn', from: this.state.myId });
+    }
+  }
+
+  /** Broadcast chat line. */
+  sendChat(msg: string): void {
+    const cleaned = msg.trim().slice(0, 160);
+    if (!cleaned || !this.state.myId) return;
+    if (this.state.role === 'host') {
+      this.hostHandleChat(this.state.myId, cleaned);
+    } else {
+      this.sendToHost({ t: 'chat', from: this.state.myId, msg: cleaned });
+    }
+  }
+
+  /** Register a one-shot listener for horn events from remote players. */
+  onRemoteHorn(cb: (fromId: string) => void): () => void {
+    this.hornListeners.add(cb);
+    return () => this.hornListeners.delete(cb);
+  }
+  private hornListeners = new Set<(fromId: string) => void>();
+
+  /** Fully tear down the session and return to idle. */
+  leave(): void {
+    this.teardown();
+    this.update({ ...INITIAL_STATE });
+  }
+
+  // ------------------------------------------------------------------
+  // Host-side logic
+  // ------------------------------------------------------------------
+  private onIncomingConnection(conn: DataConnection): void {
+    netLog('host: incoming connection from', conn.peer);
+    // Attach listeners immediately — PeerJS buffers data until 'open' but
+    // we don't want to miss 'error' / 'close' during the handshake.
+    conn.on('data', (data) => this.onMessageFromClient(conn, data as AnyMsg));
+    conn.on('close', () => { netLog('host: peer closed', conn.peer); this.onClientDisconnected(conn.peer); });
+    conn.on('error', (err) => { netLog('host: peer error', conn.peer, err); this.onClientDisconnected(conn.peer); });
+    conn.on('open', () => netLog('host: data channel open with', conn.peer));
+  }
+
+  private onMessageFromClient(conn: DataConnection, msg: AnyMsg): void {
+    if (!msg || typeof (msg as AnyMsg).t !== 'string') return;
+    const m = msg as ClientMsg;
+    switch (m.t) {
+      case 'hello':
+        this.hostHandleHello(conn, m.v, m.name, m.vehicleId, m.color);
+        return;
+      case 'state':
+        this.hostHandleState(conn.peer, m.s);
+        return;
+      case 'horn':
+        if (!this.hostConsumeToken(conn.peer)) return;
+        this.broadcastHost({ t: 'horn-b', from: conn.peer });
+        this.hornListeners.forEach((cb) => cb(conn.peer));
+        return;
+      case 'chat':
+        if (!this.hostConsumeToken(conn.peer)) return;
+        this.hostHandleChat(conn.peer, m.msg);
+        return;
+      case 'set-vehicle':
+        {
+          const p = this.profiles.get(conn.peer);
+          if (p) {
+            p.vehicleId = String(m.vehicleId).slice(0, 48);
+            this.rebuildHostLobby();
+          }
+        }
+        return;
+    }
+  }
+
+  private hostHandleHello(conn: DataConnection, v: number, name: string, vehicleId: string, _color: string): void {
+    if (v !== PROTOCOL_VERSION) {
+      this.sendTo(conn, { t: 'reject', reason: 'version' });
+      setTimeout(() => conn.close(), 50);
+      return;
+    }
+    if (this.profiles.size >= MAX_PLAYERS) {
+      this.sendTo(conn, { t: 'reject', reason: 'full' });
+      setTimeout(() => conn.close(), 50);
+      return;
+    }
+    if (this.state.lobby?.phase === 'playing') {
+      this.sendTo(conn, { t: 'reject', reason: 'playing' });
+      setTimeout(() => conn.close(), 50);
+      return;
+    }
+    const cleanName = sanitizeName(name) || `Pilote-${conn.peer.slice(-4)}`;
+    const profile: PlayerProfile = {
+      id: conn.peer,
+      name: cleanName,
+      vehicleId: String(vehicleId).slice(0, 48),
+      color: colorForId(conn.peer),
+      isHost: false,
+      joinedAt: Date.now()
+    };
+    this.profiles.set(conn.peer, profile);
+    this.clientConns.set(conn.peer, conn);
+    this.eventBuckets.set(conn.peer, {
+      tokens: EVENT_RATE_LIMIT_PER_SEC,
+      lastRefill: Date.now()
+    });
+
+    const lobby = this.rebuildHostLobby();
+
+    const welcome: MsgWelcome = {
+      t: 'welcome',
+      v: PROTOCOL_VERSION,
+      youAre: conn.peer,
+      lobby
+    };
+    this.sendTo(conn, welcome);
+  }
+
+  private hostHandleState(fromId: string, snap: PlayerSnapshot): void {
+    if (!this.profiles.has(fromId)) return;
+    // Rewrite the id so a malicious client can't claim another slot.
+    snap.id = fromId;
+    this.latestHostSnapshotBatch[fromId] = snap;
+    this.state.remoteSnapshots[fromId] = snap;
+    this.notify();
+  }
+
+  private hostHandleChat(fromId: string, msg: string): void {
+    const profile = this.profiles.get(fromId);
+    if (!profile) return;
+    const broadcast: MsgChatBroadcast = {
+      t: 'chat-b',
+      from: fromId,
+      name: profile.name,
+      msg,
+      serverTime: Date.now()
+    };
+    this.broadcastHost(broadcast);
+    this.appendChat(fromId, profile.name, msg, broadcast.serverTime);
+  }
+
+  private hostConsumeToken(peerId: string): boolean {
+    const b = this.eventBuckets.get(peerId);
+    if (!b) return false;
+    const now = Date.now();
+    const elapsed = (now - b.lastRefill) / 1000;
+    b.tokens = Math.min(EVENT_RATE_LIMIT_PER_SEC, b.tokens + elapsed * EVENT_RATE_LIMIT_PER_SEC);
+    b.lastRefill = now;
+    if (b.tokens >= 1) {
+      b.tokens -= 1;
+      return true;
+    }
+    return false;
+  }
+
+  private onClientDisconnected(peerId: string): void {
+    if (!this.profiles.has(peerId)) return;
+    this.profiles.delete(peerId);
+    this.clientConns.delete(peerId);
+    this.eventBuckets.delete(peerId);
+    delete this.latestHostSnapshotBatch[peerId];
+    delete this.state.remoteSnapshots[peerId];
+    this.rebuildHostLobby();
+    this.broadcastHost({ t: 'left', id: peerId });
+  }
+
+  /** Reassemble the LobbyState from our profiles map and publish it. */
+  private rebuildHostLobby(): LobbyState {
+    const prev = this.state.lobby;
+    const lobby: LobbyState = {
+      phase: prev?.phase ?? 'lobby',
+      lineId: prev?.lineId ?? 'ligne-119',
+      hostId: this.state.myId!,
+      players: Array.from(this.profiles.values()).sort((a, b) => a.joinedAt - b.joinedAt)
+    };
+    this.update({ lobby });
+    this.broadcastHost({ t: 'lobby', lobby });
+    return lobby;
+  }
+
+  private updateLobby(patch: Partial<LobbyState>): void {
+    if (!this.state.lobby) return;
+    const lobby: LobbyState = { ...this.state.lobby, ...patch };
+    this.update({ lobby });
+    this.broadcastHost({ t: 'lobby', lobby });
+  }
+
+  // ------------------------------------------------------------------
+  // Client-side logic
+  // ------------------------------------------------------------------
+  private onMessageFromHost(msg: AnyMsg): void {
+    if (!msg || typeof (msg as AnyMsg).t !== 'string') return;
+    const m = msg as HostMsg;
+    switch (m.t) {
+      case 'welcome':
+        this.update({ phase: 'lobby', lobby: m.lobby, error: null });
+        return;
+      case 'reject':
+        this.update({ phase: 'error', error: this.rejectReason(m.reason) });
+        this.teardown();
+        return;
+      case 'lobby':
+        this.update({ lobby: m.lobby });
+        return;
+      case 'start':
+        this.update({ phase: 'playing', lobby: this.state.lobby ? { ...this.state.lobby, phase: 'playing', lineId: m.lineId } : null });
+        return;
+      case 'snaps':
+        this.applyRemoteSnapshots(m.snaps);
+        return;
+      case 'left':
+        {
+          const next = { ...this.state.remoteSnapshots };
+          delete next[m.id];
+          this.update({ remoteSnapshots: next });
+        }
+        return;
+      case 'horn-b':
+        if (m.from !== this.state.myId) this.hornListeners.forEach((cb) => cb(m.from));
+        return;
+      case 'chat-b':
+        this.appendChat(m.from, m.name, m.msg, m.serverTime);
+        return;
+    }
+  }
+
+  private applyRemoteSnapshots(snaps: PlayerSnapshot[]): void {
+    const next = { ...this.state.remoteSnapshots };
+    for (const s of snaps) {
+      if (s.id === this.state.myId) continue;
+      next[s.id] = s;
+    }
+    this.update({ remoteSnapshots: next });
+  }
+
+  private onHostDisconnected(reason: string): void {
+    if (this.state.phase === 'idle') return;
+    this.update({ phase: 'error', error: `Hôte déconnecté (${reason})` });
+    this.teardown();
+  }
+
+  // ------------------------------------------------------------------
+  // Snapshot fanout loop
+  // ------------------------------------------------------------------
+  private startSnapshotLoop(): void {
+    if (this.snapshotTimer !== null) return;
+    const intervalMs = Math.floor(1000 / SNAPSHOT_HZ);
+    this.snapshotTimer = window.setInterval(() => this.tickSnapshots(), intervalMs);
+  }
+
+  private tickSnapshots(): void {
+    const now = Date.now();
+    if (now - this.lastSnapshotSent < 1000 / SNAPSHOT_HZ - 5) return;
+    this.lastSnapshotSent = now;
+
+    const local = this.pendingLocalSnapshot;
+
+    if (this.state.role === 'host') {
+      if (local) {
+        this.latestHostSnapshotBatch[local.id] = local;
+      }
+      const snaps = Object.values(this.latestHostSnapshotBatch);
+      if (snaps.length === 0) return;
+      const batch: MsgSnapshots = { t: 'snaps', snaps, serverTime: now };
+      this.broadcastHost(batch);
+    } else if (this.state.role === 'client' && this.hostConn && this.hostConn.open) {
+      if (local) {
+        this.sendToHost({ t: 'state', s: local });
+      }
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // Chat / horn helpers
+  // ------------------------------------------------------------------
+  private appendChat(from: string, name: string, msg: string, t: number): void {
+    const chat = [...this.state.chat, { from, name, msg, t }];
+    if (chat.length > CHAT_HISTORY_LIMIT) chat.splice(0, chat.length - CHAT_HISTORY_LIMIT);
+    this.update({ chat });
+  }
+
+  // ------------------------------------------------------------------
+  // Low-level sending
+  // ------------------------------------------------------------------
+  private sendToHost(msg: ClientMsg): void {
+    const conn = this.hostConn;
+    if (!conn || !conn.open) return;
+    try {
+      conn.send(msg);
+    } catch {
+      /* ignore transient channel errors */
+    }
+  }
+
+  private sendTo(conn: DataConnection, msg: HostMsg): void {
+    if (!conn.open) return;
+    try {
+      conn.send(msg);
+    } catch {
+      /* ignore */
+    }
+  }
+
+  private broadcastHost(msg: HostMsg | MsgHornBroadcast | MsgChatBroadcast | MsgSnapshots): void {
+    this.clientConns.forEach((conn) => {
+      if (!conn.open) return;
+      try {
+        conn.send(msg);
+      } catch {
+        /* ignore */
+      }
+    });
+    // Host also plays its own horn/chat locally (already handled upstream).
+    if ((msg as HostMsg).t === 'snaps') {
+      // Host keeps its own view in sync with the latest batch.
+      const snaps = (msg as MsgSnapshots).snaps;
+      const next: Record<string, PlayerSnapshot> = {};
+      for (const s of snaps) if (s.id !== this.state.myId) next[s.id] = s;
+      this.update({ remoteSnapshots: next });
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // Peer boilerplate
+  // ------------------------------------------------------------------
+  private waitForOpen(peer: Peer): Promise<string> {
+    return new Promise((resolve, reject) => {
+      const to = window.setTimeout(() => reject(new Error('Signaling timeout (0.peerjs.com)')), 15000);
+      peer.once('open', (id: string) => {
+        window.clearTimeout(to);
+        resolve(id);
+      });
+      peer.once('error', (err: Error) => {
+        window.clearTimeout(to);
+        reject(err);
+      });
+    });
+  }
+
+  private onPeerError(err: { type?: string; message?: string }): void {
+    netLog('peer error', err);
+    const t = err?.type || '';
+    if (t === 'peer-unavailable') {
+      this.update({ phase: 'error', error: 'Code de session introuvable.' });
+      this.teardown();
+      return;
+    }
+    if (t === 'unavailable-id') {
+      this.update({ phase: 'error', error: 'Ce code est déjà pris, réessaie.' });
+      this.teardown();
+      return;
+    }
+    if (t === 'browser-incompatible') {
+      this.update({ phase: 'error', error: 'Ton navigateur ne supporte pas WebRTC.' });
+      this.teardown();
+      return;
+    }
+    if (t === 'network' || t === 'disconnected' || t === 'server-error' || t === 'socket-error' || t === 'socket-closed') {
+      this.update({ phase: 'error', error: `Signalisation injoignable (${t}). Vérifie ta connexion internet.` });
+      this.teardown();
+      return;
+    }
+    if (this.state.phase === 'connecting') {
+      this.update({ phase: 'error', error: err.message || t || 'Erreur de connexion.' });
+    }
+  }
+
+  private rejectReason(r: string): string {
+    switch (r) {
+      case 'version': return 'Versions de protocole incompatibles.';
+      case 'full': return 'La partie est pleine.';
+      case 'playing': return 'La partie a déjà commencé.';
+      default: return 'Connexion refusée.';
+    }
+  }
+
+  private teardown(): void {
+    if (this.snapshotTimer !== null) {
+      window.clearInterval(this.snapshotTimer);
+      this.snapshotTimer = null;
+    }
+    this.hostConn?.close();
+    this.hostConn = null;
+    this.clientConns.forEach((c) => c.close());
+    this.clientConns.clear();
+    this.profiles.clear();
+    this.eventBuckets.clear();
+    this.latestHostSnapshotBatch = {};
+    this.pendingLocalSnapshot = null;
+    try {
+      this.peer?.destroy();
+    } catch {
+      /* ignore */
+    }
+    this.peer = null;
+  }
+
+  // ------------------------------------------------------------------
+  // Internal state plumbing
+  // ------------------------------------------------------------------
+  private update(patch: Partial<SessionState>): void {
+    this.state = { ...this.state, ...patch };
+    this.notify();
+  }
+
+  private notify(): void {
+    this.listeners.forEach((fn) => fn(this.state));
+  }
+}
+
+// Shared singleton — the whole app uses one peer connection at a time.
+export const peerClient = new PeerClient();

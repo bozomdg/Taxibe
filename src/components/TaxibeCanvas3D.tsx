@@ -18,6 +18,8 @@ import { buildMalagasyWorld, StopVisual } from '../engine/malagasyWorld';
 import { getRouteFrame } from '../engine/tanaGeo';
 import { buildTanaCity } from '../engine/tanaCity';
 import { shapeRoad, clearRoadsideObjects, buildRoadOverhaul } from '../engine/roadOverhaul';
+import { buildGhostTaxibe, GhostTaxibeRig, shortestAngle } from '../engine/ghostTaxibe';
+import type { PlayerSnapshot } from '../net/protocol';
 
 export type CameraMode = 'chase' | 'cockpit' | 'drone';
 export type CockpitAction = 'beer' | 'toka' | 'cigarette';
@@ -57,6 +59,14 @@ export interface TelemetryState {
   worldEventType: 'accident' | 'pedestrian' | 'police' | null;
 }
 
+/** Minimal shape passed in from the multiplayer store. Key = player id. */
+export interface RemotePlayer {
+  id: string;
+  name: string;
+  color: string;
+  snapshot: PlayerSnapshot;
+}
+
 interface TaxibeCanvas3DProps {
   line: TaxibeLine;
   vehicle: TaxibeVehicleSpec;
@@ -73,6 +83,12 @@ interface TaxibeCanvas3DProps {
   cockpitAction: { id: number; action: CockpitAction } | null;
   onRequestCockpitMode?: () => void;
   onTelemetryUpdate: (telemetry: TelemetryState) => void;
+  /** Remote players to render as ghost taxibes. Optional — undefined = solo. */
+  remotePlayers?: RemotePlayer[];
+  /** Pulse (ms timestamp) used to flash a remote player's horn feedback. */
+  remoteHornPulse?: { id: string; at: number } | null;
+  /** Called at ~10Hz with the local vehicle state, for the network layer. */
+  onLocalSnapshot?: (snap: Omit<PlayerSnapshot, 'id' | 'tSent'>) => void;
 }
 
 interface TrafficCar {
@@ -117,7 +133,10 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
   hornTrigger,
   cockpitAction,
   onRequestCockpitMode,
-  onTelemetryUpdate
+  onTelemetryUpdate,
+  remotePlayers,
+  remoteHornPulse,
+  onLocalSnapshot
 }) => {
   const mountRef = useRef<HTMLDivElement | null>(null);
 
@@ -135,6 +154,15 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
 
   const onRequestCockpitRef = useRef(onRequestCockpitMode);
   onRequestCockpitRef.current = onRequestCockpitMode;
+
+  // Multiplayer refs — kept out of the effect's deps so remote data can
+  // change frame-to-frame without tearing down the Three.js scene.
+  const remotePlayersRef = useRef<RemotePlayer[]>(remotePlayers ?? []);
+  remotePlayersRef.current = remotePlayers ?? [];
+  const onLocalSnapshotRef = useRef(onLocalSnapshot);
+  onLocalSnapshotRef.current = onLocalSnapshot;
+  const remoteHornPulseRef = useRef(remoteHornPulse ?? null);
+  remoteHornPulseRef.current = remoteHornPulse ?? null;
 
   const honkScatterRef = useRef<number>(0);
   const pendingCockpitActionRef = useRef<CockpitAction | null>(null);
@@ -488,7 +516,101 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
 
     let lastTime = performance.now();
     let hudAccumulator = 0;
+    let netEmitAccumulator = 0;
     let animFrameId = 0;
+
+    // --- MULTIPLAYER: GHOST TAXIBES (remote players) ---
+    const ghostRigs = new Map<string, GhostTaxibeRig>();
+    let lastAppliedHornPulseAt = 0;
+
+    const syncGhosts = () => {
+      const remotes = remotePlayersRef.current;
+      const alive = new Set<string>();
+      for (const rp of remotes) {
+        alive.add(rp.id);
+        let rig = ghostRigs.get(rp.id);
+        if (!rig) {
+          rig = buildGhostTaxibe(rp.name, rp.color);
+          scene.add(rig.root);
+          // Initialise render state so the ghost doesn't snap in from (0,0,0).
+          rig.renderZ = rp.snapshot.z;
+          rig.renderLane = rp.snapshot.laneOffset;
+          rig.renderYaw = rp.snapshot.yaw;
+          ghostRigs.set(rp.id, rig);
+        }
+        // Update targets. Yaw is unwrapped against renderYaw for smooth lerp.
+        rig.targetZ = rp.snapshot.z;
+        rig.targetLane = rp.snapshot.laneOffset;
+        rig.targetYaw = rig.renderYaw + shortestAngle(rig.renderYaw, rp.snapshot.yaw);
+        rig.targetVForward = rp.snapshot.vForward;
+        rig.targetBraking = rp.snapshot.braking;
+        rig.targetRouteDir = rp.snapshot.routeDir;
+        rig.targetSteer = rp.snapshot.steerAngle;
+        rig.lastSnapAt = rp.snapshot.tSent;
+      }
+      // Remove ghosts that are no longer present.
+      ghostRigs.forEach((rig, id) => {
+        if (!alive.has(id)) {
+          scene.remove(rig.root);
+          rig.dispose();
+          ghostRigs.delete(id);
+        }
+      });
+      // Apply latest horn pulse flash.
+      const pulse = remoteHornPulseRef.current;
+      if (pulse && pulse.at !== lastAppliedHornPulseAt) {
+        lastAppliedHornPulseAt = pulse.at;
+        const rig = ghostRigs.get(pulse.id);
+        if (rig) rig.lastHornAt = performance.now();
+      }
+    };
+
+    const updateGhosts = (dt: number, nowMs: number) => {
+      // Classic entity interpolation: snapshots at 10Hz, so target ~100ms
+      // in the past. We lerp exponentially toward the latest snapshot
+      // and add linear extrapolation using vForward/routeDir when the
+      // snapshot is older than the render delay.
+      const RENDER_DELAY_MS = 100;
+      const MAX_EXTRAPOLATE_MS = 400;
+      const alpha = 1 - Math.exp(-dt * 11); // smoothing factor
+      ghostRigs.forEach((rig) => {
+        const age = Math.max(0, nowMs - rig.lastSnapAt);
+        let predictedZ = rig.targetZ;
+        if (age > RENDER_DELAY_MS) {
+          const extrapolateMs = Math.min(age - RENDER_DELAY_MS, MAX_EXTRAPOLATE_MS);
+          predictedZ += rig.targetVForward * rig.targetRouteDir * (extrapolateMs / 1000);
+        }
+        rig.renderZ += (predictedZ - rig.renderZ) * alpha;
+        rig.renderLane += (rig.targetLane - rig.renderLane) * alpha;
+        rig.renderYaw += (rig.targetYaw - rig.renderYaw) * alpha;
+
+        const rX = road.getRoadX(rig.renderZ);
+        const rY = road.getRoadY(rig.renderZ);
+        rig.root.position.set(rX + rig.renderLane, rY + 0.04, rig.renderZ);
+        rig.root.rotation.order = 'YXZ';
+        rig.root.rotation.y = rig.renderYaw;
+
+        // Wheel spin proxy: forward speed → angular velocity on ground wheels.
+        const spin = (rig.targetVForward / 0.42) * dt;
+        for (let w = 0; w < rig.wheelMeshes.length; w++) {
+          rig.wheelMeshes[w].rotation.x += spin;
+        }
+
+        // Brake lights
+        if (rig.targetBraking) {
+          rig.brakeLightMat.emissive.setHex(0xff1e1e);
+          rig.brakeLightMat.emissiveIntensity = 1.8;
+        } else {
+          rig.brakeLightMat.emissive.setHex(0x450a0a);
+          rig.brakeLightMat.emissiveIntensity = 0.35;
+        }
+
+        // Horn flash: pulse the name label scale.
+        const sinceHorn = nowMs - rig.lastHornAt;
+        const hornPulse = sinceHorn >= 0 && sinceHorn < 500 ? 1 + Math.sin((sinceHorn / 500) * Math.PI) * 0.3 : 1;
+        rig.nameSprite.scale.set(5.0 * hornPulse, 1.25 * hornPulse, 1);
+      });
+    };
 
     // --- 9. MAIN GAME LOOP ---
     const animate = (now: number) => {
@@ -905,6 +1027,29 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
 
         clouds.position.x = Math.sin(now * 0.00008) * 18;
         overhaul.update(dt, phys.z);
+
+        // --- MULTIPLAYER TICK ---
+        syncGhosts();
+        updateGhosts(dt, now);
+
+        // Emit local snapshot at ~10Hz to the network layer.
+        netEmitAccumulator += dt;
+        if (netEmitAccumulator >= 0.1 && onLocalSnapshotRef.current) {
+          netEmitAccumulator = 0;
+          const brakingActiveNet =
+            (keys['ArrowDown'] || keys['KeyS'] || touchControlsRef.current.brake) &&
+            !phys.isReversing &&
+            phys.vForward > 0.3;
+          onLocalSnapshotRef.current({
+            z: phys.z,
+            laneOffset: phys.laneOffset,
+            yaw: totalYaw,
+            vForward: phys.vForward,
+            routeDir: phys.routeDir,
+            braking: Boolean(brakingActiveNet),
+            steerAngle: phys.steerAngle
+          });
+        }
 
         // --- INTELLIGENT TRAFFIC UPDATE (FOLLOWING, QUEUING, OVERTAKING & COLLISIONS) ---
         const playerMass = 2350 + passengersOnBoard * 72;
@@ -1401,6 +1546,11 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
       window.removeEventListener('keydown', handleKeyDown);
       window.removeEventListener('keyup', handleKeyUp);
       window.removeEventListener('resize', handleResize);
+      ghostRigs.forEach((rig) => {
+        scene.remove(rig.root);
+        rig.dispose();
+      });
+      ghostRigs.clear();
       renderer.dispose();
     };
   }, [line, vehicle, timeOfDay]);

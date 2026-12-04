@@ -8,16 +8,22 @@ import { viteSingleFile } from "vite-plugin-singlefile";
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+// Resolve a base path:
+//  - GITHUB_PAGES=1 → "/Taxibe/" (matches repo name for GitHub Pages deploy)
+//  - default → "./" (works from any static host, including `file://`)
+const base = process.env.GITHUB_PAGES ? "/Taxibe/" : "./";
+
 // https://vite.dev/config/
 export default defineConfig({
+  base,
   plugins: [react(), tailwindcss(), viteSingleFile()],
   server: {
-    host: "127.0.0.1",
+    host: true,
     port: 5173,
     strictPort: true,
   },
   preview: {
-    host: "127.0.0.1",
+    host: true,
     port: 5173,
     strictPort: true,
   },

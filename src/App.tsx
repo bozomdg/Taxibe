@@ -1,4 +1,4 @@
-import { useState, useCallback } from 'react';
+import { useState, useCallback, useEffect, useMemo, useRef } from 'react';
 import {
   MapPin,
   Volume2,
@@ -29,13 +29,22 @@ import {
   TaxibeCanvas3D,
   CameraMode,
   CockpitAction,
-  TelemetryState
+  TelemetryState,
+  RemotePlayer
 } from './components/TaxibeCanvas3D';
 import { GarageModal } from './components/GarageModal';
 import { soundEngine } from './utils/soundEffects';
 import { getRouteFrame } from './engine/tanaGeo';
 import { TaxibeRadio } from './components/TaxibeRadio';
 import { GpsTracker } from './components/GpsTracker';
+import {
+  MultiplayerMenu,
+  MultiplayerInGamePanel,
+  loadInitialName
+} from './components/MultiplayerMenu';
+import { peerClient } from './net/peerClient';
+import { useSession } from './net/useSession';
+import type { PlayerSnapshot } from './net/protocol';
 
 export function App() {
   const [selectedLine, setSelectedLine] = useState<TaxibeLine>(TAXIBE_LINES[0]);
@@ -45,6 +54,12 @@ export function App() {
   const [cameraMode, setCameraMode] = useState<CameraMode>('chase');
   const [timeOfDay, setTimeOfDay] = useState<'golden' | 'midday'>('golden');
   const [isMuted, setIsMuted] = useState<boolean>(false);
+
+  // Main menu / multiplayer state. The menu owns the pre-game flow.
+  const [isMenuOpen, setIsMenuOpen] = useState<boolean>(true);
+  const [playerName, setPlayerName] = useState<string>(loadInitialName() || '');
+  const session = useSession();
+  const isMultiplayer = session.phase === 'playing' || session.phase === 'lobby';
 
   // Modal garage
   const [isGarageOpen, setIsGarageOpen] = useState<boolean>(false);
@@ -103,6 +118,55 @@ export function App() {
     setTelemetry(newState);
   }, []);
 
+  // =========================================================
+  // Multiplayer plumbing
+  // =========================================================
+  // 1) Push local physics state to the peer client at network rate.
+  const handleLocalSnapshot = useCallback((snap: Omit<PlayerSnapshot, 'id' | 'tSent'>) => {
+    peerClient.pushLocalSnapshot(snap);
+  }, []);
+
+  // 2) Build the RemotePlayer array fed into the canvas. Only includes
+  //    peers that have at least one snapshot, otherwise the ghost would
+  //    spawn at (0,0,0).
+  const remotePlayers: RemotePlayer[] = useMemo(() => {
+    if (!session.lobby) return [];
+    const out: RemotePlayer[] = [];
+    for (const p of session.lobby.players) {
+      if (p.id === session.myId) continue;
+      const snap = session.remoteSnapshots[p.id];
+      if (!snap) continue;
+      out.push({ id: p.id, name: p.name, color: p.color, snapshot: snap });
+    }
+    return out;
+  }, [session.lobby, session.myId, session.remoteSnapshots]);
+
+  // 3) Remote horn broadcast → play local sound + pulse the ghost label.
+  const [remoteHornPulse, setRemoteHornPulse] = useState<{ id: string; at: number } | null>(null);
+  useEffect(() => {
+    return peerClient.onRemoteHorn((fromId) => {
+      soundEngine.playKlaxon();
+      setRemoteHornPulse({ id: fromId, at: Date.now() });
+    });
+  }, []);
+
+  // 4) When the host sends the start signal, the menu will have switched
+  //    us to the lobby's line. Also pick up the new lineId from updates.
+  useEffect(() => {
+    if (!session.lobby) return;
+    const line = TAXIBE_LINES.find((l) => l.id === session.lobby!.lineId);
+    if (line && line.id !== selectedLine.id) setSelectedLine(line);
+  }, [session.lobby, selectedLine.id]);
+
+  // 5) If the user leaves the session, reopen the menu.
+  const prevMultiplayerRef = useRef(isMultiplayer);
+  useEffect(() => {
+    if (prevMultiplayerRef.current && !isMultiplayer) {
+      setIsMenuOpen(true);
+    }
+    prevMultiplayerRef.current = isMultiplayer;
+  }, [isMultiplayer]);
+
   const toggleMute = () => {
     const next = !isMuted;
     setIsMuted(next);
@@ -115,7 +179,14 @@ export function App() {
     );
   };
 
-  const isAnyModalOpen = isGarageOpen;
+  // The simulation is paused whenever a modal or the main menu is on top.
+  const isAnyModalOpen = isGarageOpen || isMenuOpen;
+
+  // Local horn press — play the sound, and broadcast to peers if in multi.
+  const handleLocalHorn = () => {
+    setHornTrigger((h) => h + 1);
+    if (isMultiplayer) peerClient.sendHorn();
+  };
 
   // Progress along the real projected loop (0 - 100%)
   const routeProgressPercent = Math.min(
@@ -138,6 +209,9 @@ export function App() {
         cockpitAction={cockpitAction}
         onRequestCockpitMode={() => setCameraMode('cockpit')}
         onTelemetryUpdate={handleTelemetryUpdate}
+        remotePlayers={isMultiplayer ? remotePlayers : undefined}
+        remoteHornPulse={isMultiplayer ? remoteHornPulse : null}
+        onLocalSnapshot={isMultiplayer ? handleLocalSnapshot : undefined}
       />
 
       <GpsTracker fallbackCoordinates={selectedLine.stops[0]?.gpsCoords ?? '-18.9146,47.5300'} />
@@ -482,7 +556,7 @@ export function App() {
           </div>
 
           <button
-            onClick={() => setHornTrigger((h) => h + 1)}
+            onClick={handleLocalHorn}
             className="flex items-center gap-1.5 px-3 py-2.5 rounded-2xl hud-glass hover:bg-[#F4A236]/20 border border-[#F4A236]/40 text-xs font-bold text-[#F4A236] transition cursor-pointer"
             title="Klaxonner (Espace ou H)"
           >
@@ -639,6 +713,30 @@ export function App() {
         selectedVehicle={selectedVehicle}
         onSelectVehicle={(v) => setSelectedVehicle(v)}
       />
+
+      {/* MAIN MENU / MULTIPLAYER LOBBY (overlay) */}
+      <MultiplayerMenu
+        isOpen={isMenuOpen}
+        onPlaySolo={(line, vehicle) => {
+          setSelectedLine(line);
+          setSelectedVehicle(vehicle);
+          // If somehow we had a session open, close it before starting solo.
+          if (session.role) peerClient.leave();
+          setIsMenuOpen(false);
+        }}
+        onPlayMulti={(line, vehicle) => {
+          setSelectedLine(line);
+          setSelectedVehicle(vehicle);
+          setIsMenuOpen(false);
+        }}
+        initialName={playerName}
+        onNameChange={setPlayerName}
+      />
+
+      {/* IN-GAME MULTIPLAYER PANEL (overlay button + drawer) */}
+      {isMultiplayer && !isMenuOpen && (
+        <MultiplayerInGamePanel onReturnToMenu={() => setIsMenuOpen(true)} />
+      )}
     </div>
   );
 }
