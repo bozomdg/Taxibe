@@ -6,6 +6,7 @@ import * as THREE from 'three';
  */
 
 const textureCache = new Map<string, THREE.CanvasTexture>();
+const canvasCache = new Map<string, HTMLCanvasElement>();
 
 function createCanvas(w: number, h: number): [HTMLCanvasElement, CanvasRenderingContext2D] {
   const canvas = document.createElement('canvas');
@@ -28,8 +29,87 @@ function finalizeTexture(
   if (srgb) {
     tex.colorSpace = THREE.SRGBColorSpace;
   }
-  tex.anisotropy = 4;
+  tex.anisotropy = 16;
   tex.needsUpdate = true;
+  return tex;
+}
+
+/**
+ * Dérive une normal map (tangent space) d'un canvas couleur via Sobel sur la luminance.
+ * Linear (NoColorSpace) — à utiliser comme material.normalMap.
+ */
+function createNormalMapFromCanvas(
+  source: HTMLCanvasElement,
+  strength = 1.15,
+  repeatX = 1,
+  repeatY = 1
+): THREE.CanvasTexture {
+  const w = source.width;
+  const h = source.height;
+  const srcData = source.getContext('2d')!.getImageData(0, 0, w, h).data;
+  const [out, outCtx] = createCanvas(w, h);
+  const outImg = outCtx.createImageData(w, h);
+  const outData = outImg.data;
+
+  const lum = (x: number, y: number): number => {
+    const xi = ((x % w) + w) % w;
+    const yi = ((y % h) + h) % h;
+    const i = (yi * w + xi) * 4;
+    return (srcData[i] * 0.299 + srcData[i + 1] * 0.587 + srcData[i + 2] * 0.114) / 255;
+  };
+
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const tl = lum(x - 1, y - 1);
+      const t = lum(x, y - 1);
+      const tr = lum(x + 1, y - 1);
+      const l = lum(x - 1, y);
+      const r = lum(x + 1, y);
+      const bl = lum(x - 1, y + 1);
+      const b = lum(x, y + 1);
+      const br = lum(x + 1, y + 1);
+
+      const dx = (tr + 2 * r + br) - (tl + 2 * l + bl);
+      const dy = (bl + 2 * b + br) - (tl + 2 * t + tr);
+
+      let nx = -dx * strength;
+      let ny = -dy * strength;
+      const nz = 1;
+      const inv = 1 / Math.sqrt(nx * nx + ny * ny + nz * nz);
+      nx *= inv;
+      ny *= inv;
+      const nzz = nz * inv;
+
+      const i = (y * w + x) * 4;
+      outData[i] = Math.round((nx * 0.5 + 0.5) * 255);
+      outData[i + 1] = Math.round((ny * 0.5 + 0.5) * 255);
+      outData[i + 2] = Math.round((nzz * 0.5 + 0.5) * 255);
+      outData[i + 3] = 255;
+    }
+  }
+
+  outCtx.putImageData(outImg, 0, 0);
+  const tex = new THREE.CanvasTexture(out);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(repeatX, repeatY);
+  tex.colorSpace = THREE.NoColorSpace;
+  tex.anisotropy = 16;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+function getOrCreateNormal(
+  cacheKey: string,
+  sourceCanvas: HTMLCanvasElement,
+  strength: number,
+  repeatX: number,
+  repeatY: number
+): THREE.CanvasTexture {
+  const cached = textureCache.get(cacheKey);
+  if (cached) return cached;
+  const tex = createNormalMapFromCanvas(sourceCanvas, strength, repeatX, repeatY);
+  textureCache.set(cacheKey, tex);
   return tex;
 }
 
@@ -134,7 +214,17 @@ export function createAsphaltTexture(baseHex: string, isCobble: boolean): THREE.
 
   const tex = finalizeTexture(canvas, 1, 1);
   textureCache.set(key, tex);
+  canvasCache.set(key, canvas);
   return tex;
+}
+
+/** Normal map dérivée de l'asphalte/pavés (même repeat que la map couleur). */
+export function createAsphaltNormalTexture(baseHex: string, isCobble: boolean): THREE.CanvasTexture {
+  const key = `asphalt:${baseHex}:${isCobble}`;
+  createAsphaltTexture(baseHex, isCobble);
+  const canvas = canvasCache.get(key);
+  if (!canvas) throw new Error('asphalt canvas missing');
+  return getOrCreateNormal(`n:${key}`, canvas, isCobble ? 1.45 : 1.1, 1, 1);
 }
 
 /**
@@ -176,7 +266,17 @@ export function createLateriteTexture(baseHex: string): THREE.CanvasTexture {
 
   const tex = finalizeTexture(canvas, 8, 8);
   textureCache.set(key, tex);
+  canvasCache.set(key, canvas);
   return tex;
+}
+
+/** Normal map dérivée de la latérite (repeat identique à la map couleur). */
+export function createLateriteNormalTexture(baseHex: string): THREE.CanvasTexture {
+  const key = `laterite:${baseHex}`;
+  createLateriteTexture(baseHex);
+  const canvas = canvasCache.get(key);
+  if (!canvas) throw new Error('laterite canvas missing');
+  return getOrCreateNormal(`n:${key}`, canvas, 1.25, 8, 8);
 }
 
 /**
@@ -209,7 +309,17 @@ export function createBrickTexture(baseHex: string): THREE.CanvasTexture {
 
   const tex = finalizeTexture(canvas, 2, 2);
   textureCache.set(key, tex);
+  canvasCache.set(key, canvas);
   return tex;
+}
+
+/** Normal map dérivée de la brique (repeat 2×2). */
+export function createBrickNormalTexture(baseHex: string): THREE.CanvasTexture {
+  const key = `brick:${baseHex}`;
+  createBrickTexture(baseHex);
+  const canvas = canvasCache.get(key);
+  if (!canvas) throw new Error('brick canvas missing');
+  return getOrCreateNormal(`n:${key}`, canvas, 1.5, 2, 2);
 }
 
 /**
@@ -234,7 +344,17 @@ export function createRoofTileTexture(): THREE.CanvasTexture {
   }
   const tex = finalizeTexture(canvas, 2, 2);
   textureCache.set(key, tex);
+  canvasCache.set(key, canvas);
   return tex;
+}
+
+/** Normal map dérivée des tuiles de toit (repeat 2×2). */
+export function createRoofTileNormalTexture(): THREE.CanvasTexture {
+  const key = 'roof-tile';
+  createRoofTileTexture();
+  const canvas = canvasCache.get(key);
+  if (!canvas) throw new Error('roof-tile canvas missing');
+  return getOrCreateNormal(`n:${key}`, canvas, 1.6, 2, 2);
 }
 
 /**

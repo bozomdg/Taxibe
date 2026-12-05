@@ -14,6 +14,15 @@ export interface TaxibeModelRig {
   frontSteerPivots: THREE.Group[];
   slidingDoor: THREE.Group;
   steeringWheel: THREE.Group;
+  /** Mains du chauffeur posées sur le volant (tournent avec lui) */
+  wheelHands: THREE.Group;
+  /** Organes de l'habitacle cliquables en vue chauffeur */
+  cockpitControls: THREE.Object3D[];
+  ignitionKey: THREE.Group;
+  keyPivot: THREE.Group;
+  chokeKnob: THREE.Group;
+  gearLever: THREE.Group;
+  handbrakeArm: THREE.Group;
   heldBeer: THREE.Group;
   heldToka: THREE.Group;
   heldCigarette: THREE.Group;
@@ -66,7 +75,7 @@ function createBlueSunstripTexture(motto: string): THREE.CanvasTexture {
 
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
-  tex.anisotropy = 4;
+  tex.anisotropy = 16;
   tex.needsUpdate = true;
   return tex;
 }
@@ -144,7 +153,7 @@ function createTaxiBrousseSideTexture(
 
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
-  tex.anisotropy = 4;
+  tex.anisotropy = 16;
   tex.needsUpdate = true;
   return tex;
 }
@@ -977,7 +986,135 @@ export function buildMalagasyTaxibe(
   }
   chassis.add(steeringWheel);
 
-  const driverRigPosLocal = new THREE.Vector3(0.46, floorY + 0.22, dashZ - 0.65);
+  // Mains du chauffeur sur le volant : elles tournent avec lui dans les virages.
+  const wheelHands = new THREE.Group();
+  const handSkinMat = new THREE.MeshStandardMaterial({ color: 0x7c5032, roughness: 0.74 });
+  [-1, 1].forEach((side) => {
+    const hand = new THREE.Mesh(new THREE.SphereGeometry(0.043, 8, 8), handSkinMat);
+    hand.scale.set(0.82, 0.9, 1.35);
+    hand.position.set(side * 0.185, -0.012, 0.03);
+    wheelHands.add(hand);
+    const thumb = new THREE.Mesh(new THREE.SphereGeometry(0.022, 6, 6), handSkinMat);
+    thumb.position.set(side * 0.152, 0.028, 0.055);
+    wheelHands.add(thumb);
+  });
+  steeringWheel.add(wheelHands);
+
+  // --- POSTE DE CONDUITE INTERACTIF (clic souris en vue première personne) ---
+  const cockpitDarkMat = new THREE.MeshStandardMaterial({
+    color: 0x1f2937,
+    roughness: 0.55,
+    metalness: 0.3
+  });
+  const cockpitRubberMat = new THREE.MeshStandardMaterial({ color: 0x111827, roughness: 0.68 });
+  const cockpitIvoryMat = new THREE.MeshStandardMaterial({ color: 0xf5f5f4, roughness: 0.55 });
+
+  /** Zone de clic invisible et généreuse : les petits organes restent faciles à viser. */
+  const addHitZone = (
+    parent: THREE.Object3D,
+    x: number,
+    y: number,
+    z: number,
+    radius = 0.08
+  ) => {
+    const zone = new THREE.Mesh(
+      new THREE.SphereGeometry(radius, 8, 6),
+      new THREE.MeshBasicMaterial({ transparent: true, opacity: 0, depthWrite: false })
+    );
+    zone.position.set(x, y, z);
+    parent.add(zone);
+  };
+
+  // 1. Clé de contact / neiman, à droite du volant
+  const ignitionKey = new THREE.Group();
+  ignitionKey.position.set(0.76, waistY + 0.03, dashZ - 0.25);
+  ignitionKey.userData.cockpitControl = 'ignition';
+  const ignitionBarrel = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.03, 0.033, 0.06, 10),
+    cockpitDarkMat
+  );
+  ignitionBarrel.rotation.x = Math.PI / 2;
+  ignitionBarrel.position.z = 0.01;
+  ignitionKey.add(ignitionBarrel);
+  const ignitionRing = new THREE.Mesh(new THREE.TorusGeometry(0.027, 0.007, 6, 14), chromeMat);
+  ignitionRing.position.z = -0.026;
+  ignitionKey.add(ignitionRing);
+  const keyPivot = new THREE.Group();
+  keyPivot.position.z = -0.034;
+  const keyBlade = new THREE.Mesh(new THREE.BoxGeometry(0.013, 0.024, 0.045), chromeMat);
+  keyBlade.position.z = -0.02;
+  keyPivot.add(keyBlade);
+  const keyHead = new THREE.Mesh(new THREE.BoxGeometry(0.055, 0.03, 0.012), cockpitRubberMat);
+  keyHead.position.z = -0.048;
+  keyPivot.add(keyHead);
+  ignitionKey.add(keyPivot);
+  addHitZone(ignitionKey, 0, 0, -0.03, 0.075);
+  chassis.add(ignitionKey);
+
+  // 2. Tirette de starter (choke), à gauche du volant
+  const chokeKnob = new THREE.Group();
+  chokeKnob.position.set(0.16, waistY + 0.035, dashZ - 0.235);
+  chokeKnob.userData.cockpitControl = 'choke';
+  chokeKnob.userData.restZ = chokeKnob.position.z;
+  const chokeRod = new THREE.Mesh(new THREE.CylinderGeometry(0.008, 0.008, 0.085, 6), chromeMat);
+  chokeRod.rotation.x = Math.PI / 2;
+  chokeRod.position.z = -0.042;
+  chokeKnob.add(chokeRod);
+  const chokeGrip = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.032, 0.032, 0.042, 12),
+    cockpitRubberMat
+  );
+  chokeGrip.rotation.x = Math.PI / 2;
+  chokeGrip.position.z = -0.095;
+  chokeKnob.add(chokeGrip);
+  addHitZone(chokeKnob, 0, 0, -0.1, 0.08);
+  chassis.add(chokeKnob);
+
+  // 3. Levier de vitesses au plancher
+  const gearLever = new THREE.Group();
+  gearLever.position.set(0.12, floorY + 0.26, dashZ + 0.38);
+  gearLever.userData.cockpitControl = 'gear';
+  const gearBoot = new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.095, 0.09, 10), interiorMat);
+  gearBoot.position.y = -0.09;
+  gearLever.add(gearBoot);
+  const gearShaft = new THREE.Mesh(new THREE.CylinderGeometry(0.013, 0.016, 0.3, 8), chromeMat);
+  gearShaft.position.y = 0.15;
+  gearLever.add(gearShaft);
+  const gearKnob = new THREE.Mesh(new THREE.SphereGeometry(0.042, 10, 8), cockpitIvoryMat);
+  gearKnob.position.y = 0.3;
+  gearLever.add(gearKnob);
+  addHitZone(gearLever, 0, 0.24, 0, 0.085);
+  addHitZone(gearLever, 0, 0.08, 0, 0.07);
+  chassis.add(gearLever);
+
+  // 4. Frein à main, à droite du siège conducteur
+  const handbrakeLever = new THREE.Group();
+  handbrakeLever.position.set(0.62, floorY + 0.16, dashZ + 0.3);
+  handbrakeLever.userData.cockpitControl = 'handbrake';
+  const handbrakeBase = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.07, 0.17), cockpitDarkMat);
+  handbrakeLever.add(handbrakeBase);
+  const handbrakeArm = new THREE.Group();
+  handbrakeArm.position.set(0, 0.03, 0);
+  const handbrakeRod = new THREE.Mesh(new THREE.CylinderGeometry(0.011, 0.011, 0.3, 8), chromeMat);
+  handbrakeRod.position.y = 0.15;
+  handbrakeArm.add(handbrakeRod);
+  const handbrakeGrip = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.024, 0.024, 0.12, 10),
+    cockpitRubberMat
+  );
+  handbrakeGrip.position.y = 0.3;
+  handbrakeArm.add(handbrakeGrip);
+  const handbrakeButton = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.012, 0.012, 0.02, 8),
+    cockpitIvoryMat
+  );
+  handbrakeButton.position.y = 0.365;
+  handbrakeArm.add(handbrakeButton);
+  addHitZone(handbrakeArm, 0, 0.3, 0, 0.09);
+  handbrakeLever.add(handbrakeArm);
+  chassis.add(handbrakeLever);
+
+  const driverRigPosLocal = new THREE.Vector3(0.46, floorY + 0.14, dashZ - 1.0);
   const driverRig = createArticulatedPerson(12, true);
   driverRig.group.position.copy(driverRigPosLocal);
   chassis.add(driverRig.group);
@@ -1368,6 +1505,13 @@ export function buildMalagasyTaxibe(
     frontSteerPivots,
     slidingDoor,
     steeringWheel,
+    wheelHands,
+    cockpitControls: [ignitionKey, chokeKnob, gearLever, handbrakeLever],
+    ignitionKey,
+    keyPivot,
+    chokeKnob,
+    gearLever,
+    handbrakeArm,
     heldBeer,
     heldToka,
     heldCigarette,

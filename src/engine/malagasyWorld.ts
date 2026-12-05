@@ -2,10 +2,14 @@ import * as THREE from 'three';
 import { TaxibeLine } from '../data/madagascarData';
 import {
   createAsphaltTexture,
+  createAsphaltNormalTexture,
   createBrickTexture,
+  createBrickNormalTexture,
   createLateriteTexture,
+  createLateriteNormalTexture,
   createRicePaddyTexture,
-  createRoofTileTexture
+  createRoofTileTexture,
+  createRoofTileNormalTexture
 } from './proceduralTextures';
 import { RoadQuery } from './vehiclePhysics';
 import { ArticulatedPersonRig, createArticulatedPerson } from './malagasyCharacters';
@@ -81,6 +85,8 @@ function buildContinuousRoadAndTerrain(
 
   const roadMat = new THREE.MeshStandardMaterial({
     map: roadTex,
+    normalMap: createAsphaltNormalTexture(line.roadHex, isCobble),
+    normalScale: new THREE.Vector2(0.85, 0.85),
     roughness: isCobble ? 0.85 : 0.82,
     metalness: 0.05
   });
@@ -331,6 +337,8 @@ function buildContinuousRoadAndTerrain(
   lateriteTex.repeat.set(14, numSteps * 0.25);
   const terrainMat = new THREE.MeshStandardMaterial({
     map: lateriteTex,
+    normalMap: createLateriteNormalTexture(line.groundHex),
+    normalScale: new THREE.Vector2(0.9, 0.9),
     roughness: 0.94,
     metalness: 0.02
   });
@@ -935,11 +943,15 @@ export function buildMalagasyWorld(
     (hex) =>
       new THREE.MeshStandardMaterial({
         map: createBrickTexture(hex),
+        normalMap: createBrickNormalTexture(hex),
+        normalScale: new THREE.Vector2(0.75, 0.75),
         roughness: 0.88
       })
   );
   const roofMat = new THREE.MeshStandardMaterial({
     map: createRoofTileTexture(),
+    normalMap: createRoofTileNormalTexture(),
+    normalScale: new THREE.Vector2(0.8, 0.8),
     roughness: 0.84
   });
   const whiteWoodMat = new THREE.MeshStandardMaterial({ color: 0xfaf6f0, roughness: 0.62 });

@@ -90,6 +90,11 @@ export const GarageModal: React.FC<GarageModalProps> = ({
                         {v.name}
                       </h4>
                       <div className="text-xs text-[#D6C7B8]">{v.model}</div>
+                      {v.id === 'mercedes-307d' && (
+                        <div className="inline-flex mt-2 rounded-full border border-[#34A853]/40 bg-[#34A853]/10 px-2.5 py-1 text-[10px] font-bold uppercase tracking-wide text-[#86EFAC]">
+                          Modèle 3D personnalisé chargé
+                        </div>
+                      )}
 
                       {/* Visual Color Preview Bar */}
                       <div className="mt-3 h-6 rounded-lg overflow-hidden flex border border-white/20">

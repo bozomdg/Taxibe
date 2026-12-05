@@ -113,6 +113,61 @@ function canvasTex(w: number, h: number, draw: (c: CanvasRenderingContext2D) => 
     t.wrapS = t.wrapT = THREE.RepeatWrapping;
     t.repeat.set(rx, ry);
     t.colorSpace = THREE.SRGBColorSpace;
+    t.anisotropy = 16;
+    t.needsUpdate = true;
+    return t;
+}
+
+/** Normal map dérivée d'un canvas local (Sobel sur la luminance). */
+function canvasNormalTex(
+    source: HTMLCanvasElement,
+    rx = 1,
+    ry = 1,
+    strength = 1.2
+): THREE.CanvasTexture {
+    const w = source.width;
+    const h = source.height;
+    const src = source.getContext('2d')!.getImageData(0, 0, w, h).data;
+    const out = document.createElement('canvas');
+    out.width = w;
+    out.height = h;
+    const octx = out.getContext('2d')!;
+    const img = octx.createImageData(w, h);
+    const d = img.data;
+    const lum = (x: number, y: number) => {
+        const xi = ((x % w) + w) % w;
+        const yi = ((y % h) + h) % h;
+        const i = (yi * w + xi) * 4;
+        return (src[i] * 0.299 + src[i + 1] * 0.587 + src[i + 2] * 0.114) / 255;
+    };
+    for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+            const dx =
+                (lum(x + 1, y - 1) + 2 * lum(x + 1, y) + lum(x + 1, y + 1)) -
+                (lum(x - 1, y - 1) + 2 * lum(x - 1, y) + lum(x - 1, y + 1));
+            const dy =
+                (lum(x - 1, y + 1) + 2 * lum(x, y + 1) + lum(x + 1, y + 1)) -
+                (lum(x - 1, y - 1) + 2 * lum(x, y - 1) + lum(x + 1, y - 1));
+            let nx = -dx * strength;
+            let ny = -dy * strength;
+            const nz = 1;
+            const inv = 1 / Math.sqrt(nx * nx + ny * ny + 1);
+            nx *= inv;
+            ny *= inv;
+            const i = (y * w + x) * 4;
+            d[i] = Math.round((nx * 0.5 + 0.5) * 255);
+            d[i + 1] = Math.round((ny * 0.5 + 0.5) * 255);
+            d[i + 2] = Math.round((nz * inv * 0.5 + 0.5) * 255);
+            d[i + 3] = 255;
+        }
+    }
+    octx.putImageData(img, 0, 0);
+    const t = new THREE.CanvasTexture(out);
+    t.wrapS = t.wrapT = THREE.RepeatWrapping;
+    t.repeat.set(rx, ry);
+    t.colorSpace = THREE.NoColorSpace;
+    t.anisotropy = 16;
+    t.needsUpdate = true;
     return t;
 }
 
@@ -182,7 +237,11 @@ export function buildRoadOverhaul(
     };
 
     // 1. Trottoirs dallés des deux côtés
-    const paveTex = canvasTex(128, 128, (c) => {
+    const paveCanvas = document.createElement('canvas');
+    paveCanvas.width = 128;
+    paveCanvas.height = 128;
+    {
+        const c = paveCanvas.getContext('2d')!;
         c.fillStyle = '#b9b1a4';
         c.fillRect(0, 0, 128, 128);
         c.strokeStyle = 'rgba(60,52,44,0.45)';
@@ -195,8 +254,20 @@ export function buildRoadOverhaul(
             c.fillStyle = `rgba(${i % 2 ? '255,255,255' : '0,0,0'},0.05)`;
             c.fillRect((i * 37) % 128, (i * 91) % 128, 3, 3);
         }
+    }
+    const paveTex = new THREE.CanvasTexture(paveCanvas);
+    paveTex.wrapS = paveTex.wrapT = THREE.RepeatWrapping;
+    paveTex.colorSpace = THREE.SRGBColorSpace;
+    paveTex.anisotropy = 16;
+    paveTex.needsUpdate = true;
+    const paveNormal = canvasNormalTex(paveCanvas, 1, 1, 1.35);
+    const paveMat = new THREE.MeshStandardMaterial({
+        map: paveTex,
+        normalMap: paveNormal,
+        normalScale: new THREE.Vector2(0.8, 0.8),
+        roughness: 0.95,
+        side: THREE.DoubleSide
     });
-    const paveMat = new THREE.MeshStandardMaterial({ map: paveTex, roughness: 0.95, side: THREE.DoubleSide });
     ribbon(-120, L + 320, 9.9, 6.2, 0.16, paveMat);
     ribbon(-120, L + 320, -6.2, -9.9, 0.16, paveMat);
 
@@ -395,11 +466,29 @@ export function buildRoadOverhaul(
     });
     g.add(walls, roofs, trunks, crowns);
 
-    // 8. Piétons sur les trottoirs (affichés seulement près du bus)
-    const peds = Array.from({ length: 36 }, (_, i) => {
-        const rig = createArticulatedPerson(300 + i, false);
+    // 8. Piétons + vendeurs sur les trottoirs (affichés seulement près du bus)
+    const peds = Array.from({ length: 72 }, (_, i) => {
+        const isVendor = i % 5 === 0;
+        const rig = createArticulatedPerson(300 + i + (isVendor ? 400 : 0), false);
+        if (isVendor) {
+            const basin = new THREE.Mesh(
+                new THREE.CylinderGeometry(0.28, 0.22, 0.15, 10),
+                new THREE.MeshStandardMaterial({
+                    color: [0x2563eb, 0xdc2626, 0x16a34a, 0xf59e0b][i % 4],
+                    roughness: 0.7
+                })
+            );
+            basin.position.y = 0.3;
+            rig.head.add(basin);
+        }
         g.add(rig.group);
-        return { rig, z: 40 + rnd(i * 5.3) * (L - 80), v: (rnd(i * 2.1) < 0.5 ? -1 : 1) * (0.9 + rnd(i) * 0.7), off: (i % 2 ? 1 : -1) * (8.0 + rnd(i * 7) * 1.4), ph: rnd(i) * 6 };
+        return {
+            rig,
+            z: 40 + rnd(i * 5.3) * (L - 80),
+            v: (rnd(i * 2.1) < 0.5 ? -1 : 1) * (0.9 + rnd(i) * 0.7),
+            off: (i % 2 ? 1 : -1) * (7.6 + rnd(i * 7) * 1.8),
+            ph: rnd(i) * 6
+        };
     });
 
     return {

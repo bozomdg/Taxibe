@@ -174,8 +174,8 @@ export function animatePersonWalk(rig: ArticulatedPersonRig, phase: number, ampl
 
 export function resetPersonPose(rig: ArticulatedPersonRig) {
   rig.head.rotation.set(0, 0, 0);
-  rig.leftLeg.rotation.x = 0;
-  rig.rightLeg.rotation.x = 0;
-  rig.leftArm.rotation.x = 0;
-  rig.rightArm.rotation.x = 0;
+  rig.leftLeg.rotation.set(0, 0, 0);
+  rig.rightLeg.rotation.set(0, 0, 0);
+  rig.leftArm.rotation.set(0, 0, 0);
+  rig.rightArm.rotation.set(0, 0, 0);
 }

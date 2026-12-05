@@ -1,4 +1,4 @@
-import { useState, useCallback } from 'react';
+import { useState, useCallback, useEffect } from 'react';
 import {
   MapPin,
   Volume2,
@@ -17,7 +17,9 @@ import {
   ChevronUp,
   ChevronDown,
   ChevronLeft,
-  ChevronRight
+  ChevronRight,
+  Thermometer,
+  Gauge
 } from 'lucide-react';
 import {
   TAXIBE_LINES,
@@ -36,6 +38,95 @@ import { soundEngine } from './utils/soundEffects';
 import { getRouteFrame } from './engine/tanaGeo';
 import { TaxibeRadio } from './components/TaxibeRadio';
 import { GpsTracker } from './components/GpsTracker';
+import { DrivingControlsCard } from './components/DrivingControlsCard';
+
+interface DriveWarning {
+  text: string;
+  classes: string;
+}
+
+/** Libellé + couleur de l'état moteur (conduite manuelle). */
+function engineStatusOf(telemetry: TelemetryState): { label: string; classes: string } {
+  switch (telemetry.engineState) {
+    case 'running':
+      return {
+        label: telemetry.coolantTemp < 45 ? 'MOTEUR FROID' : 'EN MARCHE',
+        classes:
+          telemetry.coolantTemp < 45
+            ? 'bg-[#38BDF8]/20 text-[#7DD3FC]'
+            : 'bg-[#34A853]/20 text-[#86EFAC]'
+      };
+    case 'cranking':
+      return { label: 'DÉMARREUR', classes: 'bg-[#F4A236]/25 text-[#FDE9C9]' };
+    case 'stalled':
+      return { label: 'CALÉ', classes: 'bg-[#DC2626]/30 text-[#FCA5A5] animate-pulse' };
+    default:
+      return { label: 'MOTEUR COUPÉ', classes: 'bg-white/10 text-[#D6C7B8]' };
+  }
+}
+
+/** Alertes mécaniques prioritaires affichées dans le HUD. */
+function driveWarningsOf(telemetry: TelemetryState): DriveWarning[] {
+  const out: DriveWarning[] = [];
+  if (telemetry.engineState === 'stalled') {
+    out.push({
+      text: 'MOTEUR CALÉ — maintiens X + C puis I pour relancer',
+      classes: 'bg-[#DC2626]/25 text-[#FCA5A5]'
+    });
+  }
+  if (telemetry.engineState === 'off' && telemetry.coolantTemp < 45) {
+    out.push({
+      text: 'Moteur froid : starter (C) obligatoire pour démarrer',
+      classes: 'bg-[#F4A236]/20 text-[#FDE9C9]'
+    });
+  }
+  if (telemetry.chokePercent > 55 && telemetry.coolantTemp > 70) {
+    out.push({
+      text: 'Starter encore tiré à chaud : le moteur va se noyer',
+      classes: 'bg-[#F4A236]/20 text-[#FDE9C9]'
+    });
+  }
+  if (telemetry.coolantTemp > 105) {
+    out.push({
+      text: `SURCHAUFFE ${telemetry.coolantTemp}°C — lève le pied, le joint de culasse va lâcher`,
+      classes: 'bg-[#DC2626]/30 text-[#FCA5A5]'
+    });
+  }
+  if (telemetry.engineHealth <= 40 && telemetry.engineHealth > 0) {
+    out.push({
+      text: `Moteur fatigué (${telemetry.engineHealth} %) : surrégime ou surchauffe`,
+      classes: 'bg-[#DC2626]/20 text-[#FCA5A5]'
+    });
+  }
+  if (telemetry.engineHealth <= 0) {
+    out.push({
+      text: 'MOTEUR DÉTRUIT — plus aucun démarrage possible',
+      classes: 'bg-[#DC2626]/40 text-white'
+    });
+  }
+  if (telemetry.clutchWear > 65) {
+    out.push({
+      text: `Embrayage usé (${telemetry.clutchWear} %) : il patine sous les gaz`,
+      classes: 'bg-[#F4A236]/20 text-[#FDE9C9]'
+    });
+  }
+  if (telemetry.clutchSlip > 45 && telemetry.engineState === 'running') {
+    out.push({
+      text: 'Embrayage qui patine — relâche la pédale X plus franchement',
+      classes: 'bg-white/10 text-[#FAF6F0]'
+    });
+  }
+  if (telemetry.wheelSlip > 30) {
+    out.push({
+      text: 'Les roues motrices patinent — lève un peu le pied',
+      classes: 'bg-white/10 text-[#FAF6F0]'
+    });
+  }
+  if (telemetry.fuelPercent <= 4) {
+    out.push({ text: 'Panne sèche imminente', classes: 'bg-[#DC2626]/25 text-[#FCA5A5]' });
+  }
+  return out;
+}
 
 export function App() {
   const [selectedLine, setSelectedLine] = useState<TaxibeLine>(TAXIBE_LINES[0]);
@@ -62,8 +153,36 @@ export function App() {
     throttle: false,
     brake: false,
     left: false,
-    right: false
+    right: false,
+    clutch: false,
+    starter: false,
+    choke: false,
+    shiftUp: false,
+    shiftDown: false,
+    handbrake: false
   });
+
+  // Conduite manuelle « My Summer Car » (false) ou conduite assistée (true)
+  const [assistMode, setAssistMode] = useState<boolean>(false);
+  const toggleAssist = () => setAssistMode((prev) => !prev);
+  const setTouchHold = useCallback(
+    (
+      key: 'clutch' | 'starter' | 'choke' | 'shiftUp' | 'shiftDown' | 'handbrake',
+      value: boolean
+    ) => {
+      setTouchControls((c) => ({ ...c, [key]: value }));
+    },
+    []
+  );
+
+  // Touche P : basculer conduite manuelle / assistée
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.code === 'KeyP') setAssistMode((prev) => !prev);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
   // Live 3D Telemetry state
   const [telemetry, setTelemetry] = useState<TelemetryState>({
@@ -85,7 +204,20 @@ export function App() {
     receveurMood: 'call',
     currentGps: TAXIBE_LINES[0].stops[0].gpsCoords,
     gear: 'N',
-    rpm: 780,
+    rpm: 0,
+    engineState: 'off',
+    engineHealth: 100,
+    engineTorqueNm: 0,
+    coolantTemp: 28,
+    clutchWear: 0,
+    clutchPercent: 100,
+    clutchSlip: 0,
+    wheelSlip: 0,
+    chokePercent: 0,
+    limiterActive: false,
+    redlineRpm: 3900,
+    limiterRpm: 4150,
+    assist: false,
     roadGradePercent: 0,
     surfaceType: 'asphalt',
     isDrifting: false,
@@ -95,6 +227,8 @@ export function App() {
     intoxication: 0,
     cigaretteCount: 5,
     cockpitMessage: 'Touches 1 / 2 / 3 : boire ou fumer, même en roulant.',
+    cockpitHint:
+      'Vue chauffeur : clique la clé, la tirette de starter, le levier de vitesses ou le frein à main.',
     worldEventMessage: '',
     worldEventType: null
   });
@@ -124,6 +258,18 @@ export function App() {
   );
   const selectedRouteFrame = getRouteFrame(selectedLine.id);
 
+  const engineStatus = engineStatusOf(telemetry);
+  const rpmPercent = Math.min(100, (telemetry.rpm / Math.max(1, telemetry.limiterRpm)) * 100);
+  const redlinePercent = (telemetry.redlineRpm / Math.max(1, telemetry.limiterRpm)) * 100;
+  const tachColor = telemetry.limiterActive
+    ? '#DC2626'
+    : telemetry.rpm > telemetry.redlineRpm
+      ? '#E05A2B'
+      : telemetry.rpm > telemetry.redlineRpm * 0.75
+        ? '#F4A236'
+        : '#34A853';
+  const driveWarnings = driveWarningsOf(telemetry);
+
   return (
     <div className="relative w-screen h-screen overflow-hidden bg-[#1C1613] select-none">
       {/* 100vw x 100vh 3D WebGL Madagascar Viewport */}
@@ -138,6 +284,7 @@ export function App() {
         cockpitAction={cockpitAction}
         onRequestCockpitMode={() => setCameraMode('cockpit')}
         onTelemetryUpdate={handleTelemetryUpdate}
+        assistMode={assistMode}
       />
 
       <GpsTracker fallbackCoordinates={selectedLine.stops[0]?.gpsCoords ?? '-18.9146,47.5300'} />
@@ -290,6 +437,9 @@ export function App() {
               </div>
               <div className="text-[11px] text-amber-200/90 mt-1.5 leading-snug">
                 {telemetry.cockpitMessage}
+              </div>
+              <div className="text-[11px] text-[#D6C7B8] mt-1 leading-snug">
+                {telemetry.cockpitHint}
               </div>
             </div>
           ) : (
@@ -533,7 +683,7 @@ export function App() {
                   ? 'bg-[#DC2626]/25 border-[#DC2626] text-[#FCA5A5]'
                   : 'bg-[#F4A236]/20 border-[#F4A236]/50 text-[#F4A236]'
                   }`}
-                title="Boîte 5 vitesses + Marche Arrière"
+                title="Boîte manuelle 5 rapports + marche arrière (E / R avec l’embrayage X)"
               >
                 {telemetry.gear}
               </span>
@@ -550,9 +700,17 @@ export function App() {
           </div>
         </div>
 
-        {/* RPM & Surface Indicator */}
+        {/* État moteur & revêtement */}
         <div className="mt-2 flex items-center justify-between text-[10px] font-mono-num text-[#D6C7B8]">
-          <span>{telemetry.rpm} RPM</span>
+          <span className="flex items-center gap-1.5">
+            <span className={`px-1.5 py-0.5 rounded font-bold ${engineStatus.classes}`}>
+              {engineStatus.label}
+            </span>
+            <span>{telemetry.rpm} tr/min</span>
+            {telemetry.limiterActive && (
+              <span className="text-[#FCA5A5] font-bold animate-pulse">COUPURE</span>
+            )}
+          </span>
           <span
             className={`px-1.5 py-0.5 rounded ${telemetry.surfaceType === 'laterite'
               ? 'bg-[#B9381E]/30 text-[#FDBA74]'
@@ -570,20 +728,134 @@ export function App() {
           </span>
         </div>
 
-        {/* Speed / RPM Bar */}
-        <div className="mt-1.5 h-2 rounded-full bg-black/50 overflow-hidden">
+        {/* Compte-tours avec zone rouge et coupure d’allumage */}
+        <div className="relative mt-1.5 h-2.5 rounded-full bg-black/50 overflow-hidden">
           <div
-            className="h-full transition-all duration-100 rounded-full"
-            style={{
-              width: `${Math.min(100, (telemetry.rpm / 4200) * 100)}%`,
-              backgroundColor:
-                telemetry.rpm > 3400 ? '#E05A2B' : '#34A853'
-            }}
+            className="absolute inset-y-0 right-0 bg-[#DC2626]/30"
+            style={{ width: `${Math.max(0, 100 - redlinePercent)}%` }}
+          />
+          <div
+            className="h-full transition-all duration-100 rounded-full relative"
+            style={{ width: `${rpmPercent}%`, backgroundColor: tachColor }}
           />
         </div>
 
-        {/* Suspension (Lavaka damage) & Fuel */}
+        {/* Embrayage + grille de boîte manuelle */}
+        <div className="mt-2 flex items-end justify-between gap-3">
+          <div className="flex-1">
+            <div className="flex items-center justify-between text-[10px] font-mono-num text-[#D6C7B8]">
+              <span>
+                Embrayage{' '}
+                {telemetry.clutchPercent > 55
+                  ? '· débrayé'
+                  : telemetry.clutchSlip > 22
+                    ? '· patine'
+                    : '· embrayé'}
+              </span>
+              <span>{telemetry.clutchPercent}%</span>
+            </div>
+            <div className="mt-1 h-1.5 rounded-full bg-black/50 overflow-hidden">
+              <div
+                className="h-full transition-all"
+                style={{
+                  width: `${telemetry.clutchPercent}%`,
+                  backgroundColor:
+                    telemetry.clutchPercent > 55 ? '#E05A2B' : '#F4A236'
+                }}
+              />
+            </div>
+          </div>
+          <div className="flex items-center gap-0.5">
+            {['R', 'N', '1', '2', '3', '4', '5'].map((g) => (
+              <span
+                key={g}
+                className={`w-4 h-4 rounded flex items-center justify-center text-[10px] font-mono-num font-bold ${
+                  telemetry.gear === g
+                    ? g === 'R'
+                      ? 'bg-[#DC2626] text-white'
+                      : 'bg-[#F4A236] text-[#1C1613]'
+                    : 'bg-white/10 text-[#D6C7B8]'
+                }`}
+              >
+                {g}
+              </span>
+            ))}
+          </div>
+        </div>
+
+        {/* Alertes mécaniques du moment */}
+        {driveWarnings.length > 0 && (
+          <div className="mt-2 space-y-1">
+            {driveWarnings.map((w) => (
+              <div
+                key={w.text}
+                className={`px-2 py-1 rounded-lg text-[10px] font-bold ${w.classes}`}
+              >
+                {w.text}
+              </div>
+            ))}
+          </div>
+        )}
+
+        {/* Mécanique : moteur / embrayage / suspension / carburant */}
         <div className="mt-3 pt-2.5 border-t border-white/10 grid grid-cols-2 gap-3 text-xs">
+          <div>
+            <div className="flex items-center justify-between text-[11px] text-[#D6C7B8]">
+              <span className="flex items-center gap-1">
+                <Thermometer className="w-3.5 h-3.5 text-[#E05A2B]" />
+                Moteur
+              </span>
+              <span className="font-mono-num font-bold text-white">
+                {telemetry.engineHealth}% · {telemetry.coolantTemp}°C
+              </span>
+            </div>
+            <div className="mt-1 h-1.5 rounded-full bg-black/50 overflow-hidden">
+              <div
+                className="h-full transition-all"
+                style={{
+                  width: `${telemetry.engineHealth}%`,
+                  backgroundColor:
+                    telemetry.engineHealth > 60
+                      ? '#34A853'
+                      : telemetry.engineHealth > 25
+                        ? '#F4A236'
+                        : '#DC2626'
+                }}
+              />
+            </div>
+            <div className="mt-1 h-1 rounded-full bg-black/50 overflow-hidden">
+              <div
+                className="h-full transition-all"
+                style={{
+                  width: `${Math.min(100, (telemetry.coolantTemp / 120) * 100)}%`,
+                  backgroundColor: telemetry.coolantTemp > 105 ? '#DC2626' : '#38BDF8'
+                }}
+              />
+            </div>
+          </div>
+
+          <div>
+            <div className="flex items-center justify-between text-[11px] text-[#D6C7B8]">
+              <span className="flex items-center gap-1">
+                <Gauge className="w-3.5 h-3.5 text-[#F4A236]" />
+                Embrayage
+              </span>
+              <span className="font-mono-num font-bold text-white">{telemetry.clutchWear}%</span>
+            </div>
+            <div className="mt-1 h-1.5 rounded-full bg-black/50 overflow-hidden">
+              <div
+                className="h-full transition-all"
+                style={{
+                  width: `${telemetry.clutchWear}%`,
+                  backgroundColor: telemetry.clutchWear > 60 ? '#DC2626' : '#F4A236'
+                }}
+              />
+            </div>
+            <div className="mt-1 text-[10px] font-mono-num text-[#D6C7B8]">
+              starter {telemetry.chokePercent}% · glissement {telemetry.clutchSlip}%
+            </div>
+          </div>
+
           <div>
             <div className="flex items-center justify-between text-[11px] text-[#D6C7B8]">
               <span className="flex items-center gap-1">
@@ -625,6 +897,21 @@ export function App() {
           </div>
         </div>
       </div>
+
+      {/* =====================================================================
+          CONDUITE MANUELLE « MY SUMMER CAR » : TOUCHES, AIDES & DÉMARRAGE
+         ===================================================================== */}
+      <DrivingControlsCard
+        telemetry={telemetry}
+        assistMode={assistMode}
+        onToggleAssist={toggleAssist}
+        onTouchHold={setTouchHold}
+        touchDriving={{
+          clutch: touchControls.clutch,
+          starter: touchControls.starter,
+          choke: touchControls.choke
+        }}
+      />
 
       {/* =====================================================================
           MODALS: BLUEPRINT (TECH STACK, GOOGLE MAPS ATLAS & IDEAS) & GARAGE
