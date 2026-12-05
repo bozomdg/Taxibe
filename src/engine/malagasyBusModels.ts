@@ -1,3 +1,4 @@
+
 import * as THREE from 'three';
 import { TaxibeLine, TaxibeVehicleSpec } from '../data/madagascarData';
 import {
@@ -5,6 +6,8 @@ import {
   createLineSignTexture
 } from './proceduralTextures';
 import { ArticulatedPersonRig, createArticulatedPerson } from './malagasyCharacters';
+import { buildCockpitModel, buildWipers, type CockpitArms } from './cockpitModel';
+export type { CockpitArms } from './cockpitModel';
 
 export interface TaxibeModelRig {
   root: THREE.Group;
@@ -14,15 +17,40 @@ export interface TaxibeModelRig {
   frontSteerPivots: THREE.Group[];
   slidingDoor: THREE.Group;
   steeringWheel: THREE.Group;
-  /** Mains du chauffeur posées sur le volant (tournent avec lui) */
+  /** Mains du chauffeur */
   wheelHands: THREE.Group;
+  cockpitLeftHand: THREE.Group;
+  cockpitRightHand: THREE.Group;
+  cockpitLeftWheelAnchor: THREE.Object3D;
+  cockpitRightWheelAnchor: THREE.Object3D;
+  /** Groupe complet de l'habitacle (tableau de bord, coque intérieure, volant) */
+  cockpitGroup: THREE.Group;
+  /** Avant-bras reliés aux poignets */
+  cockpitArms: CockpitArms;
+  /** Aiguilles du combiné d'instruments */
+  instrumentNeedles: {
+    speed: THREE.Object3D;
+    tach: THREE.Object3D;
+    fuel: THREE.Object3D;
+    temp: THREE.Object3D;
+  };
+  /** Essuie-glaces (pivots animés) */
+  wipers: THREE.Group[];
   /** Organes de l'habitacle cliquables en vue chauffeur */
   cockpitControls: THREE.Object3D[];
   ignitionKey: THREE.Group;
   keyPivot: THREE.Group;
   chokeKnob: THREE.Group;
   gearLever: THREE.Group;
+  gearKnob: THREE.Object3D;
   handbrakeArm: THREE.Group;
+  handbrakeGrip: THREE.Object3D;
+  headlightStalk: THREE.Group;
+  wiperStalk: THREE.Group;
+  headlightLamp: THREE.Mesh;
+  headlightMat: THREE.MeshStandardMaterial;
+  headlightBeams: THREE.SpotLight[];
+  updateOdometer: (totalKm: number) => void;
   heldBeer: THREE.Group;
   heldToka: THREE.Group;
   heldCigarette: THREE.Group;
@@ -51,7 +79,6 @@ function createBlueSunstripTexture(motto: string): THREE.CanvasTexture {
   canvas.width = 512;
   canvas.height = 96;
   const ctx = canvas.getContext('2d')!;
-
   const grad = ctx.createLinearGradient(0, 0, 0, 96);
   grad.addColorStop(0, '#0c4a6e');
   grad.addColorStop(0.55, '#0284c7');
@@ -163,7 +190,6 @@ function createTaxiBrousseSideTexture(
  */
 function createSculptedWheel(radius: number, width: number, isDualRear = false): THREE.Group {
   const wheelGroup = new THREE.Group();
-
   const tireMat = new THREE.MeshStandardMaterial({
     color: 0x1b1c20,
     roughness: 0.9,
@@ -183,7 +209,6 @@ function createSculptedWheel(radius: number, width: number, isDualRear = false):
   const buildSingleTire = (xOffset: number, flipDish: boolean) => {
     const unit = new THREE.Group();
     unit.position.x = xOffset;
-
     const hw = width * 0.5;
     const rRim = radius * 0.55;
     const rMid = radius * 0.82;
@@ -232,7 +257,6 @@ function createSculptedWheel(radius: number, width: number, isDualRear = false):
       lug.position.set(0, Math.cos(a) * rRim * 0.42, Math.sin(a) * rRim * 0.42);
       unit.add(lug);
     }
-
     return unit;
   };
 
@@ -243,7 +267,6 @@ function createSculptedWheel(radius: number, width: number, isDualRear = false):
   } else {
     wheelGroup.add(buildSingleTire(0, false));
   }
-
   return wheelGroup;
 }
 
@@ -288,12 +311,10 @@ function createLoftedBodyGeometry(stations: HullStation[]): THREE.BufferGeometry
   const positions: number[] = [];
   const uvs: number[] = [];
   const indices: number[] = [];
-
   for (let s = 0; s < stations.length; s++) {
     const st = stations[s];
     const ySh = st.yMid + (st.yRoofEdge - st.yMid) * 0.55;
     const hwSh = THREE.MathUtils.lerp(st.halfWMid, st.halfWTop, 0.48);
-
     const ring: [number, number][] = [
       [st.halfWBot, st.yBot],
       [st.halfWMid, st.yMid],
@@ -306,13 +327,11 @@ function createLoftedBodyGeometry(stations: HullStation[]): THREE.BufferGeometry
       [-st.halfWBot, st.yBot],
       [0, st.yBot - 0.02]
     ];
-
     const vCoord = s / (stations.length - 1);
     for (let p = 0; p < ptsPerRing; p++) {
       positions.push(ring[p][0], ring[p][1], st.z);
       uvs.push(p / ptsPerRing, vCoord);
     }
-
     if (s < stations.length - 1) {
       const a0 = s * ptsPerRing;
       const b0 = (s + 1) * ptsPerRing;
@@ -323,13 +342,11 @@ function createLoftedBodyGeometry(stations: HullStation[]): THREE.BufferGeometry
       }
     }
   }
-
   const lastBase = (stations.length - 1) * ptsPerRing;
   for (let p = 1; p < ptsPerRing - 1; p++) {
     indices.push(0, p + 1, p);
     indices.push(lastBase, lastBase + p, lastBase + p + 1);
   }
-
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
   geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
@@ -359,13 +376,11 @@ function createRoofBicycle(): THREE.Group {
   [-0.54, 0.54].forEach((wz) => {
     const wheel = new THREE.Group();
     wheel.position.set(0, 0.34, wz);
-
     const tire = new THREE.Mesh(new THREE.TorusGeometry(0.32, 0.028, 8, 22), tireMat);
     tire.rotation.y = Math.PI / 2;
     const rim = new THREE.Mesh(new THREE.TorusGeometry(0.285, 0.014, 6, 22), rimMat);
     rim.rotation.y = Math.PI / 2;
     wheel.add(tire, rim);
-
     for (let s = 0; s < 6; s++) {
       const spoke = new THREE.Mesh(new THREE.CylinderGeometry(0.005, 0.005, 0.56, 4), rimMat);
       spoke.rotation.x = (s * Math.PI) / 6;
@@ -377,26 +392,20 @@ function createRoofBicycle(): THREE.Group {
   const topTube = new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.018, 0.62, 6), frameMat);
   topTube.rotation.x = Math.PI / 2;
   topTube.position.set(0, 0.64, 0.02);
-
   const downTube = new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.018, 0.64, 6), frameMat);
   downTube.rotation.x = 0.85;
   downTube.position.set(0, 0.48, 0.22);
-
   const seatTube = new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.018, 0.48, 6), frameMat);
   seatTube.rotation.x = -0.22;
   seatTube.position.set(0, 0.52, -0.18);
-
   const fork = new THREE.Mesh(new THREE.CylinderGeometry(0.016, 0.016, 0.54, 6), frameMat);
   fork.rotation.x = -0.32;
   fork.position.set(0, 0.54, 0.44);
-
   const handlebar = new THREE.Mesh(new THREE.CylinderGeometry(0.014, 0.014, 0.44, 6), rimMat);
   handlebar.rotation.z = Math.PI / 2;
   handlebar.position.set(0, 0.8, 0.36);
-
   const saddle = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.04, 0.2), seatMat);
   saddle.position.set(0, 0.76, -0.24);
-
   bike.add(topTube, downTube, seatTube, fork, handlebar, saddle);
   return bike;
 }
@@ -412,7 +421,6 @@ function createMalagasyRoofRack(
 ): THREE.Group {
   const rack = new THREE.Group();
   rack.position.set(0, yBase, zCenter);
-
   const rackBlueMat = new THREE.MeshStandardMaterial({
     color: 0x1d7ec2,
     metalness: 0.65,
@@ -528,7 +536,6 @@ export function buildMalagasyTaxibe(
   root.add(chassis);
 
   const isBongo = vehicle.id === 'mazda-bongo';
-
   const bodyW = isBongo ? 2.02 : 2.18;
   const halfW = bodyW * 0.5;
   const bodyL = isBongo ? 4.85 : 5.45;
@@ -664,38 +671,92 @@ export function buildMalagasyTaxibe(
       yRoofCrown: hoodTipY + 0.02
     }
   ];
+
   const lowerHull = new THREE.Mesh(createLoftedBodyGeometry(lowerStations), skyBlueMat);
   lowerHull.castShadow = true;
   lowerHull.receiveShadow = true;
   chassis.add(lowerHull);
 
-  const hoodLen = zFront - (cabFrontZ + 0.4);
-  const hoodSlope = Math.atan2(cowlY - (hoodTipY + 0.03), hoodLen);
-  const hoodDeck = new THREE.Mesh(
-    new THREE.BoxGeometry(bodyW * 0.92, 0.14, hoodLen + 0.06),
-    whiteBodyMat
-  );
-  hoodDeck.position.set(0, (cowlY + hoodTipY) * 0.5 - 0.01, cabFrontZ + 0.4 + hoodLen * 0.5);
-  hoodDeck.rotation.x = hoodSlope;
-  hoodDeck.castShadow = true;
-  chassis.add(hoodDeck);
+  // Capot
+  const hoodBackZ = cabFrontZ + 0.40;
+  const hoodFrontZ = zFront - 0.005;
+  const hoodHalfW = halfW * 0.95;
+  const hoodSurfaceY = (x: number, z: number) => {
+    const t = THREE.MathUtils.clamp((z - hoodBackZ) / (hoodFrontZ - hoodBackZ), 0, 1);
+    const base = THREE.MathUtils.lerp(cowlY, hoodTipY, Math.pow(t, 0.85));
+    const u = Math.min(1, Math.abs(x) / hoodHalfW);
+    const crown = 0.038 * (1 - u * u);
+    const shoulder = -0.055 * Math.pow(u, 4);
+    const nose = -0.05 * Math.pow(t, 6);
+    return base + crown + shoulder + nose;
+  };
+
+  const hoodGeo = (() => {
+    const nx = 24;
+    const nz = 18;
+    const positions: number[] = [];
+    const uvs: number[] = [];
+    const indices: number[] = [];
+    for (let i = 0; i <= nx; i++) {
+      const u = i / nx;
+      const x = -hoodHalfW + u * hoodHalfW * 2;
+      for (let j = 0; j <= nz; j++) {
+        const v = j / nz;
+        const z = hoodBackZ + v * (hoodFrontZ - hoodBackZ);
+        positions.push(x, hoodSurfaceY(x, z), z);
+        uvs.push(u, v);
+      }
+    }
+    for (let i = 0; i < nx; i++) {
+      for (let j = 0; j < nz; j++) {
+        const a = i * (nz + 1) + j;
+        const b = (i + 1) * (nz + 1) + j;
+        indices.push(a, a + 1, b, a + 1, b + 1, b);
+      }
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+    geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+    geo.setIndex(indices);
+    geo.computeVertexNormals();
+    return geo;
+  })();
+
+  const hood = new THREE.Mesh(hoodGeo, whiteBodyMat);
+  hood.castShadow = true;
+  hood.receiveShadow = true;
+  chassis.add(hood);
+
+  [-0.11, 0.11].forEach((sx) => {
+    const segs = 14;
+    for (let s = 0; s < segs; s++) {
+      const t0 = s / segs;
+      const t1 = (s + 1) / segs;
+      const z0 = hoodBackZ + t0 * (hoodFrontZ - hoodBackZ);
+      const z1 = hoodBackZ + t1 * (hoodFrontZ - hoodBackZ);
+      const y0 = hoodSurfaceY(sx, z0);
+      const y1 = hoodSurfaceY(sx, z1);
+      const seg = new THREE.Mesh(
+        new THREE.BoxGeometry(0.12, 0.008, Math.hypot(z1 - z0, y1 - y0) + 0.004),
+        s % 2 === 0 ? yellowStripeMat : redStripeMat
+      );
+      seg.position.set(sx, (y0 + y1) * 0.5 + 0.008, (z0 + z1) * 0.5);
+      seg.rotation.x = Math.atan2(y1 - y0, z1 - z0);
+      chassis.add(seg);
+    }
+  });
 
   [-1, 1].forEach((side) => {
-    [
-      { mat: redStripeMat, offZ: -0.07 },
-      { mat: yellowStripeMat, offZ: 0.0 },
-      { mat: skyBlueMat, offZ: 0.07 }
-    ].forEach(({ mat, offZ }) => {
-      const wingStripe = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.03, 0.055), mat);
-      wingStripe.position.set(
-        side * (halfW * 0.78),
-        (cowlY + hoodTipY) * 0.5 + 0.058,
-        cabFrontZ + 0.4 + hoodLen * 0.52 + offZ
-      );
-      wingStripe.rotation.x = hoodSlope;
-      wingStripe.rotation.y = side * 0.55;
-      chassis.add(wingStripe);
-    });
+    const seam = new THREE.Mesh(
+      new THREE.BoxGeometry(0.012, 0.012, hoodFrontZ - hoodBackZ - 0.06),
+      trimMat
+    );
+    seam.position.set(
+      side * (hoodHalfW - 0.008),
+      hoodSurfaceY(side * hoodHalfW, (hoodBackZ + hoodFrontZ) * 0.5) + 0.004,
+      (hoodBackZ + hoodFrontZ) * 0.5
+    );
+    chassis.add(seam);
   });
 
   const roofCapStations: HullStation[] = [
@@ -740,6 +801,7 @@ export function buildMalagasyTaxibe(
       yRoofCrown: roofY - 0.01
     }
   ];
+
   const roofCap = new THREE.Mesh(createLoftedBodyGeometry(roofCapStations), whiteBodyMat);
   roofCap.castShadow = true;
   chassis.add(roofCap);
@@ -848,6 +910,7 @@ export function buildMalagasyTaxibe(
       chassis.add(hinge);
     });
   });
+
   const rearHandle = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.16, 0.05), chromeMat);
   rearHandle.position.set(-0.08, waistY - 0.14, zRear - 0.02);
   chassis.add(rearHandle);
@@ -890,6 +953,7 @@ export function buildMalagasyTaxibe(
       chassis.add(bracket);
     });
   });
+
   for (let r = 0; r < 6; r++) {
     const rung = new THREE.Mesh(new THREE.CylinderGeometry(0.014, 0.014, 0.34, 6), ladderMat);
     rung.rotation.z = Math.PI / 2;
@@ -898,244 +962,80 @@ export function buildMalagasyTaxibe(
   }
 
   // --- C. HABITACLE INTÉRIEUR, POSTE DE CONDUITE & PASSAGERS ---
-  const cabinFloor = new THREE.Mesh(
-    new THREE.BoxGeometry(bodyW - 0.2, 0.08, bodyL - 0.9),
-    interiorMat
-  );
-  cabinFloor.position.set(0, floorY + 0.14, -0.22);
-  chassis.add(cabinFloor);
+  const driverX = isBongo ? 0.44 : 0.46;
+  const driverEyeY = floorY + (isBongo ? 1.12 : 1.16);
+  const driverEyeZ = wsBotZ - 1.24;
 
-  const dashZ = wsBotZ - 0.18;
-  const dash = new THREE.Mesh(new THREE.BoxGeometry(bodyW - 0.24, 0.3, 0.44), trimMat);
-  dash.position.set(0, waistY - 0.1, dashZ);
-  chassis.add(dash);
-
-  const dashTop = new THREE.Mesh(
-    new THREE.BoxGeometry(bodyW - 0.2, 0.055, 0.48),
-    new THREE.MeshStandardMaterial({ color: 0x292524, roughness: 0.82 })
-  );
-  dashTop.position.set(0, waistY + 0.065, dashZ - 0.015);
-  chassis.add(dashTop);
-
-  const gaugePanel = new THREE.Mesh(
-    new THREE.BoxGeometry(0.48, 0.17, 0.035),
-    new THREE.MeshStandardMaterial({ color: 0x44403c, roughness: 0.72 })
-  );
-  gaugePanel.position.set(0.46, waistY + 0.085, dashZ - 0.235);
-  chassis.add(gaugePanel);
-
-  const gaugeFaceMat = new THREE.MeshBasicMaterial({ color: 0xe7e5e4 });
-  const gaugeNeedleMat = new THREE.MeshBasicMaterial({ color: 0xdc2626 });
-  [-0.105, 0.105].forEach((offset, index) => {
-    const gauge = new THREE.Mesh(new THREE.CircleGeometry(0.061, 18), gaugeFaceMat);
-    gauge.position.set(0.46 + offset, waistY + 0.09, dashZ - 0.258);
-    chassis.add(gauge);
-    const needle = new THREE.Mesh(new THREE.BoxGeometry(0.006, 0.045, 0.008), gaugeNeedleMat);
-    needle.position.set(0.46 + offset, waistY + 0.092, dashZ - 0.266);
-    needle.rotation.z = index ? -0.42 : 0.28;
-    chassis.add(needle);
+  const cockpit = buildCockpitModel({
+    bodyW,
+    halfW,
+    floorY,
+    waistY,
+    roofY,
+    wsBotY,
+    wsBotZ,
+    cabFrontZ,
+    zRear,
+    driverX,
+    eyeY: driverEyeY,
+    eyeZ: driverEyeZ,
+    interiorMat,
+    trimMat,
+    glassMat
   });
+  chassis.add(cockpit.group);
 
-  [-0.34, 0.0].forEach((offset) => {
-    const vent = new THREE.Mesh(
-      new THREE.BoxGeometry(0.19, 0.065, 0.025),
-      new THREE.MeshStandardMaterial({ color: 0x111827, roughness: 0.58, metalness: 0.18 })
-    );
-    vent.position.set(offset, waistY + 0.09, dashZ - 0.235);
-    chassis.add(vent);
-    for (let slat = 0; slat < 3; slat++) {
-      const line = new THREE.Mesh(new THREE.BoxGeometry(0.15, 0.006, 0.008), chromeMat);
-      line.position.set(offset, waistY + 0.073 + slat * 0.016, dashZ - 0.251);
-      chassis.add(line);
-    }
-  });
-  const radio = new THREE.Mesh(
-    new THREE.BoxGeometry(0.2, 0.07, 0.025),
-    new THREE.MeshStandardMaterial({ color: 0x0c4a6e, emissive: 0x075985, emissiveIntensity: 0.45 })
-  );
-  radio.position.set(-0.47, waistY + 0.07, dashZ - 0.235);
-  chassis.add(radio);
+  const steeringWheel = cockpit.steeringWheel;
+  const wheelHands = cockpit.wheelHands;
+  const ignitionKey = cockpit.ignitionKey;
+  const keyPivot = cockpit.keyPivot;
+  const chokeKnob = cockpit.chokeKnob;
+  const gearLever = cockpit.gearLever;
+  const handbrakeArm = cockpit.handbrakeArm;
 
-  const gloveBox = new THREE.Mesh(new THREE.BoxGeometry(0.44, 0.12, 0.025), interiorMat);
-  gloveBox.position.set(-0.42, waistY - 0.15, dashZ - 0.235);
-  chassis.add(gloveBox);
-  const gloveHandle = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.012, 0.012), chromeMat);
-  gloveHandle.position.set(-0.42, waistY - 0.13, dashZ - 0.253);
-  chassis.add(gloveHandle);
+  const wipers = buildWipers(2, topW * 2.3, wsBotY + 0.05, wsBotZ + 0.01, aPillarAngle - 0.06);
+  wipers.forEach((wiper) => chassis.add(wiper));
 
-  const gaugeScreen = new THREE.Mesh(
-    new THREE.PlaneGeometry(0.32, 0.12),
-    new THREE.MeshBasicMaterial({ color: 0x38bdf8 })
-  );
-  gaugeScreen.rotation.y = Math.PI;
-  gaugeScreen.rotation.x = 0.35;
-  gaugeScreen.position.set(0.46, waistY + 0.06, dashZ - 0.225);
-  chassis.add(gaugeScreen);
+  const driverSeat = new THREE.Group();
+  const seatCushion = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.12, 0.44), seatMat);
+  seatCushion.position.set(driverX, floorY + 0.28, driverEyeZ - 0.20);
+  const seatBackrest = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.62, 0.12), seatMat);
+  seatBackrest.position.set(driverX, floorY + 0.60, driverEyeZ - 0.46);
+  seatBackrest.rotation.x = -0.10;
+  driverSeat.add(seatCushion, seatBackrest);
+  chassis.add(driverSeat);
 
-  // Volant inclinable côté conducteur (+X)
-  const steeringWheel = new THREE.Group();
-  steeringWheel.position.set(0.46, waistY + 0.12, dashZ - 0.32);
-  steeringWheel.rotation.x = -0.62;
-  steeringWheel.add(new THREE.Mesh(new THREE.TorusGeometry(0.19, 0.024, 8, 20), trimMat));
-  for (let sp = 0; sp < 3; sp++) {
-    const spoke = new THREE.Mesh(new THREE.BoxGeometry(0.03, 0.18, 0.02), trimMat);
-    const a = (sp * Math.PI * 2) / 3 + Math.PI;
-    spoke.position.set(Math.sin(a) * 0.09, Math.cos(a) * 0.09, 0);
-    spoke.rotation.z = -a;
-    steeringWheel.add(spoke);
-  }
-  chassis.add(steeringWheel);
-
-  // Mains du chauffeur sur le volant : elles tournent avec lui dans les virages.
-  const wheelHands = new THREE.Group();
-  const handSkinMat = new THREE.MeshStandardMaterial({ color: 0x7c5032, roughness: 0.74 });
-  [-1, 1].forEach((side) => {
-    const hand = new THREE.Mesh(new THREE.SphereGeometry(0.043, 8, 8), handSkinMat);
-    hand.scale.set(0.82, 0.9, 1.35);
-    hand.position.set(side * 0.185, -0.012, 0.03);
-    wheelHands.add(hand);
-    const thumb = new THREE.Mesh(new THREE.SphereGeometry(0.022, 6, 6), handSkinMat);
-    thumb.position.set(side * 0.152, 0.028, 0.055);
-    wheelHands.add(thumb);
-  });
-  steeringWheel.add(wheelHands);
-
-  // --- POSTE DE CONDUITE INTERACTIF (clic souris en vue première personne) ---
-  const cockpitDarkMat = new THREE.MeshStandardMaterial({
-    color: 0x1f2937,
-    roughness: 0.55,
-    metalness: 0.3
-  });
-  const cockpitRubberMat = new THREE.MeshStandardMaterial({ color: 0x111827, roughness: 0.68 });
-  const cockpitIvoryMat = new THREE.MeshStandardMaterial({ color: 0xf5f5f4, roughness: 0.55 });
-
-  /** Zone de clic invisible et généreuse : les petits organes restent faciles à viser. */
-  const addHitZone = (
-    parent: THREE.Object3D,
-    x: number,
-    y: number,
-    z: number,
-    radius = 0.08
-  ) => {
-    const zone = new THREE.Mesh(
-      new THREE.SphereGeometry(radius, 8, 6),
-      new THREE.MeshBasicMaterial({ transparent: true, opacity: 0, depthWrite: false })
-    );
-    zone.position.set(x, y, z);
-    parent.add(zone);
-  };
-
-  // 1. Clé de contact / neiman, à droite du volant
-  const ignitionKey = new THREE.Group();
-  ignitionKey.position.set(0.76, waistY + 0.03, dashZ - 0.25);
-  ignitionKey.userData.cockpitControl = 'ignition';
-  const ignitionBarrel = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.03, 0.033, 0.06, 10),
-    cockpitDarkMat
-  );
-  ignitionBarrel.rotation.x = Math.PI / 2;
-  ignitionBarrel.position.z = 0.01;
-  ignitionKey.add(ignitionBarrel);
-  const ignitionRing = new THREE.Mesh(new THREE.TorusGeometry(0.027, 0.007, 6, 14), chromeMat);
-  ignitionRing.position.z = -0.026;
-  ignitionKey.add(ignitionRing);
-  const keyPivot = new THREE.Group();
-  keyPivot.position.z = -0.034;
-  const keyBlade = new THREE.Mesh(new THREE.BoxGeometry(0.013, 0.024, 0.045), chromeMat);
-  keyBlade.position.z = -0.02;
-  keyPivot.add(keyBlade);
-  const keyHead = new THREE.Mesh(new THREE.BoxGeometry(0.055, 0.03, 0.012), cockpitRubberMat);
-  keyHead.position.z = -0.048;
-  keyPivot.add(keyHead);
-  ignitionKey.add(keyPivot);
-  addHitZone(ignitionKey, 0, 0, -0.03, 0.075);
-  chassis.add(ignitionKey);
-
-  // 2. Tirette de starter (choke), à gauche du volant
-  const chokeKnob = new THREE.Group();
-  chokeKnob.position.set(0.16, waistY + 0.035, dashZ - 0.235);
-  chokeKnob.userData.cockpitControl = 'choke';
-  chokeKnob.userData.restZ = chokeKnob.position.z;
-  const chokeRod = new THREE.Mesh(new THREE.CylinderGeometry(0.008, 0.008, 0.085, 6), chromeMat);
-  chokeRod.rotation.x = Math.PI / 2;
-  chokeRod.position.z = -0.042;
-  chokeKnob.add(chokeRod);
-  const chokeGrip = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.032, 0.032, 0.042, 12),
-    cockpitRubberMat
-  );
-  chokeGrip.rotation.x = Math.PI / 2;
-  chokeGrip.position.z = -0.095;
-  chokeKnob.add(chokeGrip);
-  addHitZone(chokeKnob, 0, 0, -0.1, 0.08);
-  chassis.add(chokeKnob);
-
-  // 3. Levier de vitesses au plancher
-  const gearLever = new THREE.Group();
-  gearLever.position.set(0.12, floorY + 0.26, dashZ + 0.38);
-  gearLever.userData.cockpitControl = 'gear';
-  const gearBoot = new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.095, 0.09, 10), interiorMat);
-  gearBoot.position.y = -0.09;
-  gearLever.add(gearBoot);
-  const gearShaft = new THREE.Mesh(new THREE.CylinderGeometry(0.013, 0.016, 0.3, 8), chromeMat);
-  gearShaft.position.y = 0.15;
-  gearLever.add(gearShaft);
-  const gearKnob = new THREE.Mesh(new THREE.SphereGeometry(0.042, 10, 8), cockpitIvoryMat);
-  gearKnob.position.y = 0.3;
-  gearLever.add(gearKnob);
-  addHitZone(gearLever, 0, 0.24, 0, 0.085);
-  addHitZone(gearLever, 0, 0.08, 0, 0.07);
-  chassis.add(gearLever);
-
-  // 4. Frein à main, à droite du siège conducteur
-  const handbrakeLever = new THREE.Group();
-  handbrakeLever.position.set(0.62, floorY + 0.16, dashZ + 0.3);
-  handbrakeLever.userData.cockpitControl = 'handbrake';
-  const handbrakeBase = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.07, 0.17), cockpitDarkMat);
-  handbrakeLever.add(handbrakeBase);
-  const handbrakeArm = new THREE.Group();
-  handbrakeArm.position.set(0, 0.03, 0);
-  const handbrakeRod = new THREE.Mesh(new THREE.CylinderGeometry(0.011, 0.011, 0.3, 8), chromeMat);
-  handbrakeRod.position.y = 0.15;
-  handbrakeArm.add(handbrakeRod);
-  const handbrakeGrip = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.024, 0.024, 0.12, 10),
-    cockpitRubberMat
-  );
-  handbrakeGrip.position.y = 0.3;
-  handbrakeArm.add(handbrakeGrip);
-  const handbrakeButton = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.012, 0.012, 0.02, 8),
-    cockpitIvoryMat
-  );
-  handbrakeButton.position.y = 0.365;
-  handbrakeArm.add(handbrakeButton);
-  addHitZone(handbrakeArm, 0, 0.3, 0, 0.09);
-  handbrakeLever.add(handbrakeArm);
-  chassis.add(handbrakeLever);
-
-  const driverRigPosLocal = new THREE.Vector3(0.46, floorY + 0.14, dashZ - 1.0);
+  const driverRigPosLocal = new THREE.Vector3(driverX, floorY + 0.14, driverEyeZ - 0.02);
   const driverRig = createArticulatedPerson(12, true);
   driverRig.group.position.copy(driverRigPosLocal);
   chassis.add(driverRig.group);
 
-  // Place the camera at the driver's head, behind the dashboard, so the wheel and hands are visible.
-  const driverEyeLocal = new THREE.Vector3(
-    driverRigPosLocal.x,
-    driverRigPosLocal.y + 1.2,
-    driverRigPosLocal.z + 0.02
-  );
+  const driverEyeLocal = new THREE.Vector3(driverX, driverEyeY, driverEyeZ);
 
-  // Main droite visible en vue première personne pour tenir bouteille ou cigarette
-  const driverRightHand = new THREE.Mesh(
-    new THREE.SphereGeometry(0.042, 8, 8),
-    new THREE.MeshStandardMaterial({ color: 0x7c5032, roughness: 0.72 })
+  // Main droite sculptée pour tenir bouteille / cigarette en vue première personne
+  const cockpitSkinMat = new THREE.MeshStandardMaterial({ color: 0xa9764f, roughness: 0.56 });
+  const driverRightHand = new THREE.Group();
+  driverRightHand.position.set(0, -0.32, 0.195);
+  const palmMesh = new THREE.Mesh(new THREE.BoxGeometry(0.056, 0.054, 0.026), cockpitSkinMat);
+  driverRightHand.add(palmMesh);
+  [-0.018, -0.006, 0.006, 0.018].forEach((fx) => {
+    const finger = new THREE.Mesh(
+      new THREE.CapsuleGeometry(0.0072, 0.032, 4, 6),
+      cockpitSkinMat
+    );
+    finger.rotation.x = Math.PI * 0.45;
+    finger.position.set(fx, -0.018, 0.022);
+    driverRightHand.add(finger);
+  });
+  const thumbMesh = new THREE.Mesh(
+    new THREE.CapsuleGeometry(0.009, 0.028, 4, 6),
+    cockpitSkinMat
   );
-  driverRightHand.scale.set(0.88, 0.95, 1.18);
-  driverRightHand.position.set(0, -0.325, 0.195);
+  thumbMesh.rotation.set(0.35, 0, -0.5);
+  thumbMesh.position.set(0.028, 0.008, 0.015);
+  driverRightHand.add(thumbMesh);
   driverRig.rightArm.add(driverRightHand);
 
-  // Accessoires placés au niveau de la main droite du chauffeur (y = -0.32, z = 0.21)
   const heldBeer = new THREE.Group();
   heldBeer.position.set(0, -0.31, 0.22);
   const beerBottle = new THREE.Mesh(
@@ -1228,9 +1128,9 @@ export function buildMalagasyTaxibe(
     chassis.add(puff);
     return puff;
   });
+
   const driverMouthLocal = new THREE.Vector3(0.46, 1.81, driverEyeLocal.z + 0.18);
 
-  // Banquettes & 16 passagers articulés visibles à travers les vitres
   const seatedPassengers: THREE.Group[] = [];
   const seatRows = [zRear + 0.62, zRear + 1.4, zRear + 2.18, zRear + 2.96];
   let seatSeed = 1;
@@ -1253,7 +1153,6 @@ export function buildMalagasyTaxibe(
     });
   });
 
-  // Receveur (Mpanampy)
   const grabPole = new THREE.Mesh(
     new THREE.CylinderGeometry(0.022, 0.022, 1.45, 8),
     new THREE.MeshStandardMaterial({ color: 0xfacc15, roughness: 0.35 })
@@ -1267,7 +1166,7 @@ export function buildMalagasyTaxibe(
   receveur.group.rotation.y = -Math.PI / 2;
   chassis.add(receveur.group);
 
-  // --- D. VITRAGES, JOINTS CAOUTCHOUC & PARE-BRISE À BANDEAU BLEU ---
+  // --- D. VITRAGES, JOINTS CAOUTCHOUC & PARE-BRISE ---
   const winMidY = waistY + winH * 0.5;
   [-1, 1].forEach((side) => {
     const glassPane = new THREE.Mesh(
@@ -1331,13 +1230,6 @@ export function buildMalagasyTaxibe(
   botBlueBand.rotation.x = aPillarAngle;
   chassis.add(botBlueBand);
 
-  [-0.36, 0.36].forEach((wx) => {
-    const wiper = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.025, 0.025), trimMat);
-    wiper.position.set(wx, wsBotY + 0.06, wsBotZ + 0.025);
-    wiper.rotation.z = 0.16;
-    chassis.add(wiper);
-  });
-
   const signTex = createLineSignTexture(line.number, line.bannerHex, line.name);
   const roofSignBox = new THREE.Mesh(new THREE.BoxGeometry(1.06, 0.26, 0.24), trimMat);
   roofSignBox.position.set(0, roofY + 0.13, cabFrontZ - 0.02);
@@ -1350,10 +1242,9 @@ export function buildMalagasyTaxibe(
   roofSignFace.position.set(0, roofY + 0.13, cabFrontZ + 0.105);
   chassis.add(roofSignFace);
 
-  // --- E. CALANDRE MERCEDES T1, PHARES, PARE-CHOCS & PASSAGES DE ROUES ---
+  // --- E. CALANDRE, PHARES, PARE-CHOCS & PASSAGES DE ROUES ---
   const grilleY = floorY + 0.45;
   const grilleZ = zFront - 0.01;
-
   const grilleFrame = new THREE.Mesh(new THREE.BoxGeometry(1.24, 0.27, 0.06), trimMat);
   grilleFrame.position.set(0, grilleY, grilleZ);
   chassis.add(grilleFrame);
@@ -1374,6 +1265,7 @@ export function buildMalagasyTaxibe(
     chassis.add(vent);
   });
 
+  const headlightBeams: THREE.SpotLight[] = [];
   [-halfW * 0.68, halfW * 0.68].forEach((hx, idx) => {
     const sideSign = idx === 0 ? -1 : 1;
     const bezel = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.25, 0.06), trimMat);
@@ -1383,6 +1275,12 @@ export function buildMalagasyTaxibe(
     const lamp = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.21, 0.07), headlightMat);
     lamp.position.set(hx, grilleY, grilleZ + 0.008);
     chassis.add(lamp);
+
+    const beam = new THREE.SpotLight(0xfff4d6, 0, 75, Math.PI / 5, 0.45, 1.3);
+    beam.position.set(hx, grilleY, grilleZ + 0.06);
+    beam.target.position.set(hx * 0.6, 0.0, grilleZ + 34);
+    chassis.add(beam, beam.target);
+    headlightBeams.push(beam);
 
     const blinker = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.21, 0.14), amberMat);
     blinker.position.set(hx + sideSign * 0.2, grilleY, grilleZ - 0.05);
@@ -1444,12 +1342,15 @@ export function buildMalagasyTaxibe(
   const doorLower = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.86, 1.12), skyBlueMat);
   doorLower.position.y = -0.44;
   slidingDoor.add(doorLower);
+
   const doorStripe = new THREE.Mesh(new THREE.BoxGeometry(0.07, 0.06, 1.12), yellowStripeMat);
   doorStripe.position.y = 0.0;
   slidingDoor.add(doorStripe);
+
   const doorGlass = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.68, 0.92), glassMat);
   doorGlass.position.y = 0.42;
   slidingDoor.add(doorGlass);
+
   const doorHandle = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.05, 0.16), trimMat);
   doorHandle.position.set(-0.02, -0.08, 0.4);
   slidingDoor.add(doorHandle);
@@ -1480,7 +1381,6 @@ export function buildMalagasyTaxibe(
     [trackWidth * 0.44, zRearAxle, false],
     [-trackWidth * 0.44, zRearAxle, false]
   ];
-
   const wheelMeshes: THREE.Group[] = [];
   const frontSteerPivots: THREE.Group[] = [];
 
@@ -1492,7 +1392,6 @@ export function buildMalagasyTaxibe(
     const wMesh = createSculptedWheel(wheelRadius, 0.23, !isFront);
     pivot.add(wMesh);
     wheelMeshes.push(wMesh);
-
     if (isFront) {
       frontSteerPivots.push(pivot);
     }
@@ -1506,12 +1405,28 @@ export function buildMalagasyTaxibe(
     slidingDoor,
     steeringWheel,
     wheelHands,
-    cockpitControls: [ignitionKey, chokeKnob, gearLever, handbrakeLever],
+    cockpitLeftHand: cockpit.leftHand,
+    cockpitRightHand: cockpit.rightHand,
+    cockpitLeftWheelAnchor: cockpit.leftWheelAnchor,
+    cockpitRightWheelAnchor: cockpit.rightWheelAnchor,
+    cockpitGroup: cockpit.group,
+    cockpitArms: cockpit.arms,
+    instrumentNeedles: cockpit.needles,
+    wipers,
+    cockpitControls: cockpit.controls,
     ignitionKey,
     keyPivot,
     chokeKnob,
     gearLever,
+    gearKnob: cockpit.gearKnob,
     handbrakeArm,
+    handbrakeGrip: cockpit.handbrakeGrip,
+    headlightStalk: cockpit.headlightStalk,
+    wiperStalk: cockpit.wiperStalk,
+    headlightLamp: cockpit.headlightLamp,
+    headlightMat,
+    headlightBeams,
+    updateOdometer: cockpit.updateOdometer,
     heldBeer,
     heldToka,
     heldCigarette,
@@ -1541,7 +1456,6 @@ export function buildMalagasyTrafficVehicle(
   seed: number
 ): THREE.Group {
   const car = new THREE.Group();
-
   const creamColors = [0xf3ead8, 0xfaf0dc, 0xede2cb];
   const creamMat = new THREE.MeshStandardMaterial({
     color: creamColors[seed % creamColors.length],
@@ -1608,11 +1522,9 @@ export function buildMalagasyTrafficVehicle(
       const stalk = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.04, 0.04), chromeMat);
       stalk.position.set(hx * 0.85, 0.86, 1.38);
       car.add(stalk);
-
       const shell = new THREE.Mesh(new THREE.SphereGeometry(0.11, 10, 10), chromeMat);
       shell.position.set(hx, 0.88, 1.38);
       car.add(shell);
-
       const lamp = new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.09, 0.06, 10), headMat);
       lamp.rotation.x = Math.PI / 2;
       lamp.position.set(hx, 0.88, 1.44);
@@ -1749,6 +1661,7 @@ export function buildMalagasyTrafficVehicle(
   const wr = type === 'brousse' ? 0.35 : 0.28;
   const wx = type === 'brousse' ? 0.94 : 0.74;
   const wz = type === 'brousse' ? 1.4 : 1.08;
+
   [
     [wx, wz],
     [-wx, wz],

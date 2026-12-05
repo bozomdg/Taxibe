@@ -158,21 +158,32 @@ export function createAsphaltTexture(baseHex: string, isCobble: boolean): THREE.
     }
 
     // Authentic Malagasy dark tar repair patches ("rustines de bitume")
+    // with jagged, hand-poured edges instead of neat rectangles.
     const patches = [
       [120, 78, 72, 46, 0.12],
       [310, 220, 88, 54, -0.08],
       [155, 375, 64, 42, 0.06],
-      [340, 440, 74, 38, 0.15]
+      [340, 440, 74, 38, 0.15],
+      [245, 130, 96, 40, -0.2]
     ];
     for (const [px, py, pw, ph, rot] of patches) {
       ctx.save();
       ctx.translate(px, py);
       ctx.rotate(rot);
-      ctx.fillStyle = 'rgba(18, 18, 22, 0.34)';
+      ctx.fillStyle = 'rgba(18, 18, 22, 0.4)';
       ctx.beginPath();
-      ctx.roundRect(-pw * 0.5, -ph * 0.5, pw, ph, 10);
+      const pts = 14;
+      for (let k = 0; k <= pts; k++) {
+        const a = (k / pts) * Math.PI * 2;
+        const jag = 0.78 + ((k * 37) % 11) / 30;
+        const jx = Math.cos(a) * pw * 0.5 * jag;
+        const jy = Math.sin(a) * ph * 0.5 * jag;
+        if (k === 0) ctx.moveTo(jx, jy);
+        else ctx.lineTo(jx, jy);
+      }
+      ctx.closePath();
       ctx.fill();
-      ctx.strokeStyle = 'rgba(10, 10, 12, 0.45)';
+      ctx.strokeStyle = 'rgba(10, 10, 12, 0.5)';
       ctx.lineWidth = 2;
       ctx.stroke();
       ctx.restore();
@@ -192,6 +203,107 @@ export function createAsphaltTexture(baseHex: string, isCobble: boolean): THREE.
     gradR.addColorStop(1, 'rgba(0,0,0,0)');
     ctx.fillStyle = gradR;
     ctx.fillRect(317, 0, 85, 512);
+
+    // --- Route délabrée : fissures, faïençage, taches et zones lessivées ---
+    let crackSeed = 1337;
+    const rnd = () => {
+      crackSeed = (crackSeed * 1664525 + 1013904223) % 4294967296;
+      return crackSeed / 4294967296;
+    };
+    const drawCrack = (
+      startX: number,
+      startY: number,
+      length: number,
+      baseAngle: number,
+      lineWidth: number,
+      alpha: number
+    ) => {
+      let x = startX;
+      let y = startY;
+      let a = baseAngle;
+      const segments = Math.max(4, Math.floor(length / 7));
+      ctx.beginPath();
+      ctx.moveTo(x, y);
+      for (let s = 0; s < segments; s++) {
+        a += (rnd() - 0.5) * 0.85;
+        x += Math.cos(a) * (length / segments);
+        y += Math.sin(a) * (length / segments);
+        ctx.lineTo(x, y);
+      }
+      // Fissure sombre + lèvre claire qui souligne le relief.
+      ctx.strokeStyle = `rgba(9, 8, 7, ${alpha})`;
+      ctx.lineWidth = lineWidth;
+      ctx.stroke();
+      ctx.strokeStyle = `rgba(155, 148, 138, ${alpha * 0.28})`;
+      ctx.lineWidth = lineWidth * 0.5;
+      ctx.stroke();
+    };
+
+    // Longues fissures longitudinales et transversales.
+    for (let i = 0; i < 8; i++) {
+      drawCrack(
+        35 + rnd() * 440,
+        rnd() * 512,
+        90 + rnd() * 170,
+        Math.PI / 2 + (rnd() - 0.5) * 0.8,
+        1 + rnd() * 1.7,
+        0.45 + rnd() * 0.3
+      );
+    }
+    // Faïençage « peau de crocodile » autour de zones fatiguées.
+    for (let k = 0; k < 7; k++) {
+      const cx = 55 + rnd() * 400;
+      const cy = 35 + rnd() * 440;
+      const cells = 5 + Math.floor(rnd() * 5);
+      for (let c = 0; c < cells; c++) {
+        const ang = rnd() * Math.PI * 2;
+        const dist = 5 + rnd() * 28;
+        drawCrack(
+          cx + Math.cos(ang) * dist,
+          cy + Math.sin(ang) * dist,
+          13 + rnd() * 28,
+          rnd() * Math.PI * 2,
+          0.8 + rnd() * 0.9,
+          0.4 + rnd() * 0.22
+        );
+      }
+    }
+    // Taches d'huile / gasoil.
+    for (let i = 0; i < 5; i++) {
+      const ox = 50 + rnd() * 410;
+      const oy = rnd() * 512;
+      const rr = 12 + rnd() * 28;
+      const g = ctx.createRadialGradient(ox, oy, 1, ox, oy, rr);
+      g.addColorStop(0, 'rgba(8, 7, 6, 0.5)');
+      g.addColorStop(0.7, 'rgba(12, 10, 8, 0.2)');
+      g.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.ellipse(ox, oy, rr, rr * (0.5 + rnd() * 0.6), rnd() * Math.PI, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    // Zones lessivées par le soleil (asphalte blanchi).
+    for (let i = 0; i < 6; i++) {
+      const bx = 40 + rnd() * 430;
+      const by = rnd() * 512;
+      const br = 18 + rnd() * 42;
+      const g = ctx.createRadialGradient(bx, by, 1, bx, by, br);
+      g.addColorStop(0, 'rgba(196, 190, 178, 0.16)');
+      g.addColorStop(1, 'rgba(196, 190, 178, 0)');
+      ctx.fillStyle = g;
+      ctx.fillRect(bx - br, by - br, br * 2, br * 2);
+    }
+    // Gravillons arrachés / nids-de-poule naissants.
+    for (let i = 0; i < 1200; i++) {
+      const gx = 30 + rnd() * 452;
+      const gy = rnd() * 512;
+      const v = rnd();
+      ctx.fillStyle =
+        v > 0.5
+          ? `rgba(210, 205, 195, ${0.05 + rnd() * 0.12})`
+          : `rgba(10, 9, 8, ${0.08 + rnd() * 0.18})`;
+      ctx.fillRect(gx, gy, 1 + rnd() * 2, 1 + rnd() * 2);
+    }
   }
 
   // Red laterite dust bleed on left and right road edges
@@ -211,6 +323,22 @@ export function createAsphaltTexture(baseHex: string, isCobble: boolean): THREE.
   ctx.fillStyle = 'rgba(245, 240, 230, 0.55)';
   ctx.fillRect(28, 0, 6, 512);
   ctx.fillRect(478, 0, 6, 512);
+
+  // Bords de chaussée éboulés : encoches et gravats irréguliers qui rongent
+  // la bande blanche et la rive de l'asphalte.
+  for (let i = 0; i < 90; i++) {
+    const side = i % 2 === 0;
+    const ex = side ? (i * 53) % 36 : 476 + ((i * 71) % 36);
+    const ey = (i * 131) % 512;
+    const er = 2 + ((i * 29) % 7);
+    ctx.fillStyle =
+      i % 3 === 0
+        ? `rgba(148, 120, 96, ${0.18 + ((i * 13) % 20) / 100})`
+        : `rgba(26, 19, 15, ${0.2 + ((i * 17) % 25) / 100})`;
+    ctx.beginPath();
+    ctx.ellipse(ex, ey, er, er * (0.55 + ((i * 7) % 8) / 10), i, 0, Math.PI * 2);
+    ctx.fill();
+  }
 
   const tex = finalizeTexture(canvas, 1, 1);
   textureCache.set(key, tex);

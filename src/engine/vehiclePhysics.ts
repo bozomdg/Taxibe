@@ -677,12 +677,16 @@ export function stepVehiclePhysics(
         if (d < ph.radius * 0.95) {
           ph.lastHitTime = nowMs;
           const impactSpeed = Math.abs(state.vForward) * 3.6;
-          const impulse = THREE.MathUtils.clamp(impactSpeed / 22, 0.6, 3.6);
+          // Choc ressenti : impulsion nettement renforcée, la caisse encaisse
+          // le creux (compression) puis rebondit.
+          const impulse = THREE.MathUtils.clamp(impactSpeed / 15, 1.0, 5.4);
           state.cornerVel[w] += impulse;
-          state.cornerVel[w ^ 1] += impulse * 0.25;
+          state.cornerVel[w ^ 1] += impulse * 0.35;
+          state.cornerVel[(w + 2) % 4] += impulse * 0.22;
+          state.cornerDisp[w] = Math.max(-0.2, state.cornerDisp[w] - 0.05);
+          hitLavakaSeverity = Math.max(hitLavakaSeverity, Math.max(0.65, impulse * 0.6));
 
           if (impactSpeed > 26) {
-            hitLavakaSeverity = Math.max(hitLavakaSeverity, impulse);
             const dmg = Math.max(1, Math.round((impactSpeed - 24) / 14 / vehicle.suspension));
             state.suspensionHealth = Math.max(0, state.suspensionHealth - dmg);
           }

@@ -8,6 +8,7 @@ import {
   buildMalagasyTaxibe,
   buildMalagasyTrafficVehicle
 } from '../engine/malagasyBusModels';
+import { updateCockpitArms } from '../engine/cockpitModel';
 import { animatePersonWalk, ArticulatedPersonRig, createArticulatedPerson, resetPersonPose } from '../engine/malagasyCharacters';
 import { PedestrianRagdoll } from '../engine/pedestrianRagdoll';
 import {
@@ -47,14 +48,16 @@ const GEAR_SHIFTER_POSES: Record<string, [number, number]> = {
 };
 
 const COCKPIT_CONTROL_HINTS: Record<string, string> = {
-  ignition: 'Clé de contact — clic maintenu : le démarreur entraîne le moteur',
-  choke: 'Tirette de starter — clic : tirer, puis repousser une fois chaud',
-  gear: 'Levier de vitesses — clic : monter un rapport, clic droit : rétrograder',
-  handbrake: 'Frein à main — clic : serrer / relâcher'
+  ignition: 'Clé de contact (I) — clic maintenu : le démarreur entraîne le moteur',
+  choke: 'Tirette de starter (C) — clic : tirer, puis repousser une fois chaud',
+  gear: 'Levier de vitesses (E/R) — clic : monter un rapport, clic droit : rétrograder',
+  handbrake: 'Frein à main (Espace) — clic : serrer / relâcher',
+  headlights: 'Commodo phares (L) — clic : Éteints / Croisement / Pleins phares',
+  wipers: 'Commodo essuie-glaces (K) — clic : Arrêt / Lent / Rapide'
 };
 
 const COCKPIT_IDLE_HINT =
-  'Vue chauffeur : clique la clé, la tirette de starter, le levier de vitesses ou le frein à main.';
+  'Vue chauffeur : clé (I), starter (C), vitesses (E/R), frein à main (Espace), phares (L), essuie-glaces (K).';
 
 export interface TelemetryState {
   speedKmh: number;
@@ -446,7 +449,8 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
       road,
       routeLength,
       stopVisuals.map((s) => s.zPos),
-      routeFrame ? routeFrame.sectors : undefined
+      routeFrame ? routeFrame.sectors : undefined,
+      potholes
     );
 
     // --- 5. BUILD DENSE, INTELLIGENT MALAGASY TRAFFIC ---
@@ -541,6 +545,7 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
           const animatedDriver = taxibe.driverRightArm.parent;
           const retainedParts = new Set<THREE.Object3D>([
             taxibe.steeringWheel,
+            taxibe.cockpitGroup,
             ...taxibe.cockpitControls,
             taxibe.slidingDoor,
             taxibe.receveur.group,
@@ -803,6 +808,12 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
         soundEngine.playKlaxon();
         honkScatterRef.current = 1.4;
       }
+      if (e.code === 'KeyL' && !e.repeat) {
+        pendingToggleHeadlights = true;
+      }
+      if (e.code === 'KeyK' && !e.repeat) {
+        pendingToggleWipers = true;
+      }
       // Espace = frein à main (comme dans My Summer Car).
       if (e.code === 'Space') e.preventDefault();
     };
@@ -848,6 +859,52 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
     let actionDuration = 0;
     let activeCockpitItem: CockpitAction | null = null;
     let headDrinkTilt = 0;
+    let totalOdometerKm = 142850.0;
+    let headlightMode: 0 | 1 | 2 = 0; // 0 = off, 1 = croisement, 2 = pleins phares
+    let wiperMode: 0 | 1 | 2 = 0; // 0 = arrêt, 1 = lent, 2 = rapide
+    let wiperPhase = 0;
+    let pendingToggleHeadlights = false;
+    let pendingToggleWipers = false;
+    let prevGearState: GearLabel = phys.gear;
+    let prevChokeState = false;
+    let prevHandbrakeState = false;
+    let rightHandTask: 'wheel' | 'gear' | 'ignition' | 'choke' | 'handbrake' | 'wipers' = 'wheel';
+    let rightHandTaskTimer = 0;
+    let rightHandBlend = 0;
+    let leftHandTask: 'wheel' | 'headlights' = 'wheel';
+    let leftHandTaskTimer = 0;
+    let leftHandBlend = 0;
+    const lhAnchorPos = new THREE.Vector3();
+    const lhAnchorQuat = new THREE.Quaternion();
+    const lhTargetPos = new THREE.Vector3();
+    const lhTargetQuat = new THREE.Quaternion();
+    const rhAnchorPos = new THREE.Vector3();
+    const rhAnchorQuat = new THREE.Quaternion();
+    const rhTargetPos = new THREE.Vector3();
+    const rhTargetQuat = new THREE.Quaternion();
+    const rhCockpitWorldInv = new THREE.Matrix4();
+    const rhWorldMat = new THREE.Matrix4();
+    const rhTempScale = new THREE.Vector3();
+    const rhTwistQuat = new THREE.Quaternion();
+    const rhAxisZ = new THREE.Vector3(0, 0, 1);
+    const makeHandGripQuat = (wristDir: THREE.Vector3, backDir: THREE.Vector3) => {
+      const y = wristDir.clone().normalize();
+      const x = new THREE.Vector3().crossVectors(y, backDir).normalize();
+      const z = new THREE.Vector3().crossVectors(x, y).normalize();
+      return new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().makeBasis(x, y, z));
+    };
+    const lhStalkQuat = makeHandGripQuat(
+      new THREE.Vector3(0.24, -0.45, -0.86),
+      new THREE.Vector3(0.62, 0.28, -0.73)
+    );
+    const rhGearQuat = makeHandGripQuat(
+      new THREE.Vector3(-0.34, 0.25, -0.90),
+      new THREE.Vector3(0.08, 0.78, -0.62)
+    );
+    const rhDashControlQuat = makeHandGripQuat(
+      new THREE.Vector3(-0.24, -0.45, -0.86),
+      new THREE.Vector3(-0.62, 0.28, -0.73)
+    );
     const busDoorWorld = new THREE.Vector3();
 
     // --- POSTE DE CONDUITE INTERACTIF (clic souris en vue première personne) ---
@@ -911,6 +968,10 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
       } else if (control === 'handbrake') {
         mouseHandbrake = !mouseHandbrake;
         cockpitMessage = mouseHandbrake ? 'Frein à main serré.' : 'Frein à main relâché.';
+      } else if (control === 'headlights') {
+        pendingToggleHeadlights = true;
+      } else if (control === 'wipers') {
+        pendingToggleWipers = true;
       }
     };
 
@@ -1052,6 +1113,8 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
     let lastTime = performance.now();
     let hudAccumulator = 0;
     let animFrameId = 0;
+    // Amplitude de secousse caméra (lavakas, trottoirs, collisions), amortie chaque frame.
+    let camShakeAmp = 0;
 
     // --- Pédales analogiques « My Summer Car » : progressives au clavier -----
     let throttlePedal = 0;
@@ -1465,11 +1528,16 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
 
           if (stepRes.hitLavakaSeverity > 0) {
             soundEngine.playLavakaHit();
+            camShakeAmp = Math.max(
+              camShakeAmp,
+              0.7 + stepRes.hitLavakaSeverity * 0.85
+            );
             receveurMessage =
               'Tandremo ny Lavaka Ra-Chauffeur ! Doucement sur les amortisseurs !';
             receveurMood = 'warn';
           } else if (stepRes.hitCurb) {
             soundEngine.playLavakaHit();
+            camShakeAmp = Math.max(camShakeAmp, 0.85);
           }
 
           // Trigger smooth Terminus U-Turn instead of teleporting across the map
@@ -1731,8 +1799,96 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
         // Rotate 3D Steering Wheel inside cockpit
         taxibe.steeringWheel.rotation.z = -phys.steerAngle * 3.8;
 
-        // En vue première personne on est dans la tête du chauffeur : on ne la dessine pas.
-        taxibe.driverHead.visible = cameraModeRef.current !== 'cockpit';
+        // Aiguilles du combiné & compteur kilométrique réel
+        const needleAngle = (fraction: number) =>
+          (135 - THREE.MathUtils.clamp(fraction, 0, 1) * 270) * (Math.PI / 180);
+        taxibe.instrumentNeedles.speed.rotation.z = needleAngle((Math.abs(phys.vForward) * 3.6) / 140);
+        taxibe.instrumentNeedles.tach.rotation.z = needleAngle(phys.rpm / 6000);
+        taxibe.instrumentNeedles.fuel.rotation.z = needleAngle(phys.fuelPercent / 100);
+        taxibe.instrumentNeedles.temp.rotation.z = needleAngle(
+          (phys.drivetrain.coolantTemp - 40) / 80
+        );
+        if (!uTurnActive) {
+          totalOdometerKm += (Math.abs(phys.vForward) * dt) / 1000;
+        }
+        taxibe.updateOdometer(totalOdometerKm);
+
+        // Bascule phares (L ou clic commodo gauche) & essuie-glaces (K ou clic commodo droit)
+        if (pendingToggleHeadlights) {
+          pendingToggleHeadlights = false;
+          headlightMode = ((headlightMode + 1) % 3) as 0 | 1 | 2;
+          leftHandTask = 'headlights';
+          leftHandTaskTimer = 0.38;
+          cockpitMessage =
+            headlightMode === 0
+              ? 'Phares éteints.'
+              : headlightMode === 1
+                ? 'Feux de croisement allumés.'
+                : 'Pleins phares allumés !';
+        }
+        if (pendingToggleWipers) {
+          pendingToggleWipers = false;
+          wiperMode = ((wiperMode + 1) % 3) as 0 | 1 | 2;
+          rightHandTask = 'wipers';
+          rightHandTaskTimer = 0.38;
+          cockpitMessage =
+            wiperMode === 0
+              ? 'Essuie-glaces arrêtés.'
+              : wiperMode === 1
+                ? 'Essuie-glaces : vitesse lente.'
+                : 'Essuie-glaces : vitesse rapide.';
+        }
+
+        // Animation phares (faisceaux 3D + optique avant + témoin bleu du combiné)
+        const beamIntensity = headlightMode === 2 ? 12 : headlightMode === 1 ? 5.5 : 0;
+        for (let bi = 0; bi < taxibe.headlightBeams.length; bi++) {
+          taxibe.headlightBeams[bi].intensity = beamIntensity;
+        }
+        taxibe.headlightMat.emissiveIntensity =
+          headlightMode === 2 ? 2.4 : headlightMode === 1 ? 1.5 : 0.25;
+        (taxibe.headlightLamp.material as THREE.MeshStandardMaterial).emissiveIntensity =
+          headlightMode === 2 ? 1.8 : headlightMode === 1 ? 0.75 : 0.0;
+
+        // Animation du commodo gauche (phares) et droit (essuie-glaces) + balais réels
+        taxibe.headlightStalk.rotation.z = THREE.MathUtils.lerp(
+          taxibe.headlightStalk.rotation.z,
+          headlightMode === 0 ? 0.14 : headlightMode === 1 ? 0 : -0.16,
+          Math.min(1, dt * 14)
+        );
+        taxibe.wiperStalk.rotation.z = THREE.MathUtils.lerp(
+          taxibe.wiperStalk.rotation.z,
+          wiperMode === 0 ? -0.14 : wiperMode === 1 ? 0 : 0.16,
+          Math.min(1, dt * 14)
+        );
+
+        let wiperAngle = 0;
+        if (wiperMode > 0) {
+          wiperPhase += dt * (wiperMode === 2 ? 5.2 : 2.7);
+          wiperAngle = 0.5 * (1 - Math.cos(wiperPhase));
+        } else {
+          wiperPhase = 0;
+        }
+        for (let wi = 0; wi < taxibe.wipers.length; wi++) {
+          const targetZ = -0.05 + wiperAngle * (wi === 0 ? 0.62 : 0.56);
+          taxibe.wipers[wi].rotation.z = THREE.MathUtils.lerp(
+            taxibe.wipers[wi].rotation.z,
+            targetZ,
+            Math.min(1, dt * 12)
+          );
+        }
+
+        // En vue première personne on est dans la tête du chauffeur : on ne dessine
+        // ni sa tête ni son corps. Seul le bras droit réapparaît pour boire/fumer.
+        const cockpitCam = cameraModeRef.current === 'cockpit';
+        const driverRigGroup = taxibe.driverRightArm.parent;
+        if (driverRigGroup) {
+          driverRigGroup.children.forEach((child) => {
+            child.visible =
+              child === taxibe.driverRightArm
+                ? !cockpitCam || activeCockpitItem !== null
+                : !cockpitCam;
+          });
+        }
 
         // Organes de l’habitacle animés : clé, starter, levier de vitesses, frein à main.
         const keyTarget = wantStarter || phys.drivetrain.engineState === 'cranking' ? -1.25 : 0;
@@ -1756,11 +1912,127 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
         );
         taxibe.handbrakeArm.rotation.x = THREE.MathUtils.lerp(
           taxibe.handbrakeArm.rotation.x,
-          mouseHandbrake ? -0.62 : -0.12,
+          isHandbrake ? -0.62 : -0.12,
           Math.min(1, dt * 9)
         );
-        // La main droite change de temps en temps de geste : elle quitte le volant pour boire/fumer.
-        taxibe.wheelHands.visible = activeCockpitItem === null;
+
+        // Détection des actions manuelles du chauffeur
+        if (wantStarter || phys.drivetrain.engineState === 'cranking') {
+          rightHandTask = 'ignition';
+          rightHandTaskTimer = 0.24;
+        } else if (phys.gear !== prevGearState || wantShiftUp || wantShiftDown) {
+          rightHandTask = 'gear';
+          rightHandTaskTimer = 0.52;
+        } else if (wantChoke !== prevChokeState) {
+          rightHandTask = 'choke';
+          rightHandTaskTimer = 0.42;
+        } else if (isHandbrake !== prevHandbrakeState) {
+          rightHandTask = 'handbrake';
+          rightHandTaskTimer = 0.42;
+        } else if (rightHandTaskTimer > 0) {
+          rightHandTaskTimer = Math.max(0, rightHandTaskTimer - dt);
+          if (rightHandTaskTimer === 0) rightHandTask = 'wheel';
+        }
+        if (leftHandTaskTimer > 0) {
+          leftHandTaskTimer = Math.max(0, leftHandTaskTimer - dt);
+          if (leftHandTaskTimer === 0) leftHandTask = 'wheel';
+        }
+        prevGearState = phys.gear;
+        prevChokeState = wantChoke;
+        prevHandbrakeState = isHandbrake;
+
+        // Mains & bras en vue chauffeur :
+        // - Main & bras gauches tiennent le volant (ou basculent brièvement le commodo phares).
+        // - Main & bras droits tiennent le volant, déplacent clé/vitesse/starter/frein à main/essuie-glaces,
+        //   ou laissent place à l'animation boire/fumer (touches 1/2/3).
+        const showLeftCockpit = cockpitCam;
+        const showRightCockpit = cockpitCam && activeCockpitItem === null;
+        taxibe.wheelHands.visible = showLeftCockpit;
+        taxibe.cockpitLeftHand.visible = showLeftCockpit;
+        taxibe.cockpitArms.left.visible = showLeftCockpit;
+        taxibe.cockpitRightHand.visible = showRightCockpit;
+        taxibe.cockpitArms.right.visible = showRightCockpit;
+
+        if (cockpitCam) {
+          taxibe.cockpitGroup.updateWorldMatrix(true, true);
+          rhCockpitWorldInv.copy(taxibe.cockpitGroup.matrixWorld).invert();
+
+          // Main gauche : volant <-> commodo phares
+          rhWorldMat.multiplyMatrices(rhCockpitWorldInv, taxibe.cockpitLeftWheelAnchor.matrixWorld);
+          rhWorldMat.decompose(lhAnchorPos, lhAnchorQuat, rhTempScale);
+          if (leftHandTask === 'headlights') {
+            leftHandBlend = Math.min(1, leftHandBlend + dt * 15);
+            taxibe.headlightStalk.getWorldPosition(lhTargetPos);
+            lhTargetPos.applyMatrix4(rhCockpitWorldInv);
+            lhTargetPos.add(new THREE.Vector3(0.11, 0, -0.015));
+            lhTargetQuat.copy(lhStalkQuat);
+          } else {
+            leftHandBlend = Math.max(0, leftHandBlend - dt * 11);
+          }
+          taxibe.cockpitLeftHand.position.lerpVectors(lhAnchorPos, lhTargetPos, leftHandBlend);
+          taxibe.cockpitLeftHand.quaternion.slerpQuaternions(
+            lhAnchorQuat,
+            lhTargetQuat,
+            leftHandBlend
+          );
+
+          // Main droite : volant <-> clé / vitesses / starter / frein à main / commodo essuie-glaces
+          if (showRightCockpit) {
+            rhWorldMat.multiplyMatrices(rhCockpitWorldInv, taxibe.cockpitRightWheelAnchor.matrixWorld);
+            rhWorldMat.decompose(rhAnchorPos, rhAnchorQuat, rhTempScale);
+
+            if (rightHandTask !== 'wheel') {
+              rightHandBlend = Math.min(1, rightHandBlend + dt * 13);
+              if (rightHandTask === 'ignition') {
+                taxibe.keyPivot.getWorldPosition(rhTargetPos);
+                rhTargetPos.applyMatrix4(rhCockpitWorldInv);
+                rhTargetPos.add(new THREE.Vector3(-0.015, -0.01, -0.025));
+                rhTwistQuat.setFromAxisAngle(rhAxisZ, taxibe.keyPivot.rotation.z * 0.65);
+                rhTargetQuat.copy(rhDashControlQuat).multiply(rhTwistQuat);
+              } else if (rightHandTask === 'gear') {
+                taxibe.gearKnob.getWorldPosition(rhTargetPos);
+                rhTargetPos.applyMatrix4(rhCockpitWorldInv);
+                rhTargetPos.add(new THREE.Vector3(-0.01, 0.022, -0.018));
+                rhTargetQuat.copy(rhGearQuat);
+              } else if (rightHandTask === 'choke') {
+                taxibe.chokeKnob.getWorldPosition(rhTargetPos);
+                rhTargetPos.applyMatrix4(rhCockpitWorldInv);
+                rhTargetPos.add(new THREE.Vector3(-0.015, -0.01, -0.08));
+                rhTargetQuat.copy(rhDashControlQuat);
+              } else if (rightHandTask === 'wipers') {
+                taxibe.wiperStalk.getWorldPosition(rhTargetPos);
+                rhTargetPos.applyMatrix4(rhCockpitWorldInv);
+                rhTargetPos.add(new THREE.Vector3(-0.11, 0, -0.015));
+                rhTargetQuat.copy(rhDashControlQuat);
+              } else {
+                taxibe.handbrakeGrip.getWorldPosition(rhTargetPos);
+                rhTargetPos.applyMatrix4(rhCockpitWorldInv);
+                rhTargetPos.add(new THREE.Vector3(-0.01, 0.02, -0.015));
+                rhTargetQuat.copy(rhGearQuat);
+              }
+            } else {
+              rightHandBlend = Math.max(0, rightHandBlend - dt * 10);
+            }
+
+            taxibe.cockpitRightHand.position.lerpVectors(rhAnchorPos, rhTargetPos, rightHandBlend);
+            taxibe.cockpitRightHand.quaternion.slerpQuaternions(
+              rhAnchorQuat,
+              rhTargetQuat,
+              rightHandBlend
+            );
+          } else {
+            rightHandBlend = 0;
+          }
+
+          updateCockpitArms(
+            taxibe.cockpitArms,
+            taxibe.steeringWheel,
+            taxibe.chassis,
+            taxibe.driverEyeLocal.x,
+            taxibe.driverEyeLocal.y,
+            taxibe.driverEyeLocal.z
+          );
+        }
 
         // Show visible 3D passengers seated inside the bus
         for (let sp = 0; sp < taxibe.seatedPassengers.length; sp++) {
@@ -2068,6 +2340,10 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
               );
 
               soundEngine.playLavakaHit();
+              camShakeAmp = Math.max(
+                camShakeAmp,
+                1.1 + Math.min(1.8, impactKmh * 0.035)
+              );
               if (now - lastAccidentAt > 1800) {
                 lastAccidentAt = now;
                 const repairCost = Math.min(2200, Math.round(350 + impactKmh * 32));
@@ -2295,7 +2571,7 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
         const followYaw = uTurnActive ? totalYaw : activeRoadYaw + phys.headingRel * 0.85;
 
         const targetNear = mode === 'cockpit' ? 0.05 : 0.35;
-        const targetFov = mode === 'cockpit' ? 66 : 58 + Math.min(8, (currentKmh / 90) * 8);
+        const targetFov = mode === 'cockpit' ? 68 : 58 + Math.min(8, (currentKmh / 90) * 8);
         if (Math.abs(camera.fov - targetFov) > 0.1 || Math.abs(camera.near - targetNear) > 0.001) {
           camera.fov = THREE.MathUtils.lerp(camera.fov, targetFov, dt * 5);
           camera.near = targetNear;
@@ -2332,29 +2608,39 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
         } else if (mode === 'cockpit') {
           // Œil du chauffeur, légèrement en retrait pour cadrer le volant, le
           // tableau de bord et les commandes du plancher.
-          const driverEyeLocal = taxibe.driverEyeLocal.clone();
-          driverEyeLocal.y -= 0.12;
-          driverEyeLocal.z -= 0.02;
-          taxibe.chassis.localToWorld(driverEyeLocal);
-          camera.position.copy(driverEyeLocal);
+          // Œil du conducteur : assis derrière le volant, cadrage quasi horizontal.
+          const eyeLocal = taxibe.driverEyeLocal.clone();
+          // L'œil doit passer juste au-dessus de la jante du volant : on le
+          // rehausse un peu pour dégager la route sans survoler le capot.
+          eyeLocal.y += 0.16;
+          taxibe.chassis.localToWorld(eyeLocal);
+          camera.position.copy(eyeLocal);
           const camDrunk = intoxication / 100;
           if (intoxication > 3) {
             // Flottement de la caméra (vision qui tangue) dès les premières gorgées.
-            camera.position.x += Math.sin(now * 0.0016) * camDrunk * 0.16;
-            camera.position.y += Math.cos(now * 0.0011) * camDrunk * 0.12;
-            camera.position.z += Math.sin(now * 0.0009 + 1.3) * camDrunk * 0.08;
+            camera.position.x += Math.sin(now * 0.0016) * camDrunk * 0.14;
+            camera.position.y += Math.cos(now * 0.0011) * camDrunk * 0.1;
+            camera.position.z += Math.sin(now * 0.0009 + 1.3) * camDrunk * 0.06;
           }
 
+          // Cadrage fidèle au poste de conduite Mercedes T1 : volant + combiné + chauffage/radio/capot moteur visibles.
           const lookTarget = new THREE.Vector3(
-            0.46 + phys.steerAngle * 5 + Math.sin(now * 0.0019) * camDrunk * 0.35,
-            0.30 + phys.chassisPitch * 5 + headDrinkTilt * 2.8 + Math.cos(now * 0.0014) * camDrunk * 0.25,
-            8
+            taxibe.driverEyeLocal.x -
+              0.03 +
+              phys.steerAngle * 2.2 +
+              Math.sin(now * 0.0019) * camDrunk * 0.3,
+            taxibe.driverEyeLocal.y -
+              0.5 +
+              headDrinkTilt * 1.4 +
+              Math.cos(now * 0.0014) * camDrunk * 0.22,
+            taxibe.driverEyeLocal.z + 9
           );
           taxibe.chassis.localToWorld(lookTarget);
           camera.lookAt(lookTarget);
           // Roulis & tangage appliqués APRÈS le lookAt (sinon ils sont écrasés).
-          camera.rotation.z += Math.sin(now * 0.0011) * camDrunk * 0.17;
-          camera.rotation.x += Math.sin(now * 0.0007 + 0.6) * camDrunk * 0.05;
+          camera.rotation.z += Math.sin(now * 0.0011) * camDrunk * 0.15;
+          camera.rotation.x += Math.sin(now * 0.0007 + 0.6) * camDrunk * 0.04;
+
         } else {
           // Vue drone orientée selon la courbe de la route
           const dronePos = new THREE.Vector3(
@@ -2372,6 +2658,18 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
             pPos.y + 1.4,
             pPos.z + Math.cos(followYaw) * 14
           );
+        }
+
+        // --- SECOUSSE CAMÉRA (choc lavaka / trottoir / collision) ---
+        if (camShakeAmp > 0.001) {
+          const sT = now * 0.055;
+          camera.position.x += Math.sin(sT * 1.7) * camShakeAmp * 0.11;
+          camera.position.y += Math.sin(sT * 2.3 + 1.1) * camShakeAmp * 0.075;
+          camera.position.z += Math.cos(sT * 1.9 + 0.4) * camShakeAmp * 0.05;
+          camera.rotation.z += Math.sin(sT * 2.9) * camShakeAmp * 0.012;
+          camShakeAmp *= Math.exp(-7.5 * dt);
+        } else {
+          camShakeAmp = 0;
         }
 
         // Keep SkyDome, Sun & Shadow Frustum centered on player

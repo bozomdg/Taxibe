@@ -44,8 +44,19 @@ export interface PotholeVisual {
   zPos: number;
   xPos: number;
   radius: number;
-  mesh: THREE.Group;
   lastHitTime: number;
+}
+
+/**
+ * Emplacement d'un lavaka calculé AVANT la construction de la route : la
+ * nappe d'asphalte est réellement enfoncée à cet endroit (vrai creux).
+ */
+export interface PotholeSpec {
+  zPos: number;
+  laneOffset: number;
+  worldX: number;
+  radius: number;
+  depth: number;
 }
 
 export interface ParticleSystem {
@@ -70,6 +81,7 @@ function buildContinuousRoadAndTerrain(
   road: RoadQuery,
   routeLength: number,
   isGolden: boolean,
+  potholeSpecs: PotholeSpec[],
   tana?: TanaWorldHints
 ) {
   const zStart = -120;
@@ -88,39 +100,86 @@ function buildContinuousRoadAndTerrain(
     normalMap: createAsphaltNormalTexture(line.roadHex, isCobble),
     normalScale: new THREE.Vector2(0.85, 0.85),
     roughness: isCobble ? 0.85 : 0.82,
-    metalness: 0.05
+    metalness: 0.05,
+    vertexColors: true
   });
 
+  // Grille fine de l'asphalte (13 verts en travers, ~2 m en long) : assez
+  // dense pour creuser de vrais bols de lavaka dans la chaussée, avec des
+  // bords déchiquetés et un fond assombri par vertexColors.
   const roadPos: number[] = [];
   const roadUvs: number[] = [];
+  const roadVertCols: number[] = [];
   const roadIdx: number[] = [];
+  const roadStepZ = 2;
+  const roadRows = Math.floor((zEnd - zStart) / roadStepZ);
+  const roadColsCount = 13;
 
-  for (let i = 0; i <= numSteps; i++) {
-    const z = zStart + i * stepZ;
+  for (let i = 0; i <= roadRows; i++) {
+    const z = zStart + i * roadStepZ;
     const rx = road.getRoadX(z);
     const ry = road.getRoadY(z) + 0.04;
     const slopeX = road.getRoadSlopeX(z);
     const len = Math.hypot(slopeX, 1);
     const nx = 1 / len;
     const nz = -slopeX / len;
-
-    roadPos.push(rx + nx * roadHalfW, ry, z + nz * roadHalfW);
-    roadPos.push(rx - nx * roadHalfW, ry, z - nz * roadHalfW);
-
     const v = (z - zStart) / 6.5;
-    roadUvs.push(0, v);
-    roadUvs.push(1, v);
 
-    if (i < numSteps) {
-      const b = i * 2;
-      roadIdx.push(b, b + 1, b + 2);
-      roadIdx.push(b + 1, b + 3, b + 2);
+    for (let c = 0; c < roadColsCount; c++) {
+      const u = c / (roadColsCount - 1);
+      const lat = (0.5 - u) * 2 * roadHalfW;
+      const vx = rx + nx * lat;
+      const vz = z + nz * lat;
+      let vy = ry;
+      let cr = 1;
+      let cg = 1;
+      let cb = 1;
+
+      for (const ph of potholeSpecs) {
+        if (Math.abs(vz - ph.zPos) > ph.radius * 1.9) continue;
+        const dx = vx - ph.worldX;
+        const dz = vz - ph.zPos;
+        const dist = Math.hypot(dx, dz);
+        if (dist > ph.radius * 1.9) continue;
+        // Lèvre irrégulière : le rayon du trou ondule avec l'angle.
+        const ang = Math.atan2(dz, dx);
+        const rimJitter =
+          1 +
+          0.16 * Math.sin(ang * 3 + ph.zPos * 0.37) +
+          0.09 * Math.sin(ang * 7 + ph.zPos * 0.11);
+        const rimR = ph.radius * 1.12 * rimJitter;
+        const t = dist / rimR;
+        if (t >= 1) continue;
+        // Profil en bol : fond presque plat, remontée douce vers la lèvre.
+        const bowl = Math.pow(1 - t * t, 1.35);
+        vy -= ph.depth * bowl;
+        const shade = 1 - 0.62 * bowl;
+        cr = Math.min(cr, shade);
+        cg = Math.min(cg, shade * 0.86);
+        cb = Math.min(cb, shade * 0.74);
+      }
+
+      roadPos.push(vx, vy, vz);
+      roadUvs.push(u, v);
+      roadVertCols.push(cr, cg, cb);
+    }
+  }
+
+  for (let i = 0; i < roadRows; i++) {
+    for (let c = 0; c < roadColsCount - 1; c++) {
+      const a = i * roadColsCount + c;
+      const b = a + 1;
+      const d = (i + 1) * roadColsCount + c;
+      const e = d + 1;
+      roadIdx.push(a, b, d);
+      roadIdx.push(b, e, d);
     }
   }
 
   const roadGeo = new THREE.BufferGeometry();
   roadGeo.setAttribute('position', new THREE.Float32BufferAttribute(roadPos, 3));
   roadGeo.setAttribute('uv', new THREE.Float32BufferAttribute(roadUvs, 2));
+  roadGeo.setAttribute('color', new THREE.Float32BufferAttribute(roadVertCols, 3));
   roadGeo.setIndex(roadIdx);
   roadGeo.computeVertexNormals();
 
@@ -146,11 +205,17 @@ function buildContinuousRoadAndTerrain(
     dummy.position.set(rx, ry, z);
     dummy.rotation.order = 'YXZ';
     dummy.rotation.set(-Math.PI / 2 + pitch, yaw, 0);
+    // Pas de pointillé qui flotte au-dessus d'un creux de lavaka.
+    const overHole = potholeSpecs.some(
+      (ph) => Math.hypot(rx - ph.worldX, z - ph.zPos) < ph.radius * 1.6
+    );
+    dummy.scale.setScalar(overHole ? 0.0001 : 1);
     dummy.updateMatrix();
     dashMesh.setMatrixAt(i, dummy.matrix);
   }
   dashMesh.instanceMatrix.needsUpdate = true;
   worldGroup.add(dashMesh);
+  dummy.scale.set(1, 1, 1);
 
   // Zebra pedestrian crosswalks near bus stops
   const stopZs = tana ? Object.values(tana.stopZ) : line.stops.map((s) => s.distanceMeters);
@@ -925,7 +990,33 @@ export function buildMalagasyWorld(
   const worldGroup = new THREE.Group();
   scene.add(worldGroup);
 
-  buildContinuousRoadAndTerrain(worldGroup, line, road, routeLength, isGolden, tana);
+  const stopZs = tana ? Object.values(tana.stopZ) : line.stops.map((s) => s.distanceMeters);
+
+  // Lavakas : positions tirées AVANT la route pour pouvoir enfoncer réellement
+  // la nappe d'asphalte (vrais creux) au lieu de poser des disques plats.
+  const potholeSpecs: PotholeSpec[] = [];
+  const potholeStep = Math.floor(82 / Math.max(0.35, line.potholeDensity));
+  for (let z = 110; z < routeLength - 80; z += potholeStep) {
+    if (stopZs.some((sz) => Math.abs(sz - z) < 28)) continue;
+    const laneOffset = ((z * 17) % 7.8) - 3.9;
+    potholeSpecs.push({
+      zPos: z,
+      laneOffset,
+      worldX: road.getRoadX(z) + laneOffset,
+      radius: 1.3,
+      depth: 0.14 + Math.abs(Math.sin(z * 0.37)) * 0.1
+    });
+  }
+
+  buildContinuousRoadAndTerrain(
+    worldGroup,
+    line,
+    road,
+    routeLength,
+    isGolden,
+    potholeSpecs,
+    tana
+  );
 
   const tunnelStart = tana ? tana.sectors.tunnelStart : 760;
   const tunnelEnd = tana ? tana.sectors.tunnelEnd : 825;
@@ -936,8 +1027,6 @@ export function buildMalagasyWorld(
   const climbStart = tana ? tana.sectors.climbStart : 450;
   const housesUntil = tana ? tana.sectors.housesUntil : 1650;
   const campusFrom = tana ? tana.sectors.campusFrom : 1650;
-
-  const stopZs = tana ? Object.values(tana.stopZ) : line.stops.map((s) => s.distanceMeters);
 
   const brickMats = ['#b84a2c', '#9e331e', '#c85a32', '#a43c24', '#cd6b3b'].map(
     (hex) =>
@@ -1340,36 +1429,15 @@ export function buildMalagasyWorld(
     });
   });
 
-  // Lavaka (Potholes) — aligned with real stopZs
-  const potholes: PotholeVisual[] = [];
-  const potholeMat = new THREE.MeshStandardMaterial({ color: 0x161210, roughness: 1.0 });
-  const potholeRimMat = new THREE.MeshStandardMaterial({ color: 0x7c2d12, roughness: 0.95 });
-
-  const potholeStep = Math.floor(82 / Math.max(0.35, line.potholeDensity));
-  for (let z = 110; z < routeLength - 80; z += potholeStep) {
-    const nearStop = stopZs.some((sz) => Math.abs(sz - z) < 28);
-    if (nearStop) continue;
-
-    const laneOffset = ((z * 17) % 9.2) - 4.6;
-    const rX = road.getRoadX(z);
-    const rY = road.getRoadY(z);
-
-    const phGroup = new THREE.Group();
-    const rim = new THREE.Mesh(new THREE.CylinderGeometry(1.3, 1.4, 0.06, 12), potholeRimMat);
-    const hole = new THREE.Mesh(new THREE.CylinderGeometry(0.98, 1.05, 0.08, 12), potholeMat);
-    hole.position.y = 0.015;
-    phGroup.add(rim, hole);
-    phGroup.position.set(rX + laneOffset, rY + 0.055, z);
-    worldGroup.add(phGroup);
-
-    potholes.push({
-      zPos: z,
-      xPos: laneOffset,
-      radius: 1.3,
-      mesh: phGroup,
-      lastHitTime: 0
-    });
-  }
+  // Lavaka (Potholes) — les creux sont creusés directement dans la géométrie
+  // d'asphalte (buildContinuousRoadAndTerrain) ; on ne garde ici que les
+  // colliders utilisés par la physique.
+  const potholes: PotholeVisual[] = potholeSpecs.map((ph) => ({
+    zPos: ph.zPos,
+    xPos: ph.laneOffset,
+    radius: ph.radius,
+    lastHitTime: 0
+  }));
 
   // Particle System
   const MAX_PARTICLES = 90;

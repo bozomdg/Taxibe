@@ -191,7 +191,8 @@ export function buildRoadOverhaul(
     road: RoadQuery,
     L: number,
     stopZs: number[],
-    sectors?: TanaSectors
+    sectors?: TanaSectors,
+    potholes?: { xPos: number; zPos: number; radius: number }[]
 ): RoadOverhaul {
     const g = new THREE.Group();
     scene.add(g);
@@ -298,13 +299,28 @@ export function buildRoadOverhaul(
         new THREE.MeshBasicMaterial({ color: 0x4a4d55 }),
         Math.floor(L / 55)
     );
+    const nearHole = (z: number, off: number, pad: number) => {
+        if (!potholes || potholes.length === 0) return false;
+        const p = at(z, off);
+        return potholes.some((ph) => {
+            const hp = at(ph.zPos, ph.xPos);
+            return Math.hypot(hp.x - p.x, hp.z - p.z) < ph.radius * 1.35 + pad;
+        });
+    };
     for (let i = 0; i < nPatch; i++) {
         const z = 30 + i * 14 + rnd(i) * 10;
-        put(patches, i, at(z, (rnd(i * 3) - 0.5) * 9, 0.12), yawAt(z), 1 + rnd(i * 5) * 1.8, 1 + rnd(i * 7) * 1.2, 1, true);
+        const off = (rnd(i * 3) - 0.5) * 9;
+        const sx = 1 + rnd(i * 5) * 1.8;
+        const sz = 1 + rnd(i * 7) * 1.2;
+        // Pas de rustine qui flotte au-dessus d'un creux de lavaka.
+        const hidden = nearHole(z, off, Math.max(sx, sz) * 0.5);
+        put(patches, i, at(z, off, 0.12), yawAt(z), hidden ? 0.0001 : sx, hidden ? 0.0001 : sz, 1, true);
     }
     for (let i = 0; i < covers.count; i++) {
         const z = 40 + i * 55 + rnd(i * 9) * 20;
-        put(covers, i, at(z, (i % 2 ? 1 : -1) * 2.7, 0.13), 0, 1, 1, 1, true);
+        const off = (i % 2 ? 1 : -1) * 2.7;
+        const hidden = nearHole(z, off, 0.5);
+        put(covers, i, at(z, off, 0.13), 0, hidden ? 0.0001 : 1, hidden ? 0.0001 : 1, 1, true);
     }
     g.add(patches, covers);
 
