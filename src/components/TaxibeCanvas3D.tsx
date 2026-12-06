@@ -3,11 +3,19 @@ import * as THREE from 'three';
 import { TaxibeLine, TaxibeVehicleSpec } from '../data/madagascarData';
 import { soundEngine } from '../utils/soundEffects';
 import { createSkyDome } from '../engine/proceduralTextures';
+import { buildMalagasyTaxibe } from '../engine/malagasyBusModels';
 import {
-  buildMalagasyTaxibe,
-  buildMalagasyTrafficVehicle
-} from '../engine/malagasyBusModels';
-import { animatePersonWalk, ArticulatedPersonRig, createArticulatedPerson, resetPersonPose } from '../engine/malagasyCharacters';
+  animatePersonHail,
+  animatePersonIdle,
+  animatePersonWalk,
+  animateReceveur,
+  ArticulatedPersonRig,
+  createArticulatedPerson,
+  PERSON_ANIM_RADIUS,
+  resetPersonPose
+} from '../engine/malagasyCharacters';
+import { buildTrafficVehicle, TrafficVehicleRig, TrafficVehicleType } from '../engine/malagasyVehicles';
+import { applyTimeOfDay, matCarGlass, matCarPaint, matLamp, matPlain } from '../engine/pbrMaterials';
 import {
   createInitialPhysicsState,
   GearLabel,
@@ -84,10 +92,70 @@ interface TrafficCar {
   baseSpeed: number;
   currentSpeed: number;
   mass: number;
-  mesh: THREE.Group;
-  type: '2cv' | '4l' | 'brousse';
+  rig: TrafficVehicleRig;
   length: number;
+  halfWidth: number;
   lastHitTime: number;
+  /** idle → signal (clignotant avant de déboîter) → pass (voie opposée) → back (rabattement) */
+  overtake: 'idle' | 'signal' | 'pass' | 'back';
+  overtakeTimer: number;
+  overtakeTarget: TrafficCar | 'player' | null;
+  blink: -1 | 0 | 1;
+  accel: number;
+  steer: number;
+  wheelPhase: number;
+}
+
+/** Longueur / demi-largeur du taxibe joueur pour les interactions avec le trafic */
+const BUS_HALF_LEN = 2.7;
+const BUS_HALF_WIDTH = 1.15;
+
+/** Montagnes lointaines des Hautes Terres : anneau de silhouettes brumeuses suivant le joueur. */
+function buildMountainRing(radius: number, height: number, seed: number, color: THREE.Color): THREE.Mesh {
+  const seg = 160;
+  const pos: number[] = [];
+  const idx: number[] = [];
+  for (let i = 0; i <= seg; i++) {
+    const a = (i / seg) * Math.PI * 2;
+    const h =
+      height *
+      (0.45 +
+        0.3 * Math.sin(a * 3 + seed) +
+        0.18 * Math.sin(a * 7.3 + seed * 2.1) +
+        0.09 * Math.sin(a * 17.9 + seed * 0.7) +
+        0.05 * Math.sin(a * 41 + seed));
+    const x = Math.sin(a) * radius;
+    const z = Math.cos(a) * radius;
+    pos.push(x, -30, z, x, Math.max(6, h), z);
+    if (i < seg) {
+      const b = i * 2;
+      idx.push(b, b + 2, b + 1, b + 1, b + 2, b + 3);
+    }
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  geo.setIndex(idx);
+  const m = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ color, fog: false, side: THREE.DoubleSide }));
+  m.frustumCulled = false;
+  return m;
+}
+
+/** Ciel procédural (zénith d'altitude → horizon → terre rouge) pour l'environnement PMREM des reflets. */
+function buildEnvScene(top: THREE.Color, horizon: THREE.Color, ground: THREE.Color): THREE.Scene {
+  const s = new THREE.Scene();
+  const geo = new THREE.SphereGeometry(10, 32, 16);
+  const col: number[] = [];
+  const p = geo.getAttribute('position');
+  const c = new THREE.Color();
+  for (let i = 0; i < p.count; i++) {
+    const h = p.getY(i) / 10;
+    if (h >= 0) c.copy(horizon).lerp(top, Math.pow(h, 0.55));
+    else c.copy(horizon).lerp(ground, Math.min(1, -h * 4));
+    col.push(c.r, c.g, c.b);
+  }
+  geo.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
+  s.add(new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.BackSide })));
+  return s;
 }
 
 interface PedestrianCrossing {
@@ -102,6 +170,7 @@ interface PedestrianCrossing {
 interface PoliceCheckpoint {
   zPos: number;
   group: THREE.Group;
+  officer: ArticulatedPersonRig;
   lastControlAt: number;
 }
 
@@ -161,9 +230,10 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
     // --- 1. SCENE, SKY DOME & RENDERER ---
     const scene = new THREE.Scene();
     const isGolden = timeOfDay === 'golden';
-    const fogColor = new THREE.Color(isGolden ? line.skyHorizonHex : '#BFDBFE');
+    // brume = couleur exacte de l'horizon du dôme céleste (pas de couture ciel / décor)
+    const fogColor = new THREE.Color(isGolden ? line.skyHorizonHex : '#DBEAFE');
     scene.background = fogColor;
-    scene.fog = new THREE.FogExp2(fogColor.getHex(), isGolden ? 0.0028 : 0.0024);
+    scene.fog = new THREE.FogExp2(fogColor.getHex(), isGolden ? 0.0026 : 0.0021);
 
     const camera = new THREE.PerspectiveCamera(
       62,
@@ -181,44 +251,68 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
     renderer.shadowMap.enabled = true;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = isGolden ? 1.12 : 1.05;
+    renderer.toneMappingExposure = isGolden ? 1.15 : 1.08;
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
     container.innerHTML = '';
     container.appendChild(renderer.domElement);
 
     const skyDome = createSkyDome(line.skyTopHex, line.skyHorizonHex, isGolden);
     scene.add(skyDome);
 
-    // --- 2. HIGHLAND LIGHTING & SUN ---
-    const ambientLight = new THREE.AmbientLight(
-      isGolden ? 0xffdfc4 : 0xf8fafc,
-      isGolden ? 0.7 : 0.9
+    // Environnement PMREM procédural : ciel des Hautes Terres + horizon de terre rouge → reflets
+    // réalistes sur carrosseries vernies, vitres et chromes (pas d'image externe).
+    const pmrem = new THREE.PMREMGenerator(renderer);
+    const envScene = buildEnvScene(
+      new THREE.Color(isGolden ? '#6d5a8c' : '#4a86c8'),
+      new THREE.Color(isGolden ? '#ffb070' : '#dbe8f2'),
+      new THREE.Color('#9a3b26')
     );
-    scene.add(ambientLight);
+    const envRT = pmrem.fromScene(envScene, 0.035);
+    scene.environment = envRT.texture;
+    scene.environmentIntensity = isGolden ? 0.45 : 0.6;
+    pmrem.dispose();
 
+    // Silhouettes de montagnes (Ankaratra, collines d'Analamanga) dans la brume
+    const mountainsFar = buildMountainRing(440, 70, 1.7, new THREE.Color(isGolden ? '#b9806e' : '#9fb3c4').lerp(fogColor, 0.35));
+    const mountainsNear = buildMountainRing(395, 46, 4.2, new THREE.Color(isGolden ? '#8a5a4e' : '#7d8f86').lerp(fogColor, 0.25));
+    scene.add(mountainsFar, mountainsNear);
+
+    // --- 2. HIGHLAND LIGHTING & SUN ---
+    // Ciel d'altitude (bleu clair / or chaud) et rebond de la latérite rouge
     const hemiLight = new THREE.HemisphereLight(
-      isGolden ? 0xffedd5 : 0xdbeafe,
-      new THREE.Color(line.groundHex).getHex(),
-      0.75
+      isGolden ? 0xfde68a : 0x7dd3fc,
+      0x9a3b26,
+      isGolden ? 0.55 : 0.75
     );
     scene.add(hemiLight);
 
     const dirLight = new THREE.DirectionalLight(
-      isGolden ? 0xff9f5a : 0xfffbeb,
-      isGolden ? 2.1 : 1.75
+      isGolden ? 0xff9436 : 0xfff3df,
+      isGolden ? 2.6 : 2.9
     );
-    dirLight.position.set(65, 95, -50);
+    // Soleil bas et rasant en Golden Hour → ombres longues
+    const sunOffset = isGolden ? new THREE.Vector3(115, 34, 70) : new THREE.Vector3(60, 105, -40);
+    dirLight.position.copy(sunOffset);
     dirLight.castShadow = true;
     dirLight.shadow.mapSize.width = 2048;
     dirLight.shadow.mapSize.height = 2048;
-    dirLight.shadow.camera.near = 10;
-    dirLight.shadow.camera.far = 280;
-    dirLight.shadow.bias = -0.0005;
-    const d = 85;
+    dirLight.shadow.camera.near = 5;
+    dirLight.shadow.camera.far = 320;
+    dirLight.shadow.bias = -0.0004;
+    dirLight.shadow.normalBias = 0.035;
+    dirLight.shadow.radius = 3;
+    const d = 70;
     dirLight.shadow.camera.left = -d;
     dirLight.shadow.camera.right = d;
     dirLight.shadow.camera.top = d;
     dirLight.shadow.camera.bottom = -d;
-    scene.add(dirLight);
+    scene.add(dirLight, dirLight.target);
+
+    // Lumière de contre-jour douce (détache silhouettes et véhicules du fond)
+    const rimLight = new THREE.DirectionalLight(isGolden ? 0xffc38a : 0xb9d8ff, isGolden ? 0.55 : 0.4);
+    scene.add(rimLight, rimLight.target);
+    const shadowCenter = new THREE.Vector3();
+    const sunDir = sunOffset.clone().normalize();
 
     const sunMesh = new THREE.Mesh(
       new THREE.SphereGeometry(20, 24, 24),
@@ -255,7 +349,7 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
     const routeLength = routeFrame ? routeFrame.totalLength : ROUTE_LENGTH;
 
     // --- 4. BUILD MADAGASCAR SCENERY, LANDMARKS, STOPS & POTHOLES ---
-    const { stopVisuals, potholes, particles, clouds } = buildMalagasyWorld(
+    const { stopVisuals, potholes, particles, clouds, update: worldUpdate } = buildMalagasyWorld(
       scene,
       line,
       road,
@@ -264,9 +358,11 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
       routeFrame ? { sectors: routeFrame.sectors, stopZ: routeFrame.stopZ } : undefined
     );
 
+    let cityUpdate: ((playerZ: number) => void) | null = null;
     if (routeFrame) {
       const city = buildTanaCity(scene, line, routeFrame, isGolden);
-      clearRoadsideObjects(city, road);
+      clearRoadsideObjects(city.group, road);
+      cityUpdate = city.update;
     }
     const overhaul = buildRoadOverhaul(
       scene,
@@ -281,7 +377,11 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
     const trafficCars: TrafficCar[] = [];
     const densityBoost = Math.max(0.85, line.trafficDensity * 1.65);
     const numTraffic = Math.max(24, Math.floor((routeLength / 2400) * 28 * densityBoost));
-    const trafficTypes: TrafficCar['type'][] = ['2cv', 'brousse', '4l', 'brousse', '2cv'];
+    // Mix réaliste de Tana : taxis 2CV / 4L crème, taxibe concurrents, utilitaires, scooters, charrettes à zébus
+    const trafficTypes: TrafficVehicleType[] = [
+      '2cv', 'sprinter', '4l', 'mercedes307', '2cv', 'bongo',
+      'pickup', '4l', 'scooter', 'sprinter', '2cv', 'sarety'
+    ];
 
     for (let t = 0; t < numTraffic; t++) {
       // Spread cars organically with slight clusters to simulate Tana congestion pockets
@@ -290,20 +390,12 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
         (((t * (routeLength / numTraffic) + 95 + clusterOffset) % routeLength) + routeLength) %
         routeLength;
       const dir: 1 | -1 = t % 2 === 0 ? -1 : 1;
-      // Right-hand driving: dir = 1 uses -3.05m lane, dir = -1 uses +3.05m lane
-      const baseLaneX = dir === 1 ? -3.05 : 3.05;
       const carType = trafficTypes[t % trafficTypes.length];
-      const baseSpeed =
-        carType === 'brousse'
-          ? 7.2 + (t % 3) * 1.1
-          : carType === '4l'
-            ? 8.5 + (t % 4) * 1.1
-            : 7.8 + (t % 3) * 1.2;
-      const mass = carType === 'brousse' ? 2100 : 780;
-      const length = carType === 'brousse' ? 6.2 : 4.4;
-
-      const mesh = buildMalagasyTrafficVehicle(carType, t + 1);
-      scene.add(mesh);
+      const rig = buildTrafficVehicle(carType, t + 1, isGolden);
+      scene.add(rig.root);
+      // Conduite à droite : dir 1 → voie -x, dir -1 → voie +x ; deux-roues et charrettes serrent le trottoir
+      const laneMag = carType === 'sarety' ? 4.3 : carType === 'scooter' ? 4.5 : 3.05;
+      const baseLaneX = dir === 1 ? -laneMag : laneMag;
 
       trafficCars.push({
         zPos,
@@ -311,13 +403,20 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
         laneX: baseLaneX,
         baseLaneX,
         targetLaneX: baseLaneX,
-        baseSpeed,
-        currentSpeed: baseSpeed,
-        mass,
-        mesh,
-        type: carType,
-        length,
-        lastHitTime: 0
+        baseSpeed: rig.baseSpeed,
+        currentSpeed: rig.baseSpeed,
+        mass: rig.mass,
+        rig,
+        length: rig.length,
+        halfWidth: rig.halfWidth,
+        lastHitTime: 0,
+        overtake: 'idle',
+        overtakeTimer: 0,
+        overtakeTarget: null,
+        blink: 0,
+        accel: 0,
+        steer: 0,
+        wheelPhase: 0
       });
     }
 
@@ -342,27 +441,19 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
     const policeCheckpoints: PoliceCheckpoint[] = [0.31, 0.64].map((ratio) => {
       const zPos = routeLength * ratio;
       const group = new THREE.Group();
-      const body = new THREE.Mesh(
-        new THREE.BoxGeometry(2.05, 0.72, 4.1),
-        new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.48 })
-      );
+      const body = new THREE.Mesh(new THREE.BoxGeometry(2.05, 0.72, 4.1), matCarPaint(0xf1f1ec));
       body.position.y = 0.68;
+      body.castShadow = true;
       group.add(body);
-      const hood = new THREE.Mesh(
-        new THREE.BoxGeometry(2.0, 0.36, 1.35),
-        new THREE.MeshStandardMaterial({ color: 0x1d4ed8, roughness: 0.5 })
-      );
+      const hood = new THREE.Mesh(new THREE.BoxGeometry(2.0, 0.36, 1.35), matCarPaint(0x1e3a8a));
       hood.position.set(0, 1.02, 1.05);
       group.add(hood);
-      const stripe = new THREE.Mesh(
-        new THREE.BoxGeometry(2.08, 0.2, 2.2),
-        new THREE.MeshStandardMaterial({ color: 0x1d4ed8, roughness: 0.55 })
-      );
+      const stripe = new THREE.Mesh(new THREE.BoxGeometry(2.08, 0.2, 2.2), matCarPaint(0x1e3a8a));
       stripe.position.set(0, 0.78, -0.38);
       group.add(stripe);
       const lightBar = new THREE.Group();
-      const redLight = new THREE.Mesh(new THREE.BoxGeometry(0.34, 0.16, 0.2), new THREE.MeshBasicMaterial({ color: 0xef4444 }));
-      const blueLight = new THREE.Mesh(new THREE.BoxGeometry(0.34, 0.16, 0.2), new THREE.MeshBasicMaterial({ color: 0x3b82f6 }));
+      const redLight = new THREE.Mesh(new THREE.BoxGeometry(0.34, 0.16, 0.2), matLamp(0xdc2626, 2.4));
+      const blueLight = new THREE.Mesh(new THREE.BoxGeometry(0.34, 0.16, 0.2), matLamp(0x2563eb, 2.4));
       redLight.position.x = -0.22;
       blueLight.position.x = 0.22;
       lightBar.add(redLight, blueLight);
@@ -370,15 +461,15 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
       group.add(lightBar);
       const windowMesh = new THREE.Mesh(
         new THREE.BoxGeometry(1.72, 0.34, 1.42),
-        new THREE.MeshStandardMaterial({ color: 0x93c5fd, transparent: true, opacity: 0.75, roughness: 0.2 })
+        matCarGlass()
       );
       windowMesh.position.set(0, 1.06, -0.8);
       group.add(windowMesh);
-      const officer = createArticulatedPerson(42, false);
+      const officer = createArticulatedPerson({ seed: 42, role: 'police', gender: 'm' });
       officer.group.scale.setScalar(0.88);
       officer.group.position.set(2.3, 0, 0.4);
       group.add(officer.group);
-      const coneMat = new THREE.MeshStandardMaterial({ color: 0xf97316, roughness: 0.8 });
+      const coneMat = matPlain(0xe0621c, 0.75);
       [-4.0, -1.8, 1.8, 4.0].forEach((zOffset) => {
         const cone = new THREE.Mesh(new THREE.ConeGeometry(0.22, 0.58, 8), coneMat);
         cone.position.set(3.8, 0.29, zOffset);
@@ -388,8 +479,22 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
       group.position.set(road.getRoadX(zPos) + side * 8.2, road.getRoadY(zPos), zPos);
       group.rotation.y = Math.atan2(road.getRoadSlopeX(zPos), 1);
       scene.add(group);
-      return { zPos, group, lastControlAt: -Infinity };
+      return { zPos, group, officer, lastControlAt: -Infinity };
     });
+
+    // Foules d'arrêt regroupées par arrêt : masquées en bloc au-delà de 190 m (draw calls)
+    const stopCrowds = stopVisuals.map((sv) => {
+      const g = new THREE.Group();
+      scene.add(g);
+      sv.waitingRigs.forEach((r) => g.add(r.group));
+      sv.alightingRigs.forEach((r) => g.add(r.group));
+      return g;
+    });
+
+    // Éclairage selon l'heure : vitrines/fenêtres chaudes, lampadaires et phares allumés en Golden Hour
+    applyTimeOfDay(isGolden);
+    worldUpdate(40);
+    cityUpdate?.(40);
 
     // --- 7. KEYBOARD INPUT LISTENERS ---
     const keys: Record<string, boolean> = {};
@@ -474,6 +579,8 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
           const homeZ = sv.zPos - newDir * (1.6 - rIdx * 0.85);
           sv.waitingHomePos[rIdx].set(homeX, sv.waitingHomePos[rIdx].y, homeZ);
           rig.group.position.copy(sv.waitingHomePos[rIdx]);
+          // face à la chaussée (trottoir de droite selon le sens)
+          rig.group.rotation.y = Math.atan2(road.getRoadSlopeX(sv.zPos), 1) + newDir * Math.PI * 0.5;
           resetPersonPose(rig);
         });
         sv.alightingRigs.forEach((rig) => {
@@ -555,6 +662,14 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
         policeCheckpoints.forEach((checkpoint) => {
           const lightBar = checkpoint.group.children[3];
           if (lightBar) lightBar.visible = Math.sin(now * 0.012) > -0.2;
+          const dz = Math.abs(phys.z - checkpoint.zPos);
+          checkpoint.group.visible = dz < 420;
+          if (dz < PERSON_ANIM_RADIUS) {
+            // l'agent suit le taxibe du regard, et lève la main pendant un contrôle
+            const look = THREE.MathUtils.clamp((phys.z - checkpoint.zPos) * 0.03, -1, 1);
+            if (activePoliceCheckpoint === checkpoint) animatePersonHail(checkpoint.officer, now / 1000, look);
+            else animatePersonIdle(checkpoint.officer, now / 1000, look);
+          }
         });
         if (pedestrianInRoad) {
           isThrottle = false;
@@ -905,95 +1020,168 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
 
         clouds.position.x = Math.sin(now * 0.00008) * 18;
         overhaul.update(dt, phys.z);
+        worldUpdate(phys.z);
+        cityUpdate?.(phys.z);
 
-        // --- INTELLIGENT TRAFFIC UPDATE (FOLLOWING, QUEUING, OVERTAKING & COLLISIONS) ---
+        // --- INTELLIGENT TRAFFIC (IDM, DÉPASSEMENTS AVEC CLIGNOTANT, FREINAGE PROGRESSIF, COLLISIONS) ---
         const playerMass = 2350 + passengersOnBoard * 72;
         const playerSpeedSigned =
           (uTurnActive ? 0 : phys.vForward) * (phys.routeDir === 1 ? 1 : -1);
+        const blinkOn = Math.sin(now * 0.0095) > 0;
+
+        /** Voie opposée libre sur `dist` m devant `car` (véhicules en face, joueur, autre dépasseur). */
+        const oncomingClear = (car: TrafficCar, dist: number) => {
+          const oppLane = car.dir === 1 ? 3.05 : -3.05;
+          for (const o of trafficCars) {
+            if (o === car) continue;
+            const rel = (o.zPos - car.zPos) * car.dir;
+            if (o.dir !== car.dir) {
+              if (rel > -6 && rel < dist) return false;
+            } else if (Math.abs(o.laneX - oppLane) < 2 && rel > -12 && rel < 30) {
+              return false;
+            }
+          }
+          if (!uTurnActive) {
+            const rel = (phys.z - car.zPos) * car.dir;
+            if (phys.routeDir !== car.dir && rel > -6 && rel < dist) return false;
+            if (Math.abs(phys.laneOffset - oppLane) < 2 && rel > -12 && rel < 30) return false;
+          }
+          return true;
+        };
 
         for (let i = 0; i < trafficCars.length; i++) {
           const car = trafficCars[i];
-          let minAheadGap = Infinity;
-          let aheadSpeed = car.baseSpeed;
-          let blockedByStoppedBus = false;
+          const rig = car.rig;
+          const v = car.currentSpeed;
 
-          // 1. Check distance to other AI cars in the same direction
+          // 1. Obstacle devant dans ma voie (même sens → vitesse du meneur ; en face → obstacle fixe)
+          let gap = Infinity;
+          let leadSpeed = car.baseSpeed;
+          let lead: TrafficCar | 'player' | null = null;
           for (let j = 0; j < trafficCars.length; j++) {
             if (i === j) continue;
             const other = trafficCars[j];
-            if (other.dir !== car.dir) continue;
-            if (Math.abs(other.laneX - car.laneX) > 1.85) continue;
-
+            if (Math.abs(other.laneX - car.laneX) > car.halfWidth + other.halfWidth + 0.25) continue;
             const dzAhead = (other.zPos - car.zPos) * car.dir;
-            if (dzAhead > 0 && dzAhead < minAheadGap) {
-              minAheadGap = dzAhead - (car.length + other.length) * 0.5;
-              aheadSpeed = other.currentSpeed;
+            if (dzAhead <= 0) continue;
+            const g = dzAhead - (car.length + other.length) * 0.5;
+            if (g < gap) {
+              gap = g;
+              leadSpeed = other.dir === car.dir ? other.currentSpeed : 0;
+              lead = other;
             }
           }
-
-          // 2. Check distance to player's taxi-be if in the same direction & lane
-          if (!uTurnActive && phys.routeDir === car.dir) {
-            const dzPlayer = (phys.z - car.zPos) * car.dir;
-            if (dzPlayer > 0 && Math.abs(phys.laneOffset - car.laneX) < 2.15) {
-              const bumperGap = dzPlayer - (car.length * 0.5 + 3.4);
-              if (bumperGap < minAheadGap) {
-                minAheadGap = bumperGap;
-                aheadSpeed = Math.max(0, phys.vForward);
-                if (aheadSpeed < 1.5) {
-                  blockedByStoppedBus = true;
-                }
+          // le taxibe du joueur (y compris arrêté à un arrêt : la file s'arrête derrière lui)
+          if (!uTurnActive && Math.abs(phys.laneOffset - car.laneX) < car.halfWidth + BUS_HALF_WIDTH + 0.25) {
+            const dzP = (phys.z - car.zPos) * car.dir;
+            if (dzP > 0) {
+              const g = dzP - (car.length * 0.5 + BUS_HALF_LEN);
+              if (g < gap) {
+                gap = g;
+                leadSpeed = phys.routeDir === car.dir ? Math.max(0, phys.vForward) : 0;
+                lead = 'player';
               }
             }
           }
 
-          // 3. Overtaking / squeezing past stopped bus if oncoming lane is clear, or yielding to honk
+          // 2. Dépassement : clignotant gauche → déboîtement si la voie d'en face est libre assez longtemps
+          const passNeed = 70 + v * 3.5;
+          const leadSameDir = lead === 'player' ? phys.routeDir === car.dir : lead !== null && lead.dir === car.dir;
+          if (car.overtake === 'idle') {
+            car.blink = 0;
+            if (
+              rig.type !== 'sarety' &&
+              lead !== null &&
+              leadSameDir &&
+              gap < 16 &&
+              leadSpeed < car.baseSpeed * 0.65 &&
+              oncomingClear(car, passNeed)
+            ) {
+              car.overtake = 'signal';
+              car.overtakeTimer = 1.1;
+              car.overtakeTarget = lead;
+              car.blink = 1;
+            }
+          } else if (car.overtake === 'signal') {
+            car.overtakeTimer -= dt;
+            if (car.overtakeTimer <= 0) {
+              if (oncomingClear(car, passNeed)) {
+                car.overtake = 'pass';
+                car.overtakeTimer = 14;
+              } else {
+                car.overtake = 'idle';
+                car.blink = 0;
+              }
+            }
+          } else if (car.overtake === 'pass') {
+            car.overtakeTimer -= dt;
+            const tgt = car.overtakeTarget;
+            const tgtZ = tgt === 'player' ? phys.z : tgt ? tgt.zPos : car.zPos;
+            const tgtHalf = tgt === 'player' ? BUS_HALF_LEN : tgt ? tgt.length * 0.5 : 0;
+            const passed = (tgtZ - car.zPos) * car.dir < -(tgtHalf + car.length * 0.5 + 5);
+            const inOpp = Math.abs(car.laneX - (car.dir === 1 ? 3.05 : -3.05)) < 0.4;
+            car.blink = inOpp ? 0 : 1;
+            if (passed || car.overtakeTimer <= 0 || !oncomingClear(car, 28 + v * 1.6)) {
+              car.overtake = 'back';
+              car.blink = -1;
+            }
+          } else if (Math.abs(car.laneX - car.baseLaneX) < 0.25) {
+            car.overtake = 'idle';
+            car.overtakeTarget = null;
+            car.blink = 0;
+          }
+
           let desiredLane = car.baseLaneX;
-          if (honkScatterRef.current > 0 && Math.abs(car.zPos - phys.z) < 28 && car.dir === phys.routeDir) {
-            // Pull slightly closer to curb when player honks
+          if (car.overtake === 'pass') {
+            desiredLane = car.dir === 1 ? 3.05 : -3.05;
+          } else if (
+            car.overtake === 'idle' &&
+            honkScatterRef.current > 0 &&
+            Math.abs(car.zPos - phys.z) < 28 &&
+            car.dir === phys.routeDir
+          ) {
+            // se range vers le trottoir quand le joueur klaxonne
             desiredLane = car.baseLaneX - car.dir * 0.65;
-          } else if (blockedByStoppedBus && minAheadGap < 18 && minAheadGap > 2) {
-            // Check if oncoming lane is clear before squeezing past
-            let oncomingClear = true;
-            for (let k = 0; k < trafficCars.length; k++) {
-              const opp = trafficCars[k];
-              if (opp.dir === car.dir) continue;
-              const relZ = (opp.zPos - car.zPos) * car.dir;
-              if (relZ > -10 && relZ < 58) {
-                oncomingClear = false;
-                break;
-              }
-            }
-            if (oncomingClear) {
-              desiredLane = -car.dir * 0.45; // Squeeze near center line
-            }
           }
-
           car.targetLaneX = desiredLane;
-          car.laneX = THREE.MathUtils.lerp(car.laneX, car.targetLaneX, dt * 2.6);
 
-          // 4. Longitudinal speed controller (IDM-style safe braking to zero in traffic jams)
-          const safeStopGap = 4.2;
-          const cautionDist = 17.5;
-          let targetSpeed = car.baseSpeed;
-
-          if (minAheadGap < cautionDist) {
-            if (minAheadGap <= safeStopGap) {
-              targetSpeed = 0;
-            } else {
-              const ratio = (minAheadGap - safeStopGap) / (cautionDist - safeStopGap);
-              targetSpeed = Math.min(car.baseSpeed, aheadSpeed * 0.9 + car.baseSpeed * ratio * 0.55);
+          // 3. Vitesse : modèle IDM (distance de sécurité dynamique, freinage progressif jusqu'à l'arrêt)
+          const aMax = rig.type === 'sarety' ? 0.35 : rig.type === 'scooter' ? 2.2 : rig.mass > 1500 ? 1.15 : 1.6;
+          let v0 = car.baseSpeed * (car.overtake === 'pass' ? 1.3 : 1);
+          for (const ph of potholes) {
+            const rel = (ph.zPos - car.zPos) * car.dir;
+            if (rel > 0 && rel < 26 && Math.abs(ph.xPos - car.laneX) < ph.radius + car.halfWidth) {
+              v0 = Math.min(v0, 3.2); // ralentit devant un gros lavaka
+              break;
             }
           }
-
-          const accelRate = targetSpeed < car.currentSpeed ? 6.5 : 2.4;
-          car.currentSpeed = THREE.MathUtils.lerp(car.currentSpeed, targetSpeed, dt * accelRate);
-          if (car.currentSpeed < 0.08 && targetSpeed === 0) {
-            car.currentSpeed = 0;
+          for (const sv of stopVisuals) {
+            if (!sv.boardedThisLap && sv.waitingRigs.length >= 3 && Math.abs(sv.zPos - car.zPos) < 32) {
+              v0 = Math.min(v0, 5); // arrêt bondé : piétons au bord de la chaussée
+              break;
+            }
           }
+          let acc = aMax * (1 - Math.pow(v / Math.max(0.5, v0), 4));
+          if (gap < 140) {
+            const dv = v - leadSpeed;
+            const sStar = 2.2 + Math.max(0, v * 1.2 + (v * dv) / (2 * Math.sqrt(aMax * 2.8)));
+            acc -= aMax * Math.pow(sStar / Math.max(0.3, gap), 2);
+          }
+          acc = THREE.MathUtils.clamp(acc, -9, aMax);
+          car.accel = THREE.MathUtils.lerp(car.accel, acc, Math.min(1, dt * 8));
+          car.currentSpeed = Math.max(0, v + acc * dt);
+          if (gap < 0.5) car.currentSpeed = Math.min(car.currentSpeed, leadSpeed * 0.5);
+
+          // 4. Déplacement latéral (vitesse latérale bornée) + cap de braquage associé
+          const prevLane = car.laneX;
+          const maxLat = (rig.type === 'sarety' ? 0.5 : 1.8) * dt;
+          car.laneX += THREE.MathUtils.clamp((car.targetLaneX - car.laneX) * Math.min(1, dt * 3), -maxLat, maxLat);
+          const latV = (car.laneX - prevLane) / Math.max(dt, 1e-4);
+          car.steer = THREE.MathUtils.lerp(car.steer, Math.atan2(latV, Math.max(1.5, car.currentSpeed)), Math.min(1, dt * 6));
 
           car.zPos += car.dir * car.currentSpeed * dt;
 
-          // Recycle traffic seamlessly ONLY when well outside camera range (> 280m away)
+          // Recycle traffic seamlessly ONLY when well outside camera range (> 260m away)
           if (car.zPos > routeLength - 18) {
             if (Math.abs(phys.z - car.zPos) > 260 && phys.z > 300) {
               car.zPos = 35 + ((i * 19) % 120);
@@ -1012,6 +1200,11 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
             }
           }
 
+          const distToPlayer = Math.abs(car.zPos - phys.z);
+          rig.root.visible = distToPlayer < 430;
+          if (!rig.root.visible) continue;
+
+          // 5. Pose : route (lacet / tangage), caisse suspendue (plongée au freinage, roulis, bosses)
           const cX = road.getRoadX(car.zPos);
           const cY = road.getRoadY(car.zPos);
           const cYaw = Math.atan2(road.getRoadSlopeX(car.zPos), 1);
@@ -1019,17 +1212,41 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
             (road.getRoadY(car.zPos + 1.5) - road.getRoadY(car.zPos - 1.5)) / 3,
             1
           );
+          rig.root.position.set(cX + car.laneX, cY + 0.04, car.zPos);
+          rig.root.rotation.order = 'YXZ';
+          rig.root.rotation.y = (car.dir === 1 ? cYaw : cYaw + Math.PI) + car.dir * car.steer;
+          rig.root.rotation.x = car.dir === 1 ? cPitch : -cPitch;
 
-          car.mesh.position.set(cX + car.laneX, cY + 0.05, car.zPos);
-          car.mesh.rotation.order = 'YXZ';
-          car.mesh.rotation.y = car.dir === 1 ? cYaw : cYaw + Math.PI;
-          car.mesh.rotation.x = car.dir === 1 ? cPitch : -cPitch;
+          const vs = Math.min(1, car.currentSpeed / 6);
+          const bump = Math.sin(car.zPos * 2.3 + i) * Math.sin(car.zPos * 0.71) * vs;
+          rig.body.rotation.x = THREE.MathUtils.clamp(-car.accel * 0.012, -0.05, 0.05) + bump * 0.008;
+          rig.body.rotation.z = THREE.MathUtils.clamp(
+            road.getRoadCurvature(car.zPos) * car.currentSpeed * car.currentSpeed * 0.035 * car.dir,
+            -0.05,
+            0.05
+          ) + bump * 0.01;
+          rig.body.position.y = Math.abs(bump) * 0.015;
+
+          // Roues : rotation selon la vitesse, braquage des roues avant
+          car.wheelPhase += (car.currentSpeed / rig.wheelRadius) * dt;
+          for (const s of rig.spinners) s.rotation.x = car.wheelPhase;
+          const wheelSteer = THREE.MathUtils.clamp(car.steer * 3.5, -0.45, 0.45);
+          for (const p of rig.steerPivots) p.rotation.y = wheelSteer;
+          for (let k = 0; k < rig.legs.length; k++) {
+            rig.legs[k].rotation.x = Math.sin(car.wheelPhase * 2.2 + (k % 2) * Math.PI + (k >> 1) * 1.6) * 0.42 * Math.min(1, car.currentSpeed);
+          }
+
+          // Feux stop (freinage progressif ou arrêt en file) et clignotants
+          const braking = car.accel < -0.6 || (car.currentSpeed < 0.25 && gap < 14);
+          rig.brakeMat.emissiveIntensity = braking ? 2.6 : isGolden ? 0.9 : 0.1;
+          rig.blinkLeft.emissiveIntensity = car.blink === 1 && blinkOn ? 2.4 : 0;
+          rig.blinkRight.emissiveIntensity = car.blink === -1 && blinkOn ? 2.4 : 0;
 
           // Impulse collision check
           const dz = phys.z - car.zPos;
           const dx = phys.laneOffset - car.laneX;
-          const halfLenSum = car.type === 'brousse' ? 4.8 : 4.2;
-          const halfWidthSum = car.type === 'brousse' ? 2.0 : 1.75;
+          const halfLenSum = car.length * 0.5 + BUS_HALF_LEN;
+          const halfWidthSum = car.halfWidth + BUS_HALF_WIDTH;
 
           if (
             !uTurnActive &&
@@ -1082,10 +1299,20 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
         let nextStop = stopVisuals[0];
         let minAheadDist = Infinity;
 
-        for (const sv of stopVisuals) {
-          if (!sv.boardedThisLap && activeStopIdForCycle !== sv.stopId) {
+        const tSec = now / 1000;
+        for (let s = 0; s < stopVisuals.length; s++) {
+          const sv = stopVisuals[s];
+          const dzStop = Math.abs(sv.zPos - phys.z);
+          stopCrowds[s].visible = dzStop < 190;
+          if (!sv.boardedThisLap && activeStopIdForCycle !== sv.stopId && dzStop < PERSON_ANIM_RADIUS) {
+            // attente : transfert de poids, tête tournée vers le taxibe ; main levée quand il arrive (< 45 m)
+            const approaching = (sv.zPos - phys.z) * phys.routeDir > -4 && dzStop < 45 && !uTurnActive;
             sv.waitingRigs.forEach((rig, idx) => {
-              rig.rightArm.rotation.z = -0.35 + Math.sin(now * 0.006 + idx) * 0.28;
+              if (!rig.group.visible) return;
+              const toBus = Math.atan2(taxibe.root.position.x - rig.group.position.x, taxibe.root.position.z - rig.group.position.z);
+              const look = THREE.MathUtils.euclideanModulo(toBus - rig.group.rotation.y + Math.PI, Math.PI * 2) - Math.PI;
+              if (approaching && idx % 3 !== 2) animatePersonHail(rig, tSec + idx * 0.37, look);
+              else animatePersonIdle(rig, tSec + idx * 1.7, look);
             });
           }
 
@@ -1122,9 +1349,8 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
           }
         }
 
-        taxibe.receveur.rightArm.rotation.z = activeStop
-          ? -0.9 + Math.sin(now * 0.01) * 0.35
-          : -0.15;
+        // Receveur (mpanampy) sur la marche de la porte : grands gestes à l'approche et pendant l'arrêt
+        animateReceveur(taxibe.receveur, tSec, Boolean(activeStop) || (minAheadDist > 0 && minAheadDist < 65));
 
         const currentKmh = Math.abs(phys.vForward) * 3.6;
         const TOTAL_STOP_DURATION = 2.45;
@@ -1175,7 +1401,9 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
                   stopRoadY + 0.14,
                   THREE.MathUtils.lerp(busDoorWorld.z, targetZ, localP)
                 );
-                animatePersonWalk(rig, localP * 14 + i);
+                // orienté dans le sens de la marche, cadence liée à la distance parcourue
+                rig.group.rotation.y = Math.atan2(targetX - busDoorWorld.x, targetZ - busDoorWorld.z);
+                animatePersonWalk(rig, localP * Math.hypot(targetX - busDoorWorld.x, targetZ - busDoorWorld.z) * 2.6 + i);
               }
             }
             receveurMessage = `Descente (${stopAlightCount} passagers) à ${activeStop.name}... Miala eto ve !`;
@@ -1208,7 +1436,8 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
                   stopRoadY + 0.14,
                   THREE.MathUtils.lerp(home.z, busDoorWorld.z, localP)
                 );
-                animatePersonWalk(rig, localP * 14 + i);
+                rig.group.rotation.y = Math.atan2(busDoorWorld.x - home.x, busDoorWorld.z - home.z);
+                animatePersonWalk(rig, localP * Math.hypot(busDoorWorld.x - home.x, busDoorWorld.z - home.z) * 2.6 + i);
               }
             }
             receveurMessage = `Montée (${stopBoardCount} passagers) à ${activeStop.name}... (+${line.fareAriary} Ar/pers)`;
@@ -1335,10 +1564,21 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
 
         // Keep SkyDome, Sun & Shadow Frustum centered on player
         skyDome.position.copy(pPos);
-        dirLight.position.set(pPos.x + 60, pPos.y + 90, pPos.z - 40);
-        dirLight.target.position.set(pPos.x, pPos.y, pPos.z + 18 * phys.routeDir);
+        mountainsFar.position.set(pPos.x, pPos.y * 0.6, pPos.z);
+        mountainsNear.position.set(pPos.x, pPos.y * 0.6, pPos.z);
+        // Frustum d'ombre dynamique : centré un peu devant le joueur, texels alignés (pas de scintillement)
+        shadowCenter.set(pPos.x, pPos.y, pPos.z + 16 * phys.routeDir);
+        const texel = (2 * d) / dirLight.shadow.mapSize.width;
+        shadowCenter.x = Math.round(shadowCenter.x / texel) * texel;
+        shadowCenter.z = Math.round(shadowCenter.z / texel) * texel;
+        dirLight.position.copy(shadowCenter).add(sunOffset);
+        dirLight.target.position.copy(shadowCenter);
         dirLight.target.updateMatrixWorld();
-        sunMesh.position.set(pPos.x + 85, pPos.y + (isGolden ? 64 : 135), pPos.z + 370);
+        rimLight.position.copy(pPos).addScaledVector(sunOffset, -1).setY(pPos.y + 40);
+        rimLight.target.position.copy(pPos);
+        rimLight.target.updateMatrixWorld();
+        // disque solaire dans la direction réelle de la lumière
+        sunMesh.position.copy(pPos).addScaledVector(sunDir, 420);
 
         // --- DISPATCH TELEMETRY TO REACT HUD ---
         hudAccumulator += dt;
@@ -1401,6 +1641,7 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
       window.removeEventListener('keydown', handleKeyDown);
       window.removeEventListener('keyup', handleKeyUp);
       window.removeEventListener('resize', handleResize);
+      envRT.dispose();
       renderer.dispose();
     };
   }, [line, vehicle, timeOfDay]);

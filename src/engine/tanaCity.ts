@@ -7,6 +7,21 @@ import {
   createMahamasinaStadium
 } from './malagasyWorld';
 import { makeTerrainSampler } from './roadOverhaul';
+import {
+  AWNING_TINTS,
+  BRICK_TINTS,
+  buildRetainingWallsAndStairs,
+  COMMERCIAL_COUNT,
+  commercialArchetype,
+  type CulledChunks,
+  instantiateArchetypes,
+  type Placement,
+  STUCCO_TINTS,
+  TRANO_COUNT,
+  tranoGasyArchetype
+} from './malagasyArchitecture';
+import { crowdGeometry } from './malagasyCharacters';
+import { matAwning, matBrick, matGlass, matRoofTile, matStone, matStucco, matVertexColor, matWood } from './pbrMaterials';
 
 /**
  * tanaCity — Couche architecturale d'Antananarivo :
@@ -82,13 +97,13 @@ function createArchedFacade(
 
 /** Bloc complet des Arcades de l'Avenue de l'Indépendance (Analakely) */
 /** Bloc complet des Arcades de l'Avenue de l'Indépendance (Analakely) */
-function createAnalakelyArcadeBlock(length: number, isGolden: boolean): THREE.Group {
+function createAnalakelyArcadeBlock(length: number): THREE.Group {
   const g = new THREE.Group();
-  const wallMat = new THREE.MeshStandardMaterial({ color: 0xeadbc8, roughness: 0.84 });
-  const ochreTrim = new THREE.MeshStandardMaterial({ color: 0xc86d44, roughness: 0.78 });
-  const roofMat = new THREE.MeshStandardMaterial({ color: 0x8b3a2b, roughness: 0.82 });
+  const wallMat = matStucco('#eadbc8');
+  const ochreTrim = matStucco('#c86d44');
+  const roofMat = matRoofTile();
   const interiorMat = new THREE.MeshStandardMaterial({ color: 0x29211d, roughness: 0.92 });
-  const winMat = new THREE.MeshBasicMaterial({ color: isGolden ? 0xfcd34d : 0xdbeafe });
+  const winMat = matGlass(true);
 
   const archCount = Math.max(4, Math.floor(length / 4.2));
   const facade = createArchedFacade(length, 4.3, archCount, 1.35, wallMat);
@@ -220,15 +235,13 @@ function createTunnelAmbohijatovo(
 }
 
 /** Gare Soarano — façade coloniale crème, horloge centrale, toit mansardé */
-function createGareSoarano(isGolden: boolean): THREE.Group {
+function createGareSoarano(): THREE.Group {
   const g = new THREE.Group();
-  const creamMat = new THREE.MeshStandardMaterial({ color: 0xe7dcc8, roughness: 0.82 });
-  const trimMat = new THREE.MeshStandardMaterial({ color: 0xfaf6f0, roughness: 0.65 });
-  const roofMat = new THREE.MeshStandardMaterial({ color: 0x7a2e22, roughness: 0.8 });
+  const creamMat = matStucco('#e7dcc8');
+  const trimMat = matStucco('#faf6f0');
+  const roofMat = matRoofTile();
   const darkMat = new THREE.MeshStandardMaterial({ color: 0x261c18, roughness: 0.9 });
-  const windowMat = new THREE.MeshBasicMaterial({
-    color: isGolden ? 0xffd166 : 0xbae6fd
-  });
+  const windowMat = matGlass(true);
 
   const base = new THREE.Mesh(new THREE.BoxGeometry(30, 4.2, 13), creamMat);
   base.position.y = 2.1;
@@ -288,13 +301,11 @@ function createGareSoarano(isGolden: boolean): THREE.Group {
 }
 
 /** Hôtel Carlton — tour de brique ocre à étages */
-function createCarlton(isGolden: boolean): THREE.Group {
+function createCarlton(): THREE.Group {
   const g = new THREE.Group();
-  const brickMat = new THREE.MeshStandardMaterial({ color: 0xb84a2c, roughness: 0.8 });
-  const trimMat = new THREE.MeshStandardMaterial({ color: 0xfaf6f0, roughness: 0.6 });
-  const windowMat = new THREE.MeshBasicMaterial({
-    color: isGolden ? 0xffd166 : 0xbae6fd
-  });
+  const brickMat = matBrick();
+  const trimMat = matStucco('#faf6f0');
+  const windowMat = matGlass(true);
 
   const tower = new THREE.Mesh(new THREE.BoxGeometry(22, 30, 13), brickMat);
   tower.position.y = 15;
@@ -335,10 +346,14 @@ function createCarlton(isGolden: boolean): THREE.Group {
 /** Cathédrale Andohalo — nef crème, clochers jumeaux, rosace */
 function createCathedraleAndohalo(isGolden: boolean): THREE.Group {
   const g = new THREE.Group();
-  const creamMat = new THREE.MeshStandardMaterial({ color: 0xe9e2d2, roughness: 0.8 });
+  const creamMat = matStone();
   const slateMat = new THREE.MeshStandardMaterial({ color: 0x4b5563, roughness: 0.75 });
-  const glassMat = new THREE.MeshBasicMaterial({
-    color: isGolden ? 0x8b5cf6 : 0x1e3a8a
+  // vitrail de la rosace, illuminé de l'intérieur en Golden Hour
+  const glassMat = new THREE.MeshStandardMaterial({
+    color: 0x1e3a8a,
+    emissive: 0x8b5cf6,
+    emissiveIntensity: isGolden ? 0.9 : 0.1,
+    roughness: 0.1
   });
 
   const nave = new THREE.Mesh(new THREE.BoxGeometry(16, 11, 30), creamMat);
@@ -470,29 +485,20 @@ function buildTanaUrbanFabric(
   group: THREE.Group,
   line: TaxibeLine,
   frame: RouteFrame
-): void {
+): CulledChunks[] {
   const road = frame.road;
   const S = frame.sectors;
-  const nearStop = (z: number) =>
-    Object.values(frame.stopZ).some((sz) => Math.abs(sz - z) < 17);
+  const stopList = Object.values(frame.stopZ);
+  const nearStop = (z: number) => stopList.some((sz) => Math.abs(sz - z) < 17);
+  const nearBusyStop = (z: number) => stopList.some((sz) => Math.abs(sz - z) < 110);
   const terrain = makeTerrainSampler(line, road, S);
 
   // 1. Murs de soutènement en granit le long des rampes et collines
   const wallTransforms: { x: number; y: number; z: number; yaw: number; h: number }[] = [];
   const stairTransforms: { x: number; y: number; z: number; yaw: number; side: number }[] = [];
-  const houseTransforms: {
-    x: number;
-    y: number;
-    z: number;
-    yaw: number;
-    sx: number;
-    sy: number;
-    sz: number;
-    colorHex: number;
-    hasVarangue: boolean;
-  }[] = [];
-
-  const brickPalette = [0xb6492d, 0xc95b38, 0xa83e25, 0xd47a4c, 0x9e3b24, 0xd99b66];
+  const tranoPlacements: Placement[][] = Array.from({ length: TRANO_COUNT }, () => []);
+  const shopPlacements: Placement[][] = Array.from({ length: COMMERCIAL_COUNT }, () => []);
+  const crowdSpots: { x: number; y: number; z: number; yaw: number }[] = [];
 
   for (let z = 30; z < frame.totalLength - 30; z += 14) {
     if (nearStop(z)) continue;
@@ -552,35 +558,41 @@ function buildTanaUrbanFabric(
         }
       }
 
-      // Maisons en briques rouges en 2 rangées étagées (collines habitées)
+      // Maisons traditionnelles (Trano Gasy) étagées sur les collines,
+      // immeubles commerçants en front de rue aux 67 Ha et autour des arrêts animés
       const inAnalakelyArcades = line.id === 'ligne-119' && z < S.avenueEnd;
       if (!inAnalakelyArcades) {
         const tiers = line.id === 'ligne-194' ? 3 : 2;
+        const is67Ha = line.id === 'ligne-119' && z < S.blocksFrom;
+        let lateral = 12.6;
         for (let tier = 0; tier < tiers; tier++) {
-          const lateralDist = 15.5 + tier * 11.5 + (((z + tier * 19) % 5) - 2);
-          const elevBoost =
-            line.id === 'ligne-194'
-              ? tier * 4.8 + ((z * 3 + tier) % 3) * 0.7
-              : tier * 2.2;
-          const is67Ha = line.id === 'ligne-119' && z < S.blocksFrom;
-          const floors = is67Ha ? 3 + ((z + tier) % 2) : 2 + ((z + tier) % 2);
-          const sy = floors * 3.1;
-          const sx = is67Ha ? 9.5 : 6.4 + (tier % 2) * 1.4;
-          const sz = is67Ha ? 11.2 : 7.8 + ((z + tier) % 3) * 1.1;
-
-          houseTransforms.push({
-            x: rx + side * lateralDist,
-            y: terrain(z, side * lateralDist).y + elevBoost * 0.15,
-            z: z + (tier % 2) * 5.5,
-            yaw,
-            sx,
-            sy,
-            sz,
-            colorHex: is67Ha
-              ? [0xe5d5c0, 0xd8c3a5, 0xcbd5e1, 0xe2c290][(z + tier) % 4]
-              : brickPalette[(Math.floor(z / 14) + tier + (side > 0 ? 2 : 0)) % brickPalette.length],
-            hasVarangue: !is67Ha
-          });
+          const zz = z + (tier % 2) * 5.5;
+          const pick = Math.floor(zz / 14) * 7 + tier * 3 + (side > 0 ? 1 : 0);
+          const commercial = tier === 0 && (is67Ha || nearBusyStop(zz));
+          const arch = commercial ? commercialArchetype(pick) : tranoGasyArchetype(pick);
+          const off = lateral + arch.halfDepth + (((zz + tier * 19) % 5) / 5) * 1.6;
+          lateral = off + arch.halfDepth + 3.5;
+          const elevBoost = line.id === 'ligne-194' ? tier * 4.8 + ((zz * 3 + tier) % 3) * 0.7 : tier * 2.2;
+          const p = terrain(zz, side * off);
+          const placement: Placement = {
+            x: p.x,
+            y: p.y + elevBoost * 0.15 - 0.3,
+            z: p.z,
+            yaw: yaw + (side > 0 ? -Math.PI / 2 : Math.PI / 2),
+            tints: commercial
+              ? { stucco: STUCCO_TINTS[pick % STUCCO_TINTS.length], awning: AWNING_TINTS[pick % AWNING_TINTS.length] }
+              : { brick: BRICK_TINTS[pick % BRICK_TINTS.length] }
+          };
+          if (commercial) {
+            shopPlacements[pick % COMMERCIAL_COUNT].push(placement);
+            // badauds devant les échoppes
+            for (let k = 0; k < 2 + (pick % 3); k++) {
+              const c = terrain(zz - 3 + k * 2.4, side * (11.9 + (k % 2) * 0.5));
+              crowdSpots.push({ x: c.x, y: c.y, z: c.z, yaw: placement.yaw + (k % 2 ? 0.6 : -0.9) });
+            }
+          } else {
+            tranoPlacements[pick % TRANO_COUNT].push(placement);
+          }
         }
       }
     }
@@ -588,102 +600,35 @@ function buildTanaUrbanFabric(
 
   const dummy = new THREE.Object3D();
   const color = new THREE.Color();
+  const culled: CulledChunks[] = [];
 
-  // Instanciation des murs de soutènement en granit
-  if (wallTransforms.length > 0) {
-    const wallMesh = new THREE.InstancedMesh(
-      new THREE.BoxGeometry(0.9, 1, 14.2),
-      new THREE.MeshStandardMaterial({ color: 0x6f6a63, roughness: 0.94 }),
-      wallTransforms.length
-    );
-    wallTransforms.forEach((w, i) => {
-      dummy.position.set(w.x, w.y, w.z);
-      dummy.rotation.set(0, w.yaw, 0);
-      dummy.scale.set(1, w.h, 1);
+  // Murs de soutènement en pierre (barbacanes) + escaliers de quartier
+  culled.push(buildRetainingWallsAndStairs(group, wallTransforms, stairTransforms));
+
+  // Trano Gasy et immeubles commerçants, instanciés par tronçons de route
+  culled.push(
+    instantiateArchetypes(group, [
+      ...tranoPlacements.map((placements, i) => ({ arch: tranoGasyArchetype(i), placements })),
+      ...shopPlacements.map((placements, i) => ({ arch: commercialArchetype(i), placements }))
+    ])
+  );
+
+  // Foule d'arrière-plan devant les boutiques (silhouettes instanciées)
+  const CROWD_VARIANTS = 6;
+  for (let v = 0; v < CROWD_VARIANTS; v++) {
+    const spots = crowdSpots.filter((_, i) => i % CROWD_VARIANTS === v);
+    if (!spots.length) continue;
+    const im = new THREE.InstancedMesh(crowdGeometry(v), matVertexColor(0.85), spots.length);
+    spots.forEach((s, i) => {
+      dummy.position.set(s.x, s.y + 0.15, s.z);
+      dummy.rotation.set(0, s.yaw, 0);
+      dummy.scale.setScalar(0.94 + ((i * 7) % 5) * 0.03);
       dummy.updateMatrix();
-      wallMesh.setMatrixAt(i, dummy.matrix);
+      im.setMatrixAt(i, dummy.matrix);
     });
-    wallMesh.instanceMatrix.needsUpdate = true;
-    group.add(wallMesh);
-  }
-
-  // Instanciation des escaliers en pierre des collines
-  if (stairTransforms.length > 0) {
-    const stairMesh = new THREE.InstancedMesh(
-      new THREE.BoxGeometry(5.5, 4.4, 2.4),
-      new THREE.MeshStandardMaterial({ color: 0x857f77, roughness: 0.9 }),
-      stairTransforms.length
-    );
-    stairTransforms.forEach((st, i) => {
-      dummy.position.set(st.x, st.y, st.z);
-      dummy.rotation.set(0, st.yaw, st.side * 0.55);
-      dummy.scale.set(1, 1, 1);
-      dummy.updateMatrix();
-      stairMesh.setMatrixAt(i, dummy.matrix);
-    });
-    stairMesh.instanceMatrix.needsUpdate = true;
-    group.add(stairMesh);
-  }
-
-  // Instanciation des maisons en briques rouges + toits pentus + varangues en bois
-  if (houseTransforms.length > 0) {
-    const bodyMesh = new THREE.InstancedMesh(
-      new THREE.BoxGeometry(1, 1, 1),
-      new THREE.MeshStandardMaterial({ roughness: 0.86 }),
-      houseTransforms.length
-    );
-    const roofGeo = new THREE.ConeGeometry(0.76, 1, 4);
-    roofGeo.rotateY(Math.PI / 4);
-    const roofMesh = new THREE.InstancedMesh(
-      roofGeo,
-      new THREE.MeshStandardMaterial({ roughness: 0.82 }),
-      houseTransforms.length
-    );
-    const varangueMesh = new THREE.InstancedMesh(
-      new THREE.BoxGeometry(1.14, 0.22, 1.14),
-      new THREE.MeshStandardMaterial({ color: 0x5c3a21, roughness: 0.85 }),
-      houseTransforms.length
-    );
-
-    const roofColors = [0x8b3a2b, 0x7c4a32, 0x9a4e36, 0x6b4432];
-
-    houseTransforms.forEach((h, i) => {
-      // Corps en briques rouges
-      dummy.position.set(h.x, h.y + h.sy * 0.5 - 0.2, h.z);
-      dummy.rotation.set(0, h.yaw, 0);
-      dummy.scale.set(h.sx, h.sy, h.sz);
-      dummy.updateMatrix();
-      bodyMesh.setMatrixAt(i, dummy.matrix);
-      bodyMesh.setColorAt(i, color.setHex(h.colorHex));
-
-      // Toit à deux pans
-      const roofH = h.hasVarangue ? 2.1 : 0.7;
-      dummy.position.set(h.x, h.y + h.sy + roofH * 0.5 - 0.2, h.z);
-      dummy.scale.set(h.sx * 1.06, roofH, h.sz * 1.06);
-      dummy.updateMatrix();
-      roofMesh.setMatrixAt(i, dummy.matrix);
-      roofMesh.setColorAt(i, color.setHex(roofColors[i % roofColors.length]));
-
-      // Varangue (balcon en bois caractéristique de Tana)
-      if (h.hasVarangue) {
-        dummy.position.set(h.x, h.y + h.sy * 0.56, h.z);
-        dummy.scale.set(h.sx, 1, h.sz);
-      } else {
-        dummy.position.set(h.x, h.y + h.sy * 0.65, h.z);
-        dummy.scale.set(h.sx * 1.04, 0.8, h.sz * 1.04);
-      }
-      dummy.updateMatrix();
-      varangueMesh.setMatrixAt(i, dummy.matrix);
-    });
-
-    bodyMesh.instanceMatrix.needsUpdate = true;
-    roofMesh.instanceMatrix.needsUpdate = true;
-    varangueMesh.instanceMatrix.needsUpdate = true;
-    if (bodyMesh.instanceColor) bodyMesh.instanceColor.needsUpdate = true;
-    if (roofMesh.instanceColor) roofMesh.instanceColor.needsUpdate = true;
-    bodyMesh.castShadow = true;
-    roofMesh.castShadow = true;
-    group.add(bodyMesh, roofMesh, varangueMesh);
+    im.instanceMatrix.needsUpdate = true;
+    im.castShadow = true;
+    group.add(im);
   }
 
   // 2. Échoppes & gargotes colorées au bord des trottoirs (vie de rue de Tana)
@@ -700,34 +645,24 @@ function buildTanaUrbanFabric(
     });
   }
   if (stallSpots.length > 0) {
-    const boothMesh = new THREE.InstancedMesh(
-      new THREE.BoxGeometry(2.1, 2.2, 3.2),
-      new THREE.MeshStandardMaterial({ roughness: 0.85 }),
-      stallSpots.length
-    );
-    const awningMesh = new THREE.InstancedMesh(
-      new THREE.BoxGeometry(2.8, 0.14, 3.6),
-      new THREE.MeshStandardMaterial({ roughness: 0.72 }),
-      stallSpots.length
-    );
-    const boothColors = [0xd97706, 0x2563eb, 0x059669, 0xdc2626, 0x7c3aed];
+    const boothMesh = new THREE.InstancedMesh(new THREE.BoxGeometry(2.1, 2.2, 3.2), matWood(), stallSpots.length);
+    const awningMesh = new THREE.InstancedMesh(new THREE.BoxGeometry(2.8, 0.14, 3.6), matAwning(), stallSpots.length);
     stallSpots.forEach((st, i) => {
       dummy.position.set(st.x, st.y + 1.1, st.z);
       dummy.rotation.set(0, st.yaw, 0);
       dummy.scale.set(1, 1, 1);
       dummy.updateMatrix();
       boothMesh.setMatrixAt(i, dummy.matrix);
-      boothMesh.setColorAt(i, color.setHex(0x8c6239));
 
       dummy.position.set(st.x, st.y + 2.35, st.z);
       dummy.updateMatrix();
       awningMesh.setMatrixAt(i, dummy.matrix);
-      awningMesh.setColorAt(i, color.setHex(boothColors[i % boothColors.length]));
+      awningMesh.setColorAt(i, color.setHex(AWNING_TINTS[i % AWNING_TINTS.length]));
     });
     boothMesh.instanceMatrix.needsUpdate = true;
     awningMesh.instanceMatrix.needsUpdate = true;
-    if (boothMesh.instanceColor) boothMesh.instanceColor.needsUpdate = true;
     if (awningMesh.instanceColor) awningMesh.instanceColor.needsUpdate = true;
+    boothMesh.castShadow = awningMesh.castShadow = true;
     group.add(boothMesh, awningMesh);
   }
 
@@ -752,6 +687,7 @@ function buildTanaUrbanFabric(
     crossRoad.rotation.y = Math.atan2(road.getRoadSlopeX(cz), 1);
     group.add(crossRoad);
   });
+  return culled;
 }
 
 /**
@@ -763,12 +699,13 @@ export function buildTanaCity(
   line: TaxibeLine,
   frame: RouteFrame,
   isGolden: boolean
-): THREE.Group {
+): { group: THREE.Group; update: (playerZ: number) => void } {
   const group = new THREE.Group();
   scene.add(group);
   const road = frame.road;
   const place = buildLandmarkPlacer(frame);
   const S = frame.sectors;
+  const culled: CulledChunks[] = [];
 
   // ---------- 1. Plaine de base ----------
   const ground = new THREE.Mesh(
@@ -780,7 +717,7 @@ export function buildTanaCity(
   group.add(ground);
 
   // ---------- 2. Tissu urbain tananarivien dense (briques rouges, murs en pierre, 67 Ha) ----------
-  buildTanaUrbanFabric(group, line, frame);
+  culled.push(...buildTanaUrbanFabric(group, line, frame));
 
   // ---------- 3. Collines-skyline (Tana la ville aux Mille Collines) ----------
   {
@@ -792,11 +729,7 @@ export function buildTanaCity(
       hillCount
     );
     const houseCount = 520;
-    const houseMesh = new THREE.InstancedMesh(
-      new THREE.BoxGeometry(3.6, 2.8, 4.0),
-      new THREE.MeshStandardMaterial({ roughness: 0.88 }),
-      houseCount
-    );
+    const skyline: Placement[][] = Array.from({ length: TRANO_COUNT }, () => []);
     const treeCount = 240;
     const treeMesh = new THREE.InstancedMesh(
       new THREE.IcosahedronGeometry(1, 0),
@@ -809,7 +742,6 @@ export function buildTanaCity(
     const hillCenters: { x: number; y: number; z: number; sx: number; sy: number; sz: number }[] =
       [];
     const hillPalette = [0x9a3b26, 0x6b7a3c, 0x8c5a30, 0x7a6a42];
-    const housePalette = [0xe7dcc8, 0xb84a2c, 0xd9b89c, 0xcd6b3b];
 
     for (let i = 0; i < hillCount; i++) {
       const side = i % 2 === 0 ? 1 : -1;
@@ -836,16 +768,24 @@ export function buildTanaCity(
       for (let k = 0; k < n && hIdx < houseCount; k++) {
         const dx = (((i * 31 + k * 71) % 100) / 100 - 0.5) * h.sx * 0.85;
         const dz = (((i * 57 + k * 43) % 100) / 100 - 0.5) * h.sz * 0.85;
-        dummy.position.set(h.x + dx, h.y + h.sy * 0.42 + ((i + k) % 3) * 1.1, h.z + dz);
-        dummy.scale.setScalar(0.95 + ((i + k) % 4) * 0.18);
-        dummy.rotation.set(0, ((i * 3 + k) % 8) * 0.7, 0);
-        dummy.updateMatrix();
-        houseMesh.setMatrixAt(hIdx, dummy.matrix);
-        houseMesh.setColorAt(hIdx, color.setHex(housePalette[(i + k) % housePalette.length]));
+        skyline[(i + k) % TRANO_COUNT].push({
+          x: h.x + dx,
+          y: h.y + h.sy * 0.42 + ((i + k) % 3) * 1.1 - 1.2,
+          z: h.z + dz,
+          yaw: ((i * 3 + k) % 8) * 0.7,
+          scale: 0.55 + ((i + k) % 4) * 0.08,
+          tints: { brick: BRICK_TINTS[(i + k) % BRICK_TINTS.length] }
+        });
         hIdx++;
       }
     }
-    houseMesh.count = hIdx;
+    culled.push(
+      instantiateArchetypes(
+        group,
+        skyline.map((placements, i) => ({ arch: tranoGasyArchetype(i, true), placements })),
+        { chunk: 400, viewDistance: 700, shadows: false }
+      )
+    );
 
     for (let t = 0; t < treeCount; t++) {
       const h = hillCenters[t % hillCenters.length];
@@ -860,12 +800,10 @@ export function buildTanaCity(
     }
 
     hillMesh.instanceMatrix.needsUpdate = true;
-    houseMesh.instanceMatrix.needsUpdate = true;
     treeMesh.instanceMatrix.needsUpdate = true;
     if (hillMesh.instanceColor) hillMesh.instanceColor.needsUpdate = true;
-    if (houseMesh.instanceColor) houseMesh.instanceColor.needsUpdate = true;
     if (treeMesh.instanceColor) treeMesh.instanceColor.needsUpdate = true;
-    group.add(hillMesh, houseMesh, treeMesh);
+    group.add(hillMesh, treeMesh);
   }
 
   // ---------- 4. Jacarandas instanciés ----------
@@ -1033,7 +971,7 @@ export function buildTanaCity(
   if (line.id === 'ligne-119') {
     // Gare Soarano
     const gs = place('gareSoarano', 24);
-    const soarano = createGareSoarano(isGolden);
+    const soarano = createGareSoarano();
     soarano.position.set(gs.x, gs.y + 0.05, gs.z);
     soarano.rotation.y = gs.yaw + (gs.side > 0 ? -Math.PI / 2 : Math.PI / 2);
     group.add(soarano);
@@ -1045,12 +983,12 @@ export function buildTanaCity(
       const rx = road.getRoadX(z);
       const ry = road.getRoadY(z);
 
-      const leftArc = createAnalakelyArcadeBlock(28, isGolden);
+      const leftArc = createAnalakelyArcadeBlock(28);
       leftArc.position.set(rx + 10.2, ry + 0.05, z);
       leftArc.rotation.y = yaw;
       group.add(leftArc);
 
-      const rightArc = createAnalakelyArcadeBlock(28, isGolden);
+      const rightArc = createAnalakelyArcadeBlock(28);
       rightArc.position.set(rx - 10.2, ry + 0.05, z);
       rightArc.rotation.y = yaw + Math.PI;
       group.add(rightArc);
@@ -1087,7 +1025,7 @@ export function buildTanaCity(
 
     // Hôtel Carlton (rive Nord-Est du lac)
     const ct = place('carlton', 30);
-    const carlton = createCarlton(isGolden);
+    const carlton = createCarlton();
     carlton.position.set(ct.x, ct.y + 0.05, ct.z);
     carlton.rotation.y = ct.yaw + (ct.side > 0 ? -Math.PI / 2 : Math.PI / 2);
     group.add(carlton);
@@ -1163,5 +1101,5 @@ export function buildTanaCity(
     group.add(cath);
   }
 
-  return group;
+  return { group, update: (z: number) => culled.forEach((c) => c.update(z)) };
 }

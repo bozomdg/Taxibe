@@ -978,7 +978,7 @@ export function buildMalagasyTaxibe(
   chassis.add(steeringWheel);
 
   const driverRigPosLocal = new THREE.Vector3(0.46, floorY + 0.22, dashZ - 0.65);
-  const driverRig = createArticulatedPerson(12, true);
+  const driverRig = createArticulatedPerson({ seed: 12, seated: true, role: 'driver' });
   driverRig.group.position.copy(driverRigPosLocal);
   chassis.add(driverRig.group);
 
@@ -988,15 +988,6 @@ export function buildMalagasyTaxibe(
     driverRigPosLocal.y + 1.2,
     driverRigPosLocal.z + 0.02
   );
-
-  // Main droite visible en vue première personne pour tenir bouteille ou cigarette
-  const driverRightHand = new THREE.Mesh(
-    new THREE.SphereGeometry(0.042, 8, 8),
-    new THREE.MeshStandardMaterial({ color: 0x7c5032, roughness: 0.72 })
-  );
-  driverRightHand.scale.set(0.88, 0.95, 1.18);
-  driverRightHand.position.set(0, -0.325, 0.195);
-  driverRig.rightArm.add(driverRightHand);
 
   // Accessoires placés au niveau de la main droite du chauffeur (y = -0.32, z = 0.21)
   const heldBeer = new THREE.Group();
@@ -1108,7 +1099,7 @@ export function buildMalagasyTaxibe(
       seatBack.position.set(sx, floorY + 0.68, sz - 0.15);
       chassis.add(seatBack);
 
-      const pRig = createArticulatedPerson(seatSeed++ + cIdx * 3, true);
+      const pRig = createArticulatedPerson({ seed: seatSeed++ + cIdx * 3, seated: true, lite: true });
       pRig.group.position.set(sx, floorY + 0.24, sz);
       pRig.group.visible = false;
       chassis.add(pRig.group);
@@ -1124,7 +1115,12 @@ export function buildMalagasyTaxibe(
   grabPole.position.set(-halfW + 0.24, floorY + 0.9, 0.92);
   chassis.add(grabPole);
 
-  const receveur = createArticulatedPerson(7, false);
+  // Marchepied de la porte latérale où se tient le receveur
+  const doorStep = new THREE.Mesh(new THREE.BoxGeometry(0.34, 0.06, 1.05), trimMat);
+  doorStep.position.set(-halfW - 0.1, floorY - 0.02, 0.45);
+  chassis.add(doorStep);
+
+  const receveur = createArticulatedPerson({ seed: 7, role: 'receveur', gender: 'm' });
   receveur.group.scale.setScalar(0.88);
   receveur.group.position.set(-halfW + 0.32, floorY + 0.18, 0.55);
   receveur.group.rotation.y = -Math.PI / 2;
@@ -1387,234 +1383,4 @@ export function buildMalagasyTaxibe(
     wheelBase,
     trackWidth
   };
-}
-
-/**
- * Véhicules du trafic malgache : Taxi 2CV crème, Renault 4L crème et Taxi-Brousse IA.
- */
-export function buildMalagasyTrafficVehicle(
-  type: '2cv' | '4l' | 'brousse',
-  seed: number
-): THREE.Group {
-  const car = new THREE.Group();
-
-  const creamColors = [0xf3ead8, 0xfaf0dc, 0xede2cb];
-  const creamMat = new THREE.MeshStandardMaterial({
-    color: creamColors[seed % creamColors.length],
-    roughness: 0.42,
-    metalness: 0.08
-  });
-  const trimMat = new THREE.MeshStandardMaterial({ color: 0x27272a, roughness: 0.85 });
-  const chromeMat = new THREE.MeshStandardMaterial({
-    color: 0xe2e8f0,
-    metalness: 0.9,
-    roughness: 0.2
-  });
-  const glassMat = new THREE.MeshStandardMaterial({
-    color: 0x0f172a,
-    roughness: 0.15,
-    metalness: 0.72
-  });
-  const taxiSignMat = new THREE.MeshBasicMaterial({ color: 0xe05a2b });
-  const headMat = new THREE.MeshBasicMaterial({ color: 0xfef08a });
-  const tailMat = new THREE.MeshBasicMaterial({ color: 0xdc2626 });
-
-  if (type === '2cv') {
-    const shape = new THREE.Shape();
-    shape.moveTo(-1.7, 0.34);
-    shape.lineTo(1.68, 0.34);
-    shape.lineTo(1.74, 0.62);
-    shape.quadraticCurveTo(1.45, 0.94, 0.78, 0.98);
-    shape.lineTo(0.45, 1.42);
-    shape.quadraticCurveTo(-0.2, 1.56, -0.95, 1.38);
-    shape.quadraticCurveTo(-1.55, 1.05, -1.72, 0.56);
-    shape.closePath();
-
-    const bodyGeo = new THREE.ExtrudeGeometry(shape, {
-      depth: 1.38,
-      bevelEnabled: true,
-      bevelThickness: 0.07,
-      bevelSize: 0.05,
-      bevelSegments: 2
-    });
-    bodyGeo.rotateY(-Math.PI / 2);
-    bodyGeo.translate(0.69, 0, 0);
-    const body = new THREE.Mesh(bodyGeo, creamMat);
-    body.castShadow = true;
-    car.add(body);
-
-    [1.12, -1.1].forEach((fz) => {
-      [-0.74, 0.74].forEach((fx) => {
-        const fender = new THREE.Mesh(
-          new THREE.CylinderGeometry(0.38, 0.38, 0.22, 14, 1, false, 0, Math.PI),
-          creamMat
-        );
-        fender.rotation.z = Math.PI / 2;
-        fender.rotation.x = Math.PI / 2;
-        fender.position.set(fx, 0.42, fz);
-        car.add(fender);
-      });
-    });
-
-    const canvasTop = new THREE.Mesh(new THREE.BoxGeometry(1.06, 0.06, 1.45), trimMat);
-    canvasTop.position.set(0, 1.51, -0.2);
-    car.add(canvasTop);
-
-    [-0.58, 0.58].forEach((hx) => {
-      const stalk = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.04, 0.04), chromeMat);
-      stalk.position.set(hx * 0.85, 0.86, 1.38);
-      car.add(stalk);
-
-      const shell = new THREE.Mesh(new THREE.SphereGeometry(0.11, 10, 10), chromeMat);
-      shell.position.set(hx, 0.88, 1.38);
-      car.add(shell);
-
-      const lamp = new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.09, 0.06, 10), headMat);
-      lamp.rotation.x = Math.PI / 2;
-      lamp.position.set(hx, 0.88, 1.44);
-      car.add(lamp);
-    });
-
-    const ws = new THREE.Mesh(new THREE.PlaneGeometry(1.18, 0.44), glassMat);
-    ws.position.set(0, 1.2, 0.66);
-    ws.rotation.x = -0.62;
-    car.add(ws);
-
-    const sign = new THREE.Mesh(new THREE.BoxGeometry(0.52, 0.16, 0.2), taxiSignMat);
-    sign.position.set(0, 1.6, 0.35);
-    car.add(sign);
-  } else if (type === '4l') {
-    const shape = new THREE.Shape();
-    shape.moveTo(-1.72, 0.35);
-    shape.lineTo(1.74, 0.35);
-    shape.lineTo(1.76, 0.78);
-    shape.lineTo(0.76, 0.92);
-    shape.lineTo(0.42, 1.44);
-    shape.lineTo(-1.42, 1.42);
-    shape.lineTo(-1.75, 0.72);
-    shape.closePath();
-
-    const bodyGeo = new THREE.ExtrudeGeometry(shape, {
-      depth: 1.42,
-      bevelEnabled: true,
-      bevelThickness: 0.05,
-      bevelSize: 0.04,
-      bevelSegments: 2
-    });
-    bodyGeo.rotateY(-Math.PI / 2);
-    bodyGeo.translate(0.71, 0, 0);
-    const body = new THREE.Mesh(bodyGeo, creamMat);
-    body.castShadow = true;
-    car.add(body);
-
-    const ws = new THREE.Mesh(new THREE.PlaneGeometry(1.24, 0.48), glassMat);
-    ws.position.set(0, 1.18, 0.62);
-    ws.rotation.x = -0.56;
-    car.add(ws);
-
-    const grille = new THREE.Mesh(new THREE.BoxGeometry(1.18, 0.24, 0.06), trimMat);
-    grille.position.set(0, 0.62, 1.79);
-    car.add(grille);
-
-    [-0.52, 0.52].forEach((hx) => {
-      const hl = new THREE.Mesh(new THREE.CylinderGeometry(0.1, 0.1, 0.08, 12), headMat);
-      hl.rotation.x = Math.PI / 2;
-      hl.position.set(hx, 0.64, 1.8);
-      car.add(hl);
-    });
-
-    const sign = new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.16, 0.18), taxiSignMat);
-    sign.position.set(0, 1.54, 0.2);
-    car.add(sign);
-  } else {
-    const blueMat = new THREE.MeshStandardMaterial({
-      color: seed % 2 === 0 ? 0x1d7ec2 : 0x2e8b57,
-      roughness: 0.45
-    });
-    const shape = new THREE.Shape();
-    shape.moveTo(-2.35, 0.45);
-    shape.lineTo(2.25, 0.45);
-    shape.lineTo(2.35, 1.12);
-    shape.lineTo(1.75, 1.38);
-    shape.lineTo(1.32, 2.38);
-    shape.lineTo(-2.28, 2.38);
-    shape.lineTo(-2.38, 2.15);
-    shape.closePath();
-
-    const bodyGeo = new THREE.ExtrudeGeometry(shape, {
-      depth: 1.94,
-      bevelEnabled: true,
-      bevelThickness: 0.05,
-      bevelSize: 0.04,
-      bevelSegments: 2
-    });
-    bodyGeo.rotateY(-Math.PI / 2);
-    bodyGeo.translate(0.97, 0, 0);
-    const body = new THREE.Mesh(bodyGeo, creamMat);
-    body.castShadow = true;
-    car.add(body);
-
-    const lowerBand = new THREE.Mesh(new THREE.BoxGeometry(2.06, 0.56, 4.66), blueMat);
-    lowerBand.position.set(0, 0.78, -0.02);
-    car.add(lowerBand);
-
-    const bumper = new THREE.Mesh(new THREE.BoxGeometry(2.08, 0.18, 4.82), trimMat);
-    bumper.position.set(0, 0.48, -0.02);
-    car.add(bumper);
-
-    const ws = new THREE.Mesh(new THREE.PlaneGeometry(1.76, 0.72), glassMat);
-    ws.position.set(0, 1.88, 1.56);
-    ws.rotation.x = -0.45;
-    car.add(ws);
-
-    [-1.03, 1.03].forEach((sx) => {
-      const sideWin = new THREE.Mesh(new THREE.PlaneGeometry(3.2, 0.68), glassMat);
-      sideWin.rotation.y = sx > 0 ? Math.PI / 2 : -Math.PI / 2;
-      sideWin.position.set(sx, 1.82, -0.35);
-      car.add(sideWin);
-    });
-
-    const rearWin = new THREE.Mesh(new THREE.PlaneGeometry(1.5, 0.65), glassMat);
-    rearWin.rotation.y = Math.PI;
-    rearWin.position.set(0, 1.82, -2.39);
-    car.add(rearWin);
-
-    const luggage = new THREE.Mesh(
-      new THREE.CapsuleGeometry(0.32, 1.5, 6, 10),
-      new THREE.MeshStandardMaterial({ color: 0xe6dcc8, roughness: 0.9 })
-    );
-    luggage.rotation.x = Math.PI / 2;
-    luggage.scale.set(1.85, 1.0, 0.68);
-    luggage.position.set(0, 2.58, -0.35);
-    car.add(luggage);
-
-    [-0.72, 0.72].forEach((hx) => {
-      const hl = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.18, 0.08), headMat);
-      hl.position.set(hx, 0.94, 2.34);
-      car.add(hl);
-    });
-  }
-
-  const zBack = type === 'brousse' ? -2.41 : -1.78;
-  [-0.64, 0.64].forEach((tx) => {
-    const tl = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.24, 0.06), tailMat);
-    tl.position.set(tx, 0.74, zBack);
-    car.add(tl);
-  });
-
-  const wr = type === 'brousse' ? 0.35 : 0.28;
-  const wx = type === 'brousse' ? 0.94 : 0.74;
-  const wz = type === 'brousse' ? 1.4 : 1.08;
-  [
-    [wx, wz],
-    [-wx, wz],
-    [wx, -wz],
-    [-wx, -wz]
-  ].forEach(([x, z], idx) => {
-    const w = createSculptedWheel(wr, 0.19, type === 'brousse' && idx >= 2);
-    w.position.set(x, wr, z);
-    car.add(w);
-  });
-
-  return car;
 }
