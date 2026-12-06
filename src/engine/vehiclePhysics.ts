@@ -32,7 +32,6 @@ export interface VehiclePhysicsState {
   steerAngle: number;
   /** Current wheel spin angle (radians) */
   wheelSpin: number;
-
   /** Drivetrain */
   gear: GearLabel;
   gearIndex: number; // -1 = R, 0 = N, 1..5 = gears
@@ -42,19 +41,20 @@ export interface VehiclePhysicsState {
   /** Mémoire des touches de passage de rapport (détection de front) */
   shiftUpHeld: boolean;
   shiftDownHeld: boolean;
-  /** Accélération longitudinale du dernier pas (m/s²) — transfert de charge */
+  /** Accélération longitudinale de la caisse du dernier pas (m/s², sans la gravité) */
   longAccel: number;
-
   /** 4-corner suspension state: [FL, FR, RL, RR] */
   cornerDisp: [number, number, number, number];
   cornerVel: [number, number, number, number];
   wheelTravel: [number, number, number, number];
-
+  /** Hauteur de route (≤ 0) sous chaque roue due aux lavakas, pas précédent */
+  wheelRoadH?: [number, number, number, number];
+  /** Dernier choc de lavaka par roue (ms) */
+  wheelHitMs?: [number, number, number, number];
   /** Resulting sprung chassis body dynamics */
   chassisHeave: number;
   chassisPitch: number;
   chassisRoll: number;
-
   /** Telemetry extras */
   lateralG: number;
   roadGradePercent: number;
@@ -63,7 +63,6 @@ export interface VehiclePhysicsState {
   fuelPercent: number;
   isReversing: boolean;
   isDrifting: boolean;
-
   /** Delayed driver reaction state (alcohol effect) */
   delayedSteerInput: number;
   delayedThrottle: number;
@@ -95,6 +94,8 @@ export interface PotholeCollider {
   xPos: number;
   radius: number;
   lastHitTime: number;
+  /** Profondeur réelle du creux (m). Si absente, même formule que potholeSpecs. */
+  depth?: number;
 }
 
 export interface RoadQuery {
@@ -227,6 +228,8 @@ export function createInitialPhysicsState(startZ = 40, startLane = -2.6): Vehicl
     fuelPercent: 96,
     isReversing: false,
     isDrifting: false,
+    wheelRoadH: [0, 0, 0, 0],
+    wheelHitMs: [-1e9, -1e9, -1e9, -1e9],
     delayedSteerInput: 0,
     delayedThrottle: 0,
     delayedBrake: 0
@@ -267,6 +270,45 @@ export interface StepResult {
   gearIndex: -1 | 0 | 1 | 2 | 3 | 4 | 5;
 }
 
+/** Réglages du comportement dans les lavakas */
+const LAVAKA_PHYS = {
+  reachMul: 1.35,       // rayon physique du trou = radius × 1.35
+  wallFrac: 0.45,       // part du rayon occupée par la paroi (petit = bord plus raide)
+  bodyFollow: 0.6,      // part du creux que la caisse suit (le reste = roue qui pend)
+  edgeGainUp: 1.0,      // dureté du choc en sortie de trou
+  edgeGainDown: 0.4,    // dureté de la chute en entrée
+  bumpStop: 0.22,       // course max de suspension (m)
+  severityGain: 0.8,    // sévérité envoyée à la caméra / au son
+  severityMax: 1.8,     // plafond (baisse-le si ça tremble trop)
+  strikeMinRate: 0.9,   // vitesse de remontée (m/s) pour compter un choc
+  rehitMs: 450,         // délai mini entre deux chocs sur la même roue
+  pitchGain: 0.3,       // inclinaison avant/arrière (avant : 0.18)
+  rollGain: 0.4         // inclinaison gauche/droite (avant : 0.22)
+};
+
+/** Réglages de conduite (freinage, direction, basse vitesse, maintien en côte) */
+const DRIVING = {
+  brakeCapacityN: 26000,     // force max des freins de service (N) avant limite d'adhérence
+  handbrakeCapacityN: 15000, // frein à main : essieu arrière seulement
+  gripSteerFactor: 1.25,     // >1 = on tolère un peu de sous-virage ; 1 = braquage limité à l'adhérence
+  minSteerAngle: 0.08,       // braquage mini conservé à haute vitesse (rad)
+  kinematicLowMs: 1.5,       // sous cette vitesse : modèle cinématique pur
+  kinematicHighMs: 5.0,      // au-dessus : modèle de pneus pur
+  kinematicRate: 14,         // vitesse de convergence du modèle cinématique
+  loadTransferPerMs2: 0.027, // part du poids transférée par m/s² (≈ hauteur CdG / empattement / g)
+  holdSpeedMs: 0.12          // sous cette vitesse, frein serré = véhicule immobilisé
+};
+
+/** Profondeur (m) du creux au point (x, z) : fond plat + paroi raide. */
+function lavakaDepthAt(ph: PotholeCollider, x: number, z: number): number {
+  const depth = ph.depth ?? 0.14 + Math.abs(Math.sin(ph.zPos * 0.37)) * 0.1;
+  const R = ph.radius * LAVAKA_PHYS.reachMul;
+  const u = 1 - Math.hypot(x - ph.xPos, z - ph.zPos) / R;
+  if (u <= 0) return 0;
+  const s = Math.min(1, u / LAVAKA_PHYS.wallFrac);
+  return depth * s * s * (3 - 2 * s); // smoothstep
+}
+
 export function stepVehiclePhysics(
   state: VehiclePhysicsState,
   inputs: PhysicsInputs,
@@ -283,24 +325,20 @@ export function stepVehiclePhysics(
 ): StepResult {
   const subSteps = 2;
   const subDt = Math.min(dt, 0.05) / subSteps;
-
   let hitLavakaSeverity = 0;
   let hitCurb = false;
-
   const isCobbleLine = line.id === 'ligne-194';
   const maxSpeedMs = vehicle.maxSpeedKmh / 3.6;
-
   const baseMass =
     vehicle.id === 'mazda-bongo' ? 1850 : vehicle.id === 'mercedes-307d' ? 2550 : 2350;
   const cargoMass = vehicle.roofRackItems ? 320 : 120;
   const totalMass = baseMass + passengersOnBoard * 72 + cargoMass;
   const loadRatio = totalMass / baseMass;
-
   const springK =
     (vehicle.id === 'mercedes-307d' ? 38 : vehicle.id === 'mazda-bongo' ? 48 : 42) *
     vehicle.suspension;
   const damperC = 6.8 + vehicle.suspension * 1.8;
-
+  const D = DRIVING;
   let roadPitch = 0;
   let roadYaw = 0;
 
@@ -333,11 +371,9 @@ export function stepVehiclePhysics(
     const yFront = road.getRoadY(state.z + 1.5 * dir);
     const slopeDy = (yFront - yBack) / 3.0;
     roadPitch = -Math.atan2(slopeDy, 1);
-
     const slopeX = road.getRoadSlopeX(state.z);
     roadYaw = dir === 1 ? Math.atan2(slopeX, 1) : Math.atan2(-slopeX, -1);
     const roadCurvature = road.getRoadCurvature(state.z);
-
     state.roadGradePercent = Math.round(slopeDy * 100);
 
     // 2. Détection du revêtement
@@ -349,7 +385,6 @@ export function stepVehiclePhysics(
     } else {
       state.surfaceType = 'asphalt';
     }
-
     const surfaceGrip =
       state.surfaceType === 'asphalt' ? 0.85 : state.surfaceType === 'cobble' ? 0.75 : 0.58;
     const rollingDragCoeff =
@@ -358,7 +393,6 @@ export function stepVehiclePhysics(
     // 3. Effet de l'alcool : temps de réaction retardé + embardées involontaires
     const drunkRatio = THREE.MathUtils.clamp((inputs.intoxication ?? 0) / 100, 0, 1);
     const reactionSpeed = THREE.MathUtils.lerp(28, 3.2, drunkRatio * drunkRatio);
-
     const rawSteer = (inputs.left ? 1 : 0) - (inputs.right ? 1 : 0);
     state.delayedSteerInput = THREE.MathUtils.lerp(
       state.delayedSteerInput,
@@ -388,9 +422,17 @@ export function stepVehiclePhysics(
 
     const steerInput = THREE.MathUtils.clamp(state.delayedSteerInput + drunkSwerve, -1, 1);
     const speedFactor = Math.min(1, Math.abs(state.vForward) / maxSpeedMs);
-    const maxSteerAngle =
+    // Braquage max : réduit avec la vitesse ET limité par l'adhérence disponible
+    // (un volant au clavier est tout ou rien : sans cette limite, tête-à-queue).
+    const speedNow = Math.abs(state.vForward);
+    const gripSteerLimit = Math.atan(
+      (surfaceGrip * 9.81 * D.gripSteerFactor * wheelBase) / Math.max(speedNow * speedNow, 1)
+    );
+    const maxSteerAngle = Math.min(
       THREE.MathUtils.lerp(0.42, 0.13, Math.pow(speedFactor, 0.75)) *
-      (0.92 + vehicle.handling * 0.1);
+      (0.92 + vehicle.handling * 0.1),
+      Math.max(D.minSteerAngle, gripSteerLimit)
+    );
     const targetSteer = steerInput * maxSteerAngle;
     const steerRate = steerInput !== 0 ? 4.8 : 8.5;
     state.steerAngle = THREE.MathUtils.lerp(state.steerAngle, targetSteer, subDt * steerRate);
@@ -398,9 +440,9 @@ export function stepVehiclePhysics(
     // 4. Chaîne cinématique manuelle « My Summer Car » ---------------------
     // Contact, démarreur, starter (choke), embrayage, boîte manuelle, calage,
     // frein moteur, limiteur et usures : tout est simulé dans drivetrain.ts.
-    const assist = Boolean(inputs.assist);    const spec = getDrivetrainSpec(vehicle, wheelRadius, totalMass);
+    const assist = Boolean(inputs.assist);
+    const spec = getDrivetrainSpec(vehicle, wheelRadius, totalMass);
     const drive = state.drivetrain;
-
     const throttleAmount = THREE.MathUtils.clamp(
       inputs.throttleAmount ?? state.delayedThrottle,
       0,
@@ -412,6 +454,13 @@ export function stepVehiclePhysics(
       1
     );
     const wheelOmega = state.vForward / wheelRadius;
+
+    // En automatique, S sert de frein en marche avant puis de commande de
+    // recul dès que le véhicule est arrêté ou déjà en marche arrière.
+    const autoReverseDemand =
+      assist &&
+      brakeAmount > 0.03 &&
+      (drive.gearIndex === -1 || Math.abs(state.vForward) <= 0.45);
 
     let clutchPedal = THREE.MathUtils.clamp(inputs.clutch ?? (assist ? 1 : 0), 0, 1);
     let chokeAmount = THREE.MathUtils.clamp(inputs.choke ?? 0, 0, 1);
@@ -431,7 +480,7 @@ export function stepVehiclePhysics(
       if (drive.gearIndex !== 0 && drive.engineState === 'running') {
         if (Math.abs(state.vForward) > 1.0) {
           targetClutch = 0; // lancé : embrayage complet
-        } else if (throttleAmount > 0.06) {
+        } else if (throttleAmount > 0.06 || autoReverseDemand) {
           // Départ : l'électronique fait patiner d'autant moins que le moteur
           // a pris des tours (auto-embrayage), ce qui évite le calage.
           const engagement = THREE.MathUtils.clamp(
@@ -448,6 +497,7 @@ export function stepVehiclePhysics(
         0,
         1
       );
+
       // Anti-calage : si le régime s'effondre quand même, on débraye partiellement.
       if (
         drive.engineState === 'running' &&
@@ -457,15 +507,19 @@ export function stepVehiclePhysics(
         clutchPedal = Math.max(clutchPedal, 0.5);
       }
       drive.clutchPedal = clutchPedal;
+
       // Démarrage automatique (démarreur + starter pilotés par l'électronique).
       if (
         drive.engineState !== 'running' &&
-        (throttleAmount > 0.08 || drive.engineState === 'stalled')
+        (throttleAmount > 0.08 ||
+          (autoReverseDemand && brakeAmount > 0.08) ||
+          drive.engineState === 'stalled')
       ) {
         starterKey = true;
         clutchPedal = Math.max(clutchPedal, 0.95);
         chokeAmount = drive.coolantTemp < 55 ? 1 : 0;
       }
+
       // Passages automatiques, comme l'ancienne boîte 5 rapports.
       if (drive.gearIndex === 0 && throttleAmount > 0.08 && state.vForward >= -0.2) {
         // Départ : la première s'enclenche toute seule.
@@ -484,12 +538,31 @@ export function stepVehiclePhysics(
           tryShift(drive, spec, wantsUp ? 1 : -1, wheelOmega);
         }
       }
+
       // Marche arrière : frein maintenu à l'arrêt, exactement comme avant.
-      if (brakeAmount > 0.45 && state.vForward <= 0.45 && drive.gearIndex !== -1) {
+      const reversePressed = Boolean(inputs.shiftDown) && !state.shiftDownHeld;
+      if (
+        reversePressed &&
+        Math.abs(state.vForward) <= 0.6 &&
+        drive.gearIndex !== -1
+      ) {
+        drive.clutchPedal = 1;
+        clutchPedal = 1;
+        drive.gearIndex = -1;
+      } else if (
+        brakeAmount > 0.45 &&
+        // Véhicule (quasi) arrêté seulement : si on recule en côte, S doit
+        // d'abord FREINER, pas enclencher la marche arrière en roulant.
+        Math.abs(state.vForward) <= 0.45 &&
+        drive.gearIndex !== -1
+      ) {
         drive.gearIndex = -1;
       } else if (
         drive.gearIndex === -1 &&
-        (state.vForward > 0.6 || throttleAmount > 0.25)
+        // Une fois la marche arrière sélectionnée, l'accélérateur doit pouvoir
+        // produire le recul. Ne repasse en première qu'après un vrai mouvement
+        // vers l'avant, sinon la marche arrière sautait dès qu'on accélérait.
+        state.vForward > 0.6
       ) {
         drive.gearIndex = 1;
       }
@@ -499,24 +572,40 @@ export function stepVehiclePhysics(
         if (tryShift(drive, spec, 1, wheelOmega).grind) driveEvents.grind = true;
       }
       if (Boolean(inputs.shiftDown) && !state.shiftDownHeld) {
-        if (tryShift(drive, spec, -1, wheelOmega).grind) driveEvents.grind = true;
+        // Select reverse directly when stopped from neutral or first gear.
+        // Disengaging the clutch for this frame prevents a false gear grind.
+        const stoppedForReverse = Math.abs(state.vForward) <= 0.45;
+        if (stoppedForReverse && (drive.gearIndex === 0 || drive.gearIndex === 1)) {
+          drive.clutchPedal = 1;
+          clutchPedal = 1;
+          drive.gearIndex = -1;
+        } else if (tryShift(drive, spec, -1, wheelOmega).grind) {
+          driveEvents.grind = true;
+        }
       }
     }
     state.shiftUpHeld = Boolean(inputs.shiftUp);
     state.shiftDownHeld = Boolean(inputs.shiftDown);
 
+    const drivetrainThrottle =
+      assist && drive.gearIndex === -1 && brakeAmount > 0.03
+        ? Math.max(throttleAmount, brakeAmount)
+        : throttleAmount;
+
     // Adhérence du train arrière (propulsion) : transfert de charge + revêtement.
+    // Accélérer charge l'arrière (+), freiner le décharge (−).
     const rearWeightN =
       totalMass *
       9.81 *
-      (0.46 + THREE.MathUtils.clamp(-state.longAccel * 0.03, -0.14, 0.16));
+      (0.46 +
+        THREE.MathUtils.clamp(state.longAccel * D.loadTransferPerMs2, -0.14, 0.16));
     const maxTractionForce =
       rearWeightN * surfaceGrip * (inputs.handbrake ? 0.35 : 1);
 
     const driveStep = stepDrivetrain(
       drive,
       spec,
-      { throttle: throttleAmount, clutch: clutchPedal, choke: chokeAmount, key: starterKey },
+      { throttle: drivetrainThrottle, clutch: clutchPedal, choke: chokeAmount, key: starterKey },
       wheelOmega,
       maxTractionForce,
       state.fuelPercent > 0.02,
@@ -524,7 +613,8 @@ export function stepVehiclePhysics(
       subDt
     );
     mergeDriveEvents(driveStep.events);
-    fDrive = driveStep.driveForceN;    engineTorqueNm = driveStep.rpm === 0 ? 0 : drive.torqueNm;
+    fDrive = driveStep.driveForceN;
+    engineTorqueNm = driveStep.rpm === 0 ? 0 : drive.torqueNm;
     clutchSlipOut = driveStep.clutchSlip;
     wheelSlipOut = driveStep.wheelSlip;
     state.rpm = driveStep.rpm;
@@ -533,19 +623,24 @@ export function stepVehiclePhysics(
     state.isReversing = drive.gearIndex === -1;
 
     // 5. Forces longitudinales
-    let fBrake = 0;
-    if (!state.isReversing && brakeAmount > 0.03 && state.vForward > 0.05) {
-      fBrake = -34000 * surfaceGrip * brakeAmount;
-    } else if (inputs.handbrake) {
-      fBrake = -Math.sign(state.vForward || 1) * 26000 * surfaceGrip;
-    } else if (
-      assist &&
-      state.isReversing &&
-      brakeAmount > 0.03 &&
-      state.vForward < -0.05
-    ) {
-      fBrake = 34000 * surfaceGrip * brakeAmount;
+    // Freinage : plafonné par la capacité des freins ET par l'adhérence (m·g·μ).
+    // En assisté, marche arrière enclenchée = S est la commande de recul, pas un frein.
+    const gripLimitN = totalMass * 9.81 * surfaceGrip * 0.97;
+    const assistReverseDrive = assist && state.isReversing;
+    let brakeCapN = 0;
+    if (brakeAmount > 0.03 && !assistReverseDrive) {
+      brakeCapN = Math.min(D.brakeCapacityN * brakeAmount, gripLimitN);
     }
+    if (inputs.handbrake) {
+      // Le frein à main n'agit que sur l'essieu arrière
+      brakeCapN = Math.max(
+        brakeCapN,
+        Math.min(D.handbrakeCapacityN, rearWeightN * surfaceGrip)
+      );
+    }
+    // Le frein s'oppose toujours au mouvement (avant OU arrière) et n'agit qu'en roulant.
+    const fBrake =
+      Math.abs(state.vForward) > 0.05 ? -Math.sign(state.vForward) * brakeCapN : 0;
 
     const fGravity = -totalMass * 9.81 * Math.sin(Math.atan(slopeDy)) * Math.cos(state.headingRel);
     const fAero = -0.5 * 1.225 * 4.6 * 0.68 * state.vForward * Math.abs(state.vForward);
@@ -558,9 +653,29 @@ export function stepVehiclePhysics(
 
     // Le frein moteur vient de la chaîne cinématique (couple négatif de l'embrayage).
     const accelLong = (fDrive + fBrake + fGravity + fAero + fRolling) / totalMass;
+    // Accélération ressentie par la caisse : sans la gravité (déjà dans roadPitch).
+    const accelBody = (fDrive + fBrake + fAero + fRolling) / totalMass;
     const prevV = state.vForward;
     state.vForward += accelLong * subDt;
-    state.longAccel = accelLong;
+    state.longAccel = accelBody;
+
+    // Un frein ou une résistance ne peut pas inverser le sens de marche.
+    if (
+      prevV * state.vForward < 0 &&
+      (fBrake !== 0 || (prevV > 0 && drive.gearIndex !== -1))
+    ) {
+      state.vForward = 0;
+    }
+
+    // Maintien à l'arrêt : frein (ou frein à main) serré, le véhicule ne roule pas
+    // tant que la pente et le moteur ne dépassent pas la capacité du frein.
+    if (
+      brakeCapN > 0 &&
+      Math.abs(state.vForward) < D.holdSpeedMs &&
+      Math.abs(fDrive + fGravity) < brakeCapN
+    ) {
+      state.vForward = 0;
+    }
 
     if (
       throttleAmount < 0.06 &&
@@ -568,9 +683,6 @@ export function stepVehiclePhysics(
       Math.abs(slopeDy) < 0.03 &&
       clutchPedal > 0.4
     ) {
-      state.vForward = 0;
-    }
-    if (prevV > 0 && state.vForward < 0 && drive.gearIndex !== -1) {
       state.vForward = 0;
     }
 
@@ -583,21 +695,19 @@ export function stepVehiclePhysics(
       const signV = Math.sign(state.vForward);
       const vFrontLat = state.vLateral + state.yawRate * halfWB;
       const vRearLat = state.vLateral - state.yawRate * halfWB;
-
       const alphaFront = Math.atan2(vFrontLat, absV) - state.steerAngle * signV;
       const alphaRear = Math.atan2(vRearLat, absV);
 
       const corneringStiffF = 135000 * vehicle.handling * surfaceGrip;
       const corneringStiffR = (inputs.handbrake ? 22000 : 175000) * surfaceGrip;
-
       const maxAxleGrip = totalMass * 9.81 * 0.85 * surfaceGrip;
+
       const fyFront = THREE.MathUtils.clamp(-corneringStiffF * alphaFront, -maxAxleGrip, maxAxleGrip);
       const fyRear = THREE.MathUtils.clamp(-corneringStiffR * alphaRear, -maxAxleGrip, maxAxleGrip);
-
       const totalLatForce = fyFront + fyRear;
       latAccel = totalLatForce / totalMass;
-      state.vLateral += (latAccel - state.vForward * state.yawRate) * subDt;
 
+      state.vLateral += (latAccel - state.vForward * state.yawRate) * subDt;
       const lateralGripDamp = inputs.handbrake ? 1.8 : 11.5 * surfaceGrip;
       state.vLateral *= Math.exp(-lateralGripDamp * subDt);
 
@@ -606,24 +716,47 @@ export function stepVehiclePhysics(
       state.yawRate += (yawTorque / yawInertia) * subDt;
       state.yawRate *= Math.exp(-5.5 * subDt);
 
-      const turnRadiusCurvature = Math.tan(state.steerAngle) / wheelBase;
-      const corneringLatG = (state.vForward * state.vForward * turnRadiusCurvature) / 9.81;
-      state.lateralG = THREE.MathUtils.lerp(state.lateralG, corneringLatG, subDt * 10);
-
       state.isDrifting =
         (inputs.handbrake && Math.abs(state.vLateral) > 1.2 && absV > 6) ||
         wheelSlipOut > 0.35;
     } else {
       state.vLateral *= Math.exp(-16 * subDt);
-      state.yawRate *= Math.exp(-16 * subDt);
-      state.lateralG = THREE.MathUtils.lerp(state.lateralG, 0, subDt * 10);
+      if (inputs.handbrake) state.yawRate *= Math.exp(-16 * subDt);
       state.isDrifting = wheelSlipOut > 0.5 && absV > 1.5;
     }
+
+    // Basse vitesse : le modèle de pneus (angles de dérive) devient instable.
+    // On fond progressivement vers un modèle cinématique : yaw = v·tan(braquage)/L.
+    // Marche arrière correcte : v < 0 inverse le sens de rotation.
+    const kinBlend = THREE.MathUtils.clamp(
+      (D.kinematicHighMs - absV) / (D.kinematicHighMs - D.kinematicLowMs),
+      0,
+      1
+    );
+    if (kinBlend > 0 && !inputs.handbrake) {
+      const yawLimit = (surfaceGrip * 9.81 * 1.1) / Math.max(absV, 1);
+      const kinYaw = THREE.MathUtils.clamp(
+        (state.vForward * Math.tan(state.steerAngle)) / wheelBase,
+        -yawLimit,
+        yawLimit
+      );
+      const k = kinBlend * Math.min(1, subDt * D.kinematicRate);
+      state.yawRate += (kinYaw - state.yawRate) * k;
+      state.vLateral *= Math.exp(-kinBlend * D.kinematicRate * subDt);
+    }
+
+    // G latéral réel (mouvement effectif, donc borné par l'adhérence) :
+    // sur la latérite le roulis reste faible, sur l'asphalte il est franc.
+    const targetLatG = THREE.MathUtils.clamp((state.vForward * state.yawRate) / 9.81, -1.1, 1.1);
+    state.lateralG = THREE.MathUtils.lerp(
+      state.lateralG,
+      targetLatG,
+      Math.min(1, subDt * 10)
+    );
 
     // 7. Intégration de la position dans le repère de la route
     const cosH = Math.cos(state.headingRel);
     const sinH = Math.sin(state.headingRel);
-
     const worldForwardSpeed = state.vForward * cosH - state.vLateral * sinH;
     const worldLaneSpeed = state.vForward * sinH + state.vLateral * cosH;
 
@@ -659,6 +792,7 @@ export function stepVehiclePhysics(
     state.fuelPercent = Math.max(0, state.fuelPercent - driveStep.fuelPercentPerSecond * subDt);
 
     // 8. Suspensions indépendantes aux 4 roues + Lavaka
+    const L = LAVAKA_PHYS;
     const halfT = trackWidth * 0.5;
     const wheelOffsets: [number, number][] = [
       [state.laneOffset + halfT * dir, state.z + halfWB * dir],
@@ -667,33 +801,76 @@ export function stepVehiclePhysics(
       [state.laneOffset - halfT * dir, state.z - halfWB * dir]
     ];
 
-    for (const ph of potholes) {
-      if (Math.abs(state.z - ph.zPos) > 5.0) continue;
-      if (nowMs - ph.lastHitTime < 900) continue;
+    const wheelHitMs = state.wheelHitMs ?? (state.wheelHitMs = [-1e9, -1e9, -1e9, -1e9]);
+    const prevRoadH = state.wheelRoadH ?? (state.wheelRoadH = [0, 0, 0, 0]);
 
+    // Hauteur de route sous chaque roue : enveloppe du pneu (3 points sur la
+    // surface de contact) -> la roue "enjambe" un peu le bord au lieu de le suivre.
+    const patch = wheelRadius * 0.55;
+    const potH: [number, number, number, number] = [0, 0, 0, 0];
+    const wheelPh: (PotholeCollider | null)[] = [null, null, null, null];
+    for (const ph of potholes) {
+      if (Math.abs(state.z - ph.zPos) > ph.radius * L.reachMul + halfWB + patch + 1) continue;
       for (let w = 0; w < 4; w++) {
         const [wx, wz] = wheelOffsets[w];
-        const d = Math.hypot(wx - ph.xPos, wz - ph.zPos);
-        if (d < ph.radius * 0.95) {
-          ph.lastHitTime = nowMs;
-          const impactSpeed = Math.abs(state.vForward) * 3.6;
-          // Choc ressenti : impulsion nettement renforcée, la caisse encaisse
-          // le creux (compression) puis rebondit.
-          const impulse = THREE.MathUtils.clamp(impactSpeed / 15, 1.0, 5.4);
-          state.cornerVel[w] += impulse;
-          state.cornerVel[w ^ 1] += impulse * 0.35;
-          state.cornerVel[(w + 2) % 4] += impulse * 0.22;
-          state.cornerDisp[w] = Math.max(-0.2, state.cornerDisp[w] - 0.05);
-          hitLavakaSeverity = Math.max(hitLavakaSeverity, Math.max(0.65, impulse * 0.6));
-
-          if (impactSpeed > 26) {
-            const dmg = Math.max(1, Math.round((impactSpeed - 24) / 14 / vehicle.suspension));
-            state.suspensionHealth = Math.max(0, state.suspensionHealth - dmg);
-          }
-          break;
+        const shallow = Math.min(
+          lavakaDepthAt(ph, wx, wz - patch),
+          lavakaDepthAt(ph, wx, wz),
+          lavakaDepthAt(ph, wx, wz + patch)
+        );
+        if (shallow > 0) {
+          potH[w] -= shallow;
+          wheelPh[w] = ph;
         }
       }
     }
+
+    // Vitesse verticale du sol sous chaque roue (m/s)
+    const invDt = subDt > 1e-5 ? 1 / subDt : 0;
+    const potHdot: [number, number, number, number] = [0, 0, 0, 0];
+    for (let w = 0; w < 4; w++) {
+      potHdot[w] = THREE.MathUtils.clamp((potH[w] - prevRoadH[w]) * invDt, -8, 8);
+    }
+
+    // Choc quand la roue remonte la paroi du trou
+    for (let w = 0; w < 4; w++) {
+      if (
+        potHdot[w] > L.strikeMinRate &&
+        prevRoadH[w] < -0.04 &&
+        absV > 0.8 &&
+        nowMs - wheelHitMs[w] > L.rehitMs
+      ) {
+        wheelHitMs[w] = nowMs;
+        const ph = wheelPh[w];
+        if (ph) ph.lastHitTime = nowMs;
+
+        const speedK = THREE.MathUtils.clamp(absV / 10, 0.25, 1.15);
+        const strike = -prevRoadH[w] * damperC * L.edgeGainUp * speedK;
+
+        hitLavakaSeverity = Math.max(
+          hitLavakaSeverity,
+          THREE.MathUtils.clamp(strike * L.severityGain, 0.25, L.severityMax)
+        );
+
+        // Le trou freine le véhicule
+        const loss = Math.min(Math.abs(state.vForward) * 0.5, strike * 0.12, 0.6);
+        state.vForward -= Math.sign(state.vForward) * loss;
+
+        // Une seule roue touchée : le véhicule est tiré vers le trou
+        // (indices 0 et 2 = côté gauche, yawRate > 0 = vers la gauche)
+        state.yawRate += (w % 2 === 0 ? 1 : -1) * Math.min(0.14, strike * 0.035);
+
+        // La caisse est rigide : l'autre roue de l'essieu suit un peu
+        state.cornerVel[w ^ 1] += strike * 0.12;
+
+        const impactSpeed = absV * 3.6;
+        if (impactSpeed > 26) {
+          const dmg = Math.max(1, Math.round((impactSpeed - 24) / 14 / vehicle.suspension));
+          state.suspensionHealth = Math.max(0, state.suspensionHealth - dmg);
+        }
+      }
+    }
+    state.wheelRoadH = [potH[0], potH[1], potH[2], potH[3]];
 
     const roughnessAmp =
       state.surfaceType === 'laterite' ? 0.032 : state.surfaceType === 'cobble' ? 0.011 : 0.002;
@@ -701,12 +878,28 @@ export function stepVehiclePhysics(
       const phase = state.z * 2.1 + w * 1.7;
       const roadBump =
         Math.sin(phase) * Math.cos(phase * 0.43) * roughnessAmp * Math.min(1, absV / 4);
+
+      // Quart de véhicule : ressort vers le sol + amortisseur sur la vitesse RELATIVE.
+      // Le terme edgeVel transmet le choc des bords du trou par l'amortisseur.
+      const edgeVel = potHdot[w] * (potHdot[w] > 0 ? L.edgeGainUp : L.edgeGainDown);
+      const bodyTarget = roadBump + potH[w] * L.bodyFollow;
       const springForce =
-        -springK * (state.cornerDisp[w] - roadBump) - damperC * state.cornerVel[w];
+        -springK * (state.cornerDisp[w] - bodyTarget) -
+        damperC * (state.cornerVel[w] - edgeVel);
       state.cornerVel[w] += springForce * subDt;
       state.cornerDisp[w] += state.cornerVel[w] * subDt;
-      state.cornerDisp[w] = THREE.MathUtils.clamp(state.cornerDisp[w], -0.22, 0.22);
-      state.wheelTravel[w] = roadBump * 0.7 - state.cornerDisp[w] * 0.35;
+
+      // Butées de suspension : on tape en fin de course puis ça rebondit
+      if (state.cornerDisp[w] > L.bumpStop) {
+        state.cornerDisp[w] = L.bumpStop;
+        if (state.cornerVel[w] > 0) state.cornerVel[w] *= -0.25;
+      } else if (state.cornerDisp[w] < -L.bumpStop) {
+        state.cornerDisp[w] = -L.bumpStop;
+        if (state.cornerVel[w] < 0) state.cornerVel[w] *= -0.25;
+      }
+
+      // La roue pend dans le trou par rapport à la caisse
+      state.wheelTravel[w] = roadBump * 0.7 + potH[w] * 0.7 - state.cornerDisp[w] * 0.35;
     }
 
     const staticSag = -0.028 * (loadRatio - 1.0);
@@ -718,9 +911,10 @@ export function stepVehiclePhysics(
     const rightAvg = (state.cornerDisp[1] + state.cornerDisp[3]) * 0.5;
 
     const targetPitch =
-      (rearAvg - frontAvg) * 0.18 + THREE.MathUtils.clamp(-accelLong * 0.0045, -0.045, 0.045);
+      (rearAvg - frontAvg) * L.pitchGain +
+      THREE.MathUtils.clamp(-accelBody * 0.0045, -0.045, 0.045);
     const targetRoll =
-      (rightAvg - leftAvg) * 0.22 +
+      (rightAvg - leftAvg) * L.rollGain +
       THREE.MathUtils.clamp(-state.lateralG * 0.14 * (0.85 + loadRatio * 0.25), -0.11, 0.11);
 
     state.chassisHeave = THREE.MathUtils.lerp(state.chassisHeave, staticSag + avgDisp, subDt * 18);

@@ -3,6 +3,7 @@ import { TaxibeLine } from '../data/madagascarData';
 import {
   createAsphaltTexture,
   createAsphaltNormalTexture,
+  createPotholeDecal,
   createBrickTexture,
   createBrickNormalTexture,
   createLateriteTexture,
@@ -59,6 +60,22 @@ export interface PotholeSpec {
   depth: number;
 }
 
+/** Profil en bol (0 = hors du trou, 1 = fond). Partagé route + décals. */
+function potholeBowl(ph: PotholeSpec, x: number, z: number): number {
+  const dx = x - ph.worldX;
+  const dz = z - ph.zPos;
+  const dist = Math.hypot(dx, dz);
+  if (dist > ph.radius * 1.9) return 0;
+  const ang = Math.atan2(dz, dx);
+  const rimJitter =
+    1 +
+    0.16 * Math.sin(ang * 3 + ph.zPos * 0.37) +
+    0.09 * Math.sin(ang * 7 + ph.zPos * 0.11);
+  const t = dist / (ph.radius * 1.12 * rimJitter);
+  if (t >= 1) return 0;
+  return Math.pow(1 - t * t, 1.35);
+}
+
 export interface ParticleSystem {
   update: (
     dt: number,
@@ -69,6 +86,122 @@ export interface ParticleSystem {
     busWorldPos: THREE.Vector3,
     hasJacarandas: boolean
   ) => void;
+}
+
+/**
+ * Pose sur chaque lavaka un décal qui épouse le creux (même profil que la
+ * route), plus quelques zones d'asphalte arraché avec pavés apparents.
+ */
+function buildPotholeDecals(
+  worldGroup: THREE.Group,
+  road: RoadQuery,
+  potholeSpecs: PotholeSpec[],
+  isCobble: boolean,
+  stopZs: number[],
+  routeLength: number
+) {
+  const HOLE_VARIANTS = 4;
+  const REVEAL_VARIANTS = 2;
+  const MAX_LAT = 6.0; // le décal ne déborde pas sur le trottoir
+  const N = 28;
+
+  const mats = new Map<string, THREE.MeshStandardMaterial>();
+  const getMat = (kind: 'hole' | 'reveal', variant: number, water: boolean) => {
+    const key = `${kind}:${variant}:${water}`;
+    let m = mats.get(key);
+    if (!m) {
+      const tex = createPotholeDecal(kind, variant, water);
+      m = new THREE.MeshStandardMaterial({
+        map: tex.map,
+        normalMap: tex.normalMap,
+        normalScale: new THREE.Vector2(1.2, 1.2),
+        roughness: water ? 0.4 : 0.92,
+        metalness: 0.05,
+        transparent: true,
+        depthWrite: false,
+        polygonOffset: true,
+        polygonOffsetFactor: -2,
+        polygonOffsetUnits: -2
+      });
+      mats.set(key, m);
+    }
+    return m;
+  };
+
+  const addDecal = (
+    cx: number,
+    cz: number,
+    half: number,
+    surfaceY: (x: number, z: number) => number,
+    mat: THREE.Material
+  ) => {
+    const pos: number[] = [];
+    const uv: number[] = [];
+    const idx: number[] = [];
+    for (let j = 0; j <= N; j++) {
+      for (let i = 0; i <= N; i++) {
+        const u = i / N;
+        const v = j / N;
+        const z = cz + (v - 0.5) * 2 * half;
+        let x = cx + (u - 0.5) * 2 * half;
+        const rx = road.getRoadX(z);
+        // Les sommets hors chaussée sont ramenés au bord : zone dégénérée = découpe
+        x = Math.min(rx + MAX_LAT, Math.max(rx - MAX_LAT, x));
+        pos.push(x, surfaceY(x, z), z);
+        uv.push(u, v);
+      }
+    }
+    for (let j = 0; j < N; j++) {
+      for (let i = 0; i < N; i++) {
+        const a = j * (N + 1) + i;
+        const b = a + 1;
+        const d = a + N + 1;
+        const e = d + 1;
+        idx.push(a, d, b, b, d, e); // normales vers le haut
+      }
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+    geo.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+    geo.setIndex(idx);
+    geo.computeVertexNormals();
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.receiveShadow = true;
+    mesh.renderOrder = 1;
+    worldGroup.add(mesh);
+  };
+
+  // Lavakas : le décal suit exactement le creux de la route (+ petit décalage)
+  potholeSpecs.forEach((ph, i) => {
+    const variant = i % HOLE_VARIANTS;
+    addDecal(
+      ph.worldX,
+      ph.zPos,
+      ph.radius * 2.2,
+      (x, z) => {
+        const b = potholeBowl(ph, x, z);
+        return road.getRoadY(z) + 0.04 - ph.depth * b + 0.012 + 0.04 * b;
+      },
+      getMat('hole', variant, variant % 2 === 0)
+    );
+  });
+
+  // Asphalte arraché avec vieux pavés dessous (inutile sur la ligne déjà pavée)
+  if (!isCobble) {
+    let n = 0;
+    for (let z = 150; z < routeLength - 100; z += 97) {
+      if (stopZs.some((sz) => Math.abs(sz - z) < 30)) continue;
+      if (potholeSpecs.some((ph) => Math.abs(ph.zPos - z) < 8)) continue;
+      const lat = ((z * 13) % 7) - 3.5;
+      addDecal(
+        road.getRoadX(z) + lat,
+        z,
+        1.9,
+        (_x, zz) => road.getRoadY(zz) + 0.04 + 0.014,
+        getMat('reveal', n++ % REVEAL_VARIANTS, false)
+      );
+    }
+  }
 }
 
 /**
@@ -94,7 +227,6 @@ function buildContinuousRoadAndTerrain(
   const isCobble = line.id === 'ligne-194';
   const roadTex = createAsphaltTexture(line.roadHex, isCobble);
   roadTex.repeat.set(1, 1);
-
   const roadMat = new THREE.MeshStandardMaterial({
     map: roadTex,
     normalMap: createAsphaltNormalTexture(line.roadHex, isCobble),
@@ -104,16 +236,16 @@ function buildContinuousRoadAndTerrain(
     vertexColors: true
   });
 
-  // Grille fine de l'asphalte (13 verts en travers, ~2 m en long) : assez
+  // Grille fine de l'asphalte (25 verts en travers, 1 m en long) : assez
   // dense pour creuser de vrais bols de lavaka dans la chaussée, avec des
   // bords déchiquetés et un fond assombri par vertexColors.
   const roadPos: number[] = [];
   const roadUvs: number[] = [];
   const roadVertCols: number[] = [];
   const roadIdx: number[] = [];
-  const roadStepZ = 2;
+  const roadStepZ = 1;
   const roadRows = Math.floor((zEnd - zStart) / roadStepZ);
-  const roadColsCount = 13;
+  const roadColsCount = 25;
 
   for (let i = 0; i <= roadRows; i++) {
     const z = zStart + i * roadStepZ;
@@ -123,7 +255,7 @@ function buildContinuousRoadAndTerrain(
     const len = Math.hypot(slopeX, 1);
     const nx = 1 / len;
     const nz = -slopeX / len;
-    const v = (z - zStart) / 6.5;
+    const v = (z - zStart) / 12.4; // texture 1:1 (route large de 12,4 m)
 
     for (let c = 0; c < roadColsCount; c++) {
       const u = c / (roadColsCount - 1);
@@ -137,21 +269,8 @@ function buildContinuousRoadAndTerrain(
 
       for (const ph of potholeSpecs) {
         if (Math.abs(vz - ph.zPos) > ph.radius * 1.9) continue;
-        const dx = vx - ph.worldX;
-        const dz = vz - ph.zPos;
-        const dist = Math.hypot(dx, dz);
-        if (dist > ph.radius * 1.9) continue;
-        // Lèvre irrégulière : le rayon du trou ondule avec l'angle.
-        const ang = Math.atan2(dz, dx);
-        const rimJitter =
-          1 +
-          0.16 * Math.sin(ang * 3 + ph.zPos * 0.37) +
-          0.09 * Math.sin(ang * 7 + ph.zPos * 0.11);
-        const rimR = ph.radius * 1.12 * rimJitter;
-        const t = dist / rimR;
-        if (t >= 1) continue;
-        // Profil en bol : fond presque plat, remontée douce vers la lèvre.
-        const bowl = Math.pow(1 - t * t, 1.35);
+        const bowl = potholeBowl(ph, vx, vz);
+        if (bowl <= 0) continue;
         vy -= ph.depth * bowl;
         const shade = 1 - 0.62 * bowl;
         cr = Math.min(cr, shade);
@@ -182,7 +301,6 @@ function buildContinuousRoadAndTerrain(
   roadGeo.setAttribute('color', new THREE.Float32BufferAttribute(roadVertCols, 3));
   roadGeo.setIndex(roadIdx);
   roadGeo.computeVertexNormals();
-
   const roadMesh = new THREE.Mesh(roadGeo, roadMat);
   roadMesh.receiveShadow = true;
   worldGroup.add(roadMesh);
@@ -201,7 +319,6 @@ function buildContinuousRoadAndTerrain(
     const ry = road.getRoadY(z) + 0.065;
     const yaw = Math.atan2(road.getRoadSlopeX(z), 1);
     const pitch = -Math.atan2((road.getRoadY(z + 1) - road.getRoadY(z - 1)) / 2, 1);
-
     dummy.position.set(rx, ry, z);
     dummy.rotation.order = 'YXZ';
     dummy.rotation.set(-Math.PI / 2 + pitch, yaw, 0);
@@ -219,6 +336,10 @@ function buildContinuousRoadAndTerrain(
 
   // Zebra pedestrian crosswalks near bus stops
   const stopZs = tana ? Object.values(tana.stopZ) : line.stops.map((s) => s.distanceMeters);
+
+  // Décals de lavakas (trous visibles) et asphalte arraché avec pavés
+  buildPotholeDecals(worldGroup, road, potholeSpecs, isCobble, stopZs, routeLength);
+
   const zebraGeo = new THREE.PlaneGeometry(0.55, 2.2);
   const zebraCount = stopZs.length * 9;
   if (zebraCount > 0) {
@@ -239,7 +360,6 @@ function buildContinuousRoadAndTerrain(
       const len = Math.hypot(slopeX, 1);
       const nx = 1 / len;
       const nz = -slopeX / len;
-
       for (let s = -4; s <= 4; s++) {
         const lat = s * 1.15;
         dummy.position.set(rx + nx * lat, ry, cwZ + nz * lat);
@@ -283,11 +403,9 @@ function buildContinuousRoadAndTerrain(
         dummy.rotation.order = 'YXZ';
         dummy.rotation.set(pitch, yaw, 0);
         dummy.scale.set(1, 1, 1);
-
         dummy.position.set(rx, ry + 0.14, pz);
         dummy.updateMatrix();
         curbBox.setMatrixAt(i, dummy.matrix);
-
         dummy.position.set(rx, ry + 0.34, pz);
         dummy.updateMatrix();
         shrubBox.setMatrixAt(i, dummy.matrix);
@@ -336,7 +454,6 @@ function buildContinuousRoadAndTerrain(
         dummy.position.set(lp.x, lp.y + 3.1, lp.z);
         dummy.updateMatrix();
         poleMesh.setMatrixAt(i, dummy.matrix);
-
         dummy.position.set(lp.x - lp.side * 0.45, lp.y + 6.15, lp.z);
         dummy.updateMatrix();
         lampHeadMesh.setMatrixAt(i, dummy.matrix);
@@ -371,19 +488,15 @@ function buildContinuousRoadAndTerrain(
     const len = Math.hypot(slopeX, 1);
     const nx = 1 / len;
     const nz = -slopeX / len;
-
     const target = i % 2 === 0 ? curbRed : curbWhite;
     const idx = i % 2 === 0 ? lr : lw;
     if (i % 2 === 0) lr += 2;
     else lw += 2;
-
     dummy.rotation.order = 'YXZ';
     dummy.rotation.set(pitch, yaw, 0);
-
     dummy.position.set(rx + nx * (roadHalfW + curbW * 0.45), ry, z + nz * (roadHalfW + curbW * 0.45));
     dummy.updateMatrix();
     target.setMatrixAt(idx, dummy.matrix);
-
     dummy.position.set(rx - nx * (roadHalfW + curbW * 0.45), ry, z - nz * (roadHalfW + curbW * 0.45));
     dummy.updateMatrix();
     target.setMatrixAt(idx + 1, dummy.matrix);
@@ -490,7 +603,6 @@ function buildContinuousRoadAndTerrain(
   terrainGeo.setAttribute('uv', new THREE.Float32BufferAttribute(tUvs, 2));
   terrainGeo.setIndex(tIdx);
   terrainGeo.computeVertexNormals();
-
   const terrainMesh = new THREE.Mesh(terrainGeo, terrainMat);
   terrainMesh.receiveShadow = true;
   worldGroup.add(terrainMesh);
@@ -568,7 +680,6 @@ export function createAnalakelyArcade(
     const frame = new THREE.Mesh(new THREE.BoxGeometry(1.28, 1.65, 0.14), frameMat);
     frame.position.set(wx, h * 0.72, d * 0.5 + 0.02);
     arcade.add(frame);
-
     const win = new THREE.Mesh(new THREE.PlaneGeometry(0.98, 1.38), windowMat);
     win.position.set(wx, h * 0.72, d * 0.5 + 0.1);
     arcade.add(win);
@@ -579,7 +690,6 @@ export function createAnalakelyArcade(
     const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.04, 2.4, 6), frameMat);
     pole.position.set(u * 3.8, 1.2, d * 0.68);
     arcade.add(pole);
-
     const canopy = new THREE.Mesh(
       new THREE.ConeGeometry(1.48, 0.65, 8),
       new THREE.MeshStandardMaterial({
@@ -659,11 +769,9 @@ export function createTranoGasyHouse(
       const frame = new THREE.Mesh(new THREE.BoxGeometry(0.86, 1.24, 0.1), woodMat);
       frame.position.set(wx, 0.8 + h * yf, d * 0.5 + 0.02);
       house.add(frame);
-
       const win = new THREE.Mesh(new THREE.PlaneGeometry(0.68, 1.06), windowMat);
       win.position.set(wx, 0.8 + h * yf, d * 0.5 + 0.08);
       house.add(win);
-
       [-0.48, 0.48].forEach((sx) => {
         const sh = new THREE.Mesh(new THREE.BoxGeometry(0.2, 1.15, 0.08), shutterMat);
         sh.position.set(wx + sx, 0.8 + h * yf, d * 0.5 + 0.05);
@@ -690,7 +798,6 @@ export function create67HaBlock(seed: number, windowMat: THREE.Material): THREE.
   const w = 12;
   const h = 13 + (seed % 3) * 3;
   const d = 8;
-
   const body = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), wallMat);
   body.position.y = h * 0.5;
   body.castShadow = true;
@@ -702,7 +809,6 @@ export function create67HaBlock(seed: number, windowMat: THREE.Material): THREE.
     const band = new THREE.Mesh(new THREE.BoxGeometry(w + 0.6, 0.35, d + 0.6), trimMat);
     band.position.y = f * 3.2;
     g.add(band);
-
     for (let wi = -2; wi <= 2; wi++) {
       const win = new THREE.Mesh(new THREE.PlaneGeometry(1.1, 1.3), windowMat);
       win.position.set(wi * 2.1, f * 3.2 + 1.3, d * 0.5 + 0.04);
@@ -719,9 +825,9 @@ function createAmbohijatovoTunnel(road: RoadQuery, zStart: number, zEnd: number)
   const tunnel = new THREE.Group();
   const stoneMat = new THREE.MeshStandardMaterial({ color: 0x3f3f46, roughness: 0.92 });
   const lampMat = new THREE.MeshBasicMaterial({ color: 0xfef08a });
-
   const steps = 10;
   const stepLen = (zEnd - zStart) / steps;
+
   for (let i = 0; i < steps; i++) {
     const z = zStart + (i + 0.5) * stepLen;
     const rx = road.getRoadX(z);
@@ -783,7 +889,6 @@ function createIkopaRiverBridge(road: RoadQuery, zStart: number, zEnd: number): 
     const bx = road.getRoadX(z);
     const by = road.getRoadY(z);
     const yaw = Math.atan2(road.getRoadSlopeX(z), 1);
-
     [-6.9, 6.9].forEach((side) => {
       const rail = new THREE.Mesh(new THREE.BoxGeometry(0.22, 1.15, 8.2), railMat);
       rail.position.set(bx + side, by + 0.6, z);
@@ -821,7 +926,6 @@ export function createMahamasinaStadium(): THREE.Group {
     const mast = new THREE.Mesh(new THREE.CylinderGeometry(0.45, 0.7, 28, 8), concreteMat);
     mast.position.set(5, 14, fz);
     g.add(mast);
-
     const head = new THREE.Mesh(
       new THREE.BoxGeometry(2.2, 3.2, 4.5),
       new THREE.MeshBasicMaterial({ color: 0xfef9c3 })
@@ -829,7 +933,6 @@ export function createMahamasinaStadium(): THREE.Group {
     head.position.set(3.5, 28, fz);
     g.add(head);
   });
-
   return g;
 }
 
@@ -860,13 +963,11 @@ export function createRovaPalace(): THREE.Group {
     const tower = new THREE.Mesh(new THREE.BoxGeometry(4.2, 20, 4.2), stoneMat);
     tower.position.set(tx, 10, tz);
     rova.add(tower);
-
     const cap = new THREE.Mesh(new THREE.ConeGeometry(3.4, 3.8, 4), roofMat);
     cap.position.set(tx, 21.8, tz);
     cap.rotation.y = Math.PI / 4;
     rova.add(cap);
   });
-
   return rova;
 }
 
@@ -1202,6 +1303,7 @@ export function buildMalagasyWorld(
         } else {
           tree = createRavinalaTree();
         }
+
         const tj = Math.abs(Math.sin(seed * 12.9898 + sIdx * 78.233));
         if (tj < 0.22) return;
         tree.position.set(rX + side * (8.4 + tj * 1.0), rY, z + 8 + (tj - 0.5) * 9);
@@ -1229,7 +1331,6 @@ export function buildMalagasyWorld(
   // --- ICONIC ROUTE LANDMARKS (legacy fallback when !tana) ---
   if (line.id === 'ligne-119' && !tana) {
     worldGroup.add(createAmbohijatovoTunnel(road, tunnelStart, tunnelEnd));
-
     const rovaZ = 1280;
     const rova = createRovaPalace();
     rova.position.set(road.getRoadX(rovaZ) + 92, road.getRoadY(rovaZ) + 28, rovaZ);
@@ -1430,8 +1531,8 @@ export function buildMalagasyWorld(
   });
 
   // Lavaka (Potholes) — les creux sont creusés directement dans la géométrie
-  // d'asphalte (buildContinuousRoadAndTerrain) ; on ne garde ici que les
-  // colliders utilisés par la physique.
+  // d'asphalte (buildContinuousRoadAndTerrain) et recouverts de décals ; on ne
+  // garde ici que les colliders utilisés par la physique.
   const potholes: PotholeVisual[] = potholeSpecs.map((ph) => ({
     zPos: ph.zPos,
     xPos: ph.laneOffset,
