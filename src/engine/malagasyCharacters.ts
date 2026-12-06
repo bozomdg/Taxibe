@@ -1,181 +1,588 @@
 import * as THREE from 'three';
+import { canvasMaterial, matPlain, matVertexColor, mulberry32, PartBuilder, sharedGeo } from './pbrMaterials';
+
+/**
+ * Générateur de personnages humains articulés (Antananarivo).
+ * Hiérarchie : group → body (rebond du bassin) → torso (pivot vertical au sol)
+ *   → tête (pivot cou) / épaules → coudes → mains ; body → hanches → genoux → pieds.
+ * Géométries et matériaux partagés via cache : aucune allocation en boucle de rendu.
+ */
+
+export type PersonRole = 'commuter' | 'student' | 'market' | 'elder' | 'office' | 'police' | 'receveur' | 'driver';
+
+export interface PersonConfig {
+  seed: number;
+  seated?: boolean;
+  gender?: 'f' | 'm';
+  role?: PersonRole;
+  /** Buste seul (conducteurs / passagers vus à travers les vitres) */
+  lite?: boolean;
+}
 
 export interface ArticulatedPersonRig {
   group: THREE.Group;
+  body: THREE.Group;
+  torso: THREE.Group;
   head: THREE.Group;
-  leftLeg: THREE.Group;
-  rightLeg: THREE.Group;
   leftArm: THREE.Group;
   rightArm: THREE.Group;
+  leftElbow: THREE.Group;
+  rightElbow: THREE.Group;
+  leftLeg: THREE.Group;
+  rightLeg: THREE.Group;
+  leftKnee: THREE.Group;
+  rightKnee: THREE.Group;
+  seated: boolean;
 }
 
-const SKIN_TONES = [0x6d472b, 0x7c5032, 0x56351e, 0x8a5a3a];
-const TOP_COLORS = [0xe05a2b, 0xf4a236, 0x2e8b57, 0x2563eb, 0xdb2777, 0xfaf6f0, 0x0f766e];
-const PANTS_COLORS = [0x1e293b, 0x334155, 0x3f2e21, 0x1e3a8a, 0x27272a];
+/** Rayon (m) au-delà duquel les PNJ gardent une pose statique. */
+export const PERSON_ANIM_RADIUS = 110;
 
-/**
- * Builds an articulated 3D Malagasy person with legs, arms, head pivot, torso, lamba shawl / straw hat, or bag.
- */
-export function createArticulatedPerson(seed: number, seated = false): ArticulatedPersonRig {
-  const group = new THREE.Group();
+const SKIN_TONES = [0x5a3820, 0x6d472b, 0x7c5032, 0x8a5a3a, 0x9a6a46, 0x4e301c];
+const HAIR_COLORS = [0x14100c, 0x1d1510, 0x2a1d14, 0x18120e];
+const TOP_COLORS = [0xb8432a, 0xd99a3c, 0x2e6b4f, 0x2f4f86, 0x9a3a5e, 0xeee6d6, 0x2f6f6a, 0x6b4c8a, 0xc9b48a, 0x7a2e2a];
+const PANTS_COLORS = [0x1e2533, 0x33394a, 0x3f2e21, 0x2a3e64, 0x27272a, 0x5a4a38];
+const SKIRT_COLORS = [0x8a2f3c, 0x2b4c7e, 0x6b4a2a, 0x3a5f3a, 0x9a6a2a];
+const CAP_COLORS = [0xc0392b, 0x1f3a5f, 0xf2f2f2, 0x2d5a27, 0x111111];
 
-  const skinMat = new THREE.MeshStandardMaterial({
-    color: SKIN_TONES[seed % SKIN_TONES.length],
-    roughness: 0.72
+type TopStyle = 'tshirt' | 'shirt' | 'sweater' | 'jacket' | 'uniform';
+type BottomStyle = 'pants' | 'jeans' | 'skirt' | 'dress';
+type HairStyle = 'short' | 'braids' | 'bun' | 'cap' | 'satroka' | 'policeCap';
+type ShoeStyle = 'sneakers' | 'city' | 'sandals';
+
+// --------------------------------------------------------------------------
+// Matériaux textiles
+// --------------------------------------------------------------------------
+const lambaMat = (accent: string) =>
+  canvasMaterial(`lamba:${accent}`, 128, 128, (c, rand) => {
+    c.fillStyle = '#f3eee2';
+    c.fillRect(0, 0, 128, 128);
+    for (const y of [10, 18, 106, 114]) {
+      c.fillStyle = accent;
+      c.fillRect(0, y, 128, 4);
+    }
+    for (let i = 0; i < 700; i++) {
+      c.fillStyle = rand() < 0.5 ? 'rgba(255,255,255,0.25)' : 'rgba(120,100,80,0.12)';
+      c.fillRect(rand() * 128, rand() * 128, 2, 1);
+    }
+  }, { side: THREE.DoubleSide, roughness: 0.95 });
+
+const plaidMat = (hex: number) =>
+  canvasMaterial(`plaid:${hex}`, 64, 64, (c) => {
+    const base = new THREE.Color(hex);
+    c.fillStyle = `#${base.getHexString()}`;
+    c.fillRect(0, 0, 64, 64);
+    c.fillStyle = 'rgba(255,255,255,0.22)';
+    for (let i = 0; i < 64; i += 16) {
+      c.fillRect(i, 0, 4, 64);
+      c.fillRect(0, i, 64, 4);
+    }
+    c.fillStyle = 'rgba(0,0,0,0.18)';
+    for (let i = 8; i < 64; i += 16) {
+      c.fillRect(i, 0, 2, 64);
+      c.fillRect(0, i, 64, 2);
+    }
+  }, { roughness: 0.92 });
+
+const denimMat = () =>
+  canvasMaterial('denim', 64, 64, (c, rand) => {
+    c.fillStyle = '#2f4b7c';
+    c.fillRect(0, 0, 64, 64);
+    for (let i = 0; i < 64; i += 2) {
+      c.fillStyle = `rgba(200,210,230,${0.05 + rand() * 0.08})`;
+      c.fillRect(0, i, 64, 1);
+    }
+    for (let i = 0; i < 120; i++) {
+      c.fillStyle = 'rgba(220,230,245,0.12)';
+      c.fillRect(rand() * 64, rand() * 64, 3, 1);
+    }
+  }, { roughness: 0.95 });
+
+const strawMat = () =>
+  canvasMaterial('straw', 64, 64, (c, rand) => {
+    c.fillStyle = '#d6b36a';
+    c.fillRect(0, 0, 64, 64);
+    for (let y = 0; y < 64; y += 4) {
+      for (let x = 0; x < 64; x += 8) {
+        c.fillStyle = (x / 8 + y / 4) % 2 === 0 ? 'rgba(120,80,30,0.35)' : 'rgba(255,240,190,0.3)';
+        c.fillRect(x, y, 8, 4);
+      }
+    }
+    for (let i = 0; i < 200; i++) {
+      c.fillStyle = 'rgba(90,60,20,0.2)';
+      c.fillRect(rand() * 64, rand() * 64, 1, 2);
+    }
+  }, { roughness: 0.95, side: THREE.DoubleSide });
+
+const hairMat = (hex: number) =>
+  canvasMaterial(`hair:${hex}`, 64, 64, (c, rand) => {
+    c.fillStyle = `#${new THREE.Color(hex).getHexString()}`;
+    c.fillRect(0, 0, 64, 64);
+    for (let i = 0; i < 900; i++) {
+      c.strokeStyle = rand() < 0.5 ? 'rgba(255,255,255,0.06)' : 'rgba(0,0,0,0.35)';
+      c.beginPath();
+      c.arc(rand() * 64, rand() * 64, 1 + rand() * 1.5, 0, Math.PI * (1 + rand()));
+      c.stroke();
+    }
+  }, { roughness: 0.96 });
+
+const skinMat = (hex: number) => matPlain(hex, 0.62, 0, { envMapIntensity: 0.6 });
+
+// --------------------------------------------------------------------------
+// Géométries partagées
+// --------------------------------------------------------------------------
+const torsoGeo = (female: boolean, bulky: boolean) =>
+  sharedGeo(`torso:${female}:${bulky}`, () => {
+    const k = bulky ? 1.08 : 1;
+    const pts: [number, number][] = female
+      ? [[0.125, 0], [0.12, 0.08], [0.125, 0.18], [0.158, 0.3], [0.165, 0.36], [0.172, 0.44], [0.13, 0.5], [0.05, 0.53]]
+      : [[0.13, 0], [0.14, 0.08], [0.148, 0.2], [0.165, 0.32], [0.182, 0.42], [0.18, 0.46], [0.12, 0.51], [0.05, 0.53]];
+    const g = new THREE.LatheGeometry(pts.map(([r, y]) => new THREE.Vector2(r * k, y)), 14);
+    g.scale(1, 1, 0.64);
+    return g;
   });
-  const topMat = new THREE.MeshStandardMaterial({
-    color: TOP_COLORS[(seed * 3) % TOP_COLORS.length],
-    roughness: 0.78
-  });
-  const pantsMat = new THREE.MeshStandardMaterial({
-    color: PANTS_COLORS[(seed * 5) % PANTS_COLORS.length],
-    roughness: 0.85
-  });
-  const hairMat = new THREE.MeshStandardMaterial({
-    color: 0x18181b,
-    roughness: 0.9
-  });
 
-  // Pelvis / Hips
-  const hips = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.16, 0.2), pantsMat);
-  hips.position.y = seated ? 0.42 : 0.78;
-  group.add(hips);
-
-  // Torso (slightly tapered chest)
-  const torso = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.15, 0.48, 8), topMat);
-  torso.scale.set(1.05, 1.0, 0.72);
-  torso.position.y = seated ? 0.72 : 1.08;
-  torso.castShadow = true;
-  group.add(torso);
-
-  // Traditional Malagasy Lamba shawl or backpack on some passengers
-  if (seed % 2 === 0) {
-    const lambaMat = new THREE.MeshStandardMaterial({
-      color: seed % 4 === 0 ? 0xfaf6f0 : 0xfde68a,
-      roughness: 0.82
-    });
-    const lamba = new THREE.Mesh(new THREE.CylinderGeometry(0.195, 0.175, 0.22, 8), lambaMat);
-    lamba.scale.set(1.08, 1.0, 0.78);
-    lamba.position.y = seated ? 0.8 : 1.16;
-    group.add(lamba);
-  } else if (!seated && seed % 3 === 1) {
-    const pack = new THREE.Mesh(
-      new THREE.BoxGeometry(0.24, 0.3, 0.12),
-      new THREE.MeshStandardMaterial({ color: 0x475569, roughness: 0.8 })
+const pelvisGeo = (female: boolean) =>
+  sharedGeo(`pelvis:${female}`, () => {
+    const w = female ? 0.172 : 0.152;
+    const g = new THREE.LatheGeometry(
+      ([[0.06, -0.12], [w * 0.92, -0.09], [w, -0.02], [w * 0.95, 0.06], [w * 0.86, 0.1]] as [number, number][]).map(
+        ([r, y]) => new THREE.Vector2(r, y)
+      ),
+      12
     );
-    pack.position.set(0, 1.08, -0.14);
-    group.add(pack);
-  }
+    g.scale(1, 1, 0.7);
+    return g;
+  });
 
-  // Neck + Head Pivot + Hair / Satroka (straw hat)
-  const neck = new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.065, 0.1, 6), skinMat);
-  neck.position.y = seated ? 0.99 : 1.35;
-  group.add(neck);
+const cyl = (rt: number, rb: number, h: number, seg = 8) =>
+  sharedGeo(`cyl:${rt}:${rb}:${h}:${seg}`, () => new THREE.CylinderGeometry(rt, rb, h, seg));
+const sphere = (r: number, ws = 10, hs = 8) => sharedGeo(`sph:${r}:${ws}:${hs}`, () => new THREE.SphereGeometry(r, ws, hs));
+const box = (x: number, y: number, z: number) => sharedGeo(`box:${x}:${y}:${z}`, () => new THREE.BoxGeometry(x, y, z));
 
-  const headPivot = new THREE.Group();
-  headPivot.position.y = seated ? 1.02 : 1.38;
-  group.add(headPivot);
-
-  const headMesh = new THREE.Mesh(new THREE.SphereGeometry(0.135, 10, 10), skinMat);
-  headMesh.position.y = 0.09;
-  headMesh.castShadow = true;
-  headPivot.add(headMesh);
-
-  const hair = new THREE.Mesh(
-    new THREE.SphereGeometry(0.14, 10, 8, 0, Math.PI * 2, 0, Math.PI * 0.55),
-    hairMat
-  );
-  hair.position.y = 0.105;
-  headPivot.add(hair);
-
-  if (!seated && seed % 5 === 0) {
-    // Traditional woven straw hat ("Satroka")
-    const strawMat = new THREE.MeshStandardMaterial({ color: 0xeab308, roughness: 0.9 });
-    const brim = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.25, 0.025, 12), strawMat);
-    brim.position.y = 0.18;
-    const crown = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.13, 0.1, 10), strawMat);
-    crown.position.y = 0.23;
-    headPivot.add(brim, crown);
-  }
-
-  // Arms
-  const createArm = (side: number) => {
-    const pivot = new THREE.Group();
-    pivot.position.set(side * 0.22, seated ? 0.9 : 1.26, 0);
-
-    const upper = new THREE.Mesh(new THREE.CylinderGeometry(0.048, 0.042, 0.25, 6), topMat);
-    upper.position.y = -0.11;
-    pivot.add(upper);
-
-    const fore = new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.035, 0.24, 6), skinMat);
-    fore.position.y = -0.32;
-    if (seated) {
-      fore.rotation.x = -0.7;
-      fore.position.set(0, -0.24, 0.08);
+/** Visage stylisé réaliste : crâne, mâchoire, nez, oreilles (fusionnés). */
+const headSkinGeo = (variant: number) =>
+  sharedGeo(`headSkin:${variant}`, () => {
+    const pb = new PartBuilder();
+    const jaw = [1.02, 1.08, 0.96][variant];
+    pb.add('s', new THREE.SphereGeometry(0.1, 16, 12), [0, 0.112, 0], [0, 0, 0], [0.92, 1.1, 1.04]);
+    pb.add('s', new THREE.SphereGeometry(0.074, 12, 10), [0, 0.058, 0.028], [0, 0, 0], [jaw, 0.82, 1]);
+    pb.add('s', new THREE.ConeGeometry(0.019, 0.05, 5), [0, 0.098, 0.1], [Math.PI / 2 + 0.35, 0, 0], [1.1, 1, 0.8]);
+    pb.add('s', new THREE.SphereGeometry(0.016, 6, 5), [0, 0.082, 0.104], [0, 0, 0], [1.6, 0.7, 0.8]);
+    for (const sx of [-1, 1]) {
+      pb.add('s', new THREE.SphereGeometry(0.026, 8, 6), [sx * 0.093, 0.1, -0.005], [0, 0, 0], [0.45, 1, 0.75]);
+      pb.add('s', new THREE.SphereGeometry(0.022, 8, 6), [sx * 0.055, 0.074, 0.075], [0, 0, 0], [1.2, 0.8, 0.6]);
     }
-    pivot.add(fore);
+    return pb.build().get('s')!;
+  });
 
-    group.add(pivot);
-    return pivot;
-  };
-  const leftArm = createArm(1);
-  const rightArm = createArm(-1);
+/** Yeux, sourcils et lèvres (sombres) + coiffure dans la même géométrie. */
+const hairGeo = (style: HairStyle) =>
+  sharedGeo(`hairGeo:${style}`, () => {
+    const pb = new PartBuilder();
+    for (const sx of [-1, 1]) {
+      pb.add('h', new THREE.SphereGeometry(0.012, 6, 5), [sx * 0.036, 0.118, 0.092]);
+      pb.add('h', new THREE.BoxGeometry(0.04, 0.008, 0.012), [sx * 0.037, 0.142, 0.094], [0, 0, sx * -0.12]);
+    }
+    pb.add('h', new THREE.BoxGeometry(0.038, 0.008, 0.01), [0, 0.056, 0.098]);
+    if (style !== 'policeCap') {
+      pb.add('h', new THREE.SphereGeometry(0.106, 16, 10, 0, Math.PI * 2, 0, Math.PI * 0.52), [0, 0.118, -0.006], [-0.25, 0, 0], [0.95, 1.08, 1.06]);
+    }
+    if (style === 'braids') {
+      for (let i = 0; i < 9; i++) {
+        const a = (i / 8 - 0.5) * 2.4;
+        pb.add('h', new THREE.CylinderGeometry(0.011, 0.008, 0.26, 5), [Math.sin(a) * 0.085, 0.02, -0.06 - Math.cos(a) * 0.03], [0.25, 0, -Math.sin(a) * 0.2]);
+      }
+    } else if (style === 'bun') {
+      pb.add('h', new THREE.SphereGeometry(0.048, 10, 8), [0, 0.19, -0.075]);
+    }
+    return pb.build().get('h')!;
+  });
 
-  // Legs
-  const shoeMat = new THREE.MeshStandardMaterial({ color: 0x18181b, roughness: 0.85 });
-  const createLeg = (side: number) => {
-    const pivot = new THREE.Group();
-    pivot.position.set(side * 0.085, seated ? 0.4 : 0.72, 0);
-
-    if (seated) {
-      const thigh = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.055, 0.34, 6), pantsMat);
-      thigh.rotation.x = Math.PI / 2;
-      thigh.position.set(0, 0, 0.16);
-      pivot.add(thigh);
-
-      const shin = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.042, 0.34, 6), pantsMat);
-      shin.position.set(0, -0.17, 0.32);
-      pivot.add(shin);
+const shoeGeo = (style: ShoeStyle, upper: number, skin: number) =>
+  sharedGeo(`shoe:${style}:${upper}:${skin}`, () => {
+    const pb = new PartBuilder();
+    if (style === 'sandals') {
+      pb.add('f', new THREE.BoxGeometry(0.085, 0.045, 0.22), [0, -0.022, 0.045], [0, 0, 0], [1, 1, 1], { color: skin });
+      pb.add('f', new THREE.BoxGeometry(0.095, 0.018, 0.24), [0, -0.058, 0.045], [0, 0, 0], [1, 1, 1], { color: 0x3a2a1c });
+      pb.add('f', new THREE.BoxGeometry(0.1, 0.02, 0.025), [0, -0.03, 0.09], [0, 0, 0], [1, 1, 1], { color: 0x2a1a10 });
     } else {
-      const thigh = new THREE.Mesh(new THREE.CylinderGeometry(0.062, 0.052, 0.36, 7), pantsMat);
-      thigh.position.y = -0.18;
-      thigh.castShadow = true;
-      pivot.add(thigh);
-
-      const shin = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.042, 0.34, 7), pantsMat);
-      shin.position.y = -0.51;
-      shin.castShadow = true;
-      pivot.add(shin);
-
-      const shoe = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.06, 0.17), shoeMat);
-      shoe.position.set(0, -0.69, 0.035);
-      pivot.add(shoe);
+      const sole = style === 'sneakers' ? 0xf2f0ea : 0x1a1410;
+      pb.add('f', new THREE.SphereGeometry(0.06, 10, 8), [0, -0.028, 0.06], [0, 0, 0], [0.82, 0.62, 2.1], { color: upper });
+      pb.add('f', new THREE.BoxGeometry(0.1, 0.025, 0.25), [0, -0.058, 0.05], [0, 0, 0], [1, 1, 1], { color: sole });
+      if (style === 'sneakers') pb.add('f', new THREE.BoxGeometry(0.102, 0.012, 0.08), [0, -0.01, 0.07], [0, 0, 0], [1, 1, 1], { color: 0xfafafa });
     }
+    return pb.build().get('f')!;
+  });
 
-    group.add(pivot);
-    return pivot;
-  };
-  const leftLeg = createLeg(1);
-  const rightLeg = createLeg(-1);
+/** Main (paume + doigts serrés + pouce). */
+const handGeo = () =>
+  sharedGeo('hand', () => {
+    const pb = new PartBuilder();
+    pb.add('h', new THREE.SphereGeometry(0.04, 8, 6), [0, -0.04, 0], [0, 0, 0], [0.62, 1.2, 0.95]);
+    pb.add('h', new THREE.SphereGeometry(0.016, 6, 5), [0, -0.035, 0.032], [0.4, 0, 0], [1, 1.6, 1]);
+    return pb.build().get('h')!;
+  });
 
-  return { group, head: headPivot, leftLeg, rightLeg, leftArm, rightArm };
+// --------------------------------------------------------------------------
+// Construction
+// --------------------------------------------------------------------------
+function mesh(geo: THREE.BufferGeometry, mat: THREE.Material, parent: THREE.Object3D, pos?: [number, number, number], shadow = false) {
+  const m = new THREE.Mesh(geo, mat);
+  if (pos) m.position.set(pos[0], pos[1], pos[2]);
+  m.castShadow = shadow;
+  parent.add(m);
+  return m;
+}
+
+function pick<T>(arr: T[], rand: () => number): T {
+  return arr[Math.floor(rand() * arr.length) % arr.length];
 }
 
 /**
- * Animates walking gait on an articulated person rig.
+ * Crée une personne articulée. Rétro-compatible : `createArticulatedPerson(seed, seated)`.
  */
+export function createArticulatedPerson(config: PersonConfig | number, seatedArg = false): ArticulatedPersonRig {
+  const cfg: PersonConfig = typeof config === 'number' ? { seed: config, seated: seatedArg } : config;
+  const rand = mulberry32(cfg.seed * 7919 + 17);
+  const seated = !!cfg.seated;
+  const role: PersonRole = cfg.role ?? (rand() < 0.22 ? 'student' : rand() < 0.2 ? 'market' : rand() < 0.15 ? 'elder' : rand() < 0.2 ? 'office' : 'commuter');
+  const female = cfg.gender ? cfg.gender === 'f' : role === 'market' ? rand() < 0.85 : rand() < 0.48;
+  const lite = !!cfg.lite;
+
+  const skin = pick(SKIN_TONES, rand);
+  const hair = role === 'elder' ? 0x8a857c : pick(HAIR_COLORS, rand);
+  const topStyle: TopStyle =
+    role === 'police' ? 'uniform' : role === 'office' ? (rand() < 0.5 ? 'shirt' : 'jacket') : role === 'elder' ? 'sweater' : pick<TopStyle>(['tshirt', 'tshirt', 'shirt', 'sweater', 'jacket'], rand);
+  const bottom: BottomStyle =
+    female && role !== 'police' ? pick<BottomStyle>(['skirt', 'dress', 'jeans', 'skirt'], rand) : role === 'student' ? 'jeans' : pick<BottomStyle>(['pants', 'jeans', 'pants'], rand);
+  // le chauffeur reste tête nue : la caméra cockpit est placée à hauteur de ses yeux
+  const hairStyle: HairStyle =
+    role === 'police'
+      ? 'policeCap'
+      : role === 'driver'
+        ? 'short'
+        : role === 'elder' && !female
+        ? 'satroka'
+        : female
+          ? pick<HairStyle>(['braids', 'bun', 'short', 'braids'], rand)
+          : pick<HairStyle>(['short', 'short', 'cap', role === 'market' ? 'satroka' : 'short'], rand);
+  const shoe: ShoeStyle = role === 'office' || role === 'police' ? 'city' : role === 'student' ? 'sneakers' : pick<ShoeStyle>(['sneakers', 'sandals', 'city', 'sandals'], rand);
+  const topHex = role === 'police' ? 0x2c3e66 : pick(TOP_COLORS, rand);
+  const bottomHex = bottom === 'jeans' ? 0x2f4b7c : bottom === 'skirt' || bottom === 'dress' ? pick(SKIRT_COLORS, rand) : role === 'police' ? 0x1e2533 : pick(PANTS_COLORS, rand);
+  const wearsLamba = !lite && role !== 'driver' && (role === 'elder' || (role === 'market' && rand() < 0.5) || rand() < 0.12);
+
+  const sMat = skinMat(skin);
+  const topMat = topStyle === 'shirt' && rand() < 0.45 ? plaidMat(topHex) : matPlain(topHex, 0.9);
+  const bottomMat = bottom === 'jeans' ? denimMat() : matPlain(bottomHex, 0.92);
+  const sleeveLong = topStyle !== 'tshirt';
+  const legsSkin = bottom === 'skirt' || bottom === 'dress';
+  const dressMat = bottom === 'dress' ? matPlain(bottomHex, 0.9) : topMat;
+
+  const group = new THREE.Group();
+  const body = new THREE.Group();
+  group.add(body);
+  if (!seated) body.scale.setScalar(0.93 + rand() * 0.12);
+  const torso = new THREE.Group();
+  body.add(torso);
+
+  const dy = seated ? -0.5 : 0;
+  const hipY = 0.9 + dy;
+  const waistY = 0.95 + dy;
+  const shoulderY = 1.4 + dy;
+  const neckY = 1.5 + dy;
+
+  // --- Bassin & buste ---
+  mesh(pelvisGeo(female), bottom === 'dress' ? dressMat : bottomMat, torso, [0, hipY, 0], true);
+  mesh(torsoGeo(female, topStyle === 'sweater' || topStyle === 'jacket'), bottom === 'dress' ? dressMat : topMat, torso, [0, waistY, 0], true);
+  mesh(cyl(0.048, 0.056, 0.12), sMat, torso, [0, neckY - 0.06, 0.005]);
+
+  if (topStyle === 'shirt' || topStyle === 'uniform') {
+    // col de chemise + patte de boutonnage
+    const collar = mesh(cyl(0.06, 0.075, 0.05, 10), topMat, torso, [0, neckY - 0.07, 0]);
+    collar.scale.set(1, 1, 0.85);
+    mesh(box(0.016, 0.42, 0.012), matPlain(0xe8e2d4, 0.8), torso, [0, waistY + 0.24, 0.108]);
+  } else if (topStyle === 'jacket') {
+    // veste ouverte sur un t-shirt
+    mesh(box(0.1, 0.4, 0.02), matPlain(0xe8e2d4, 0.85), torso, [0, waistY + 0.23, 0.098]);
+    for (const sx of [-1, 1]) {
+      const lapel = mesh(box(0.05, 0.16, 0.015), topMat, torso, [sx * 0.06, waistY + 0.4, 0.104]);
+      lapel.rotation.z = sx * 0.3;
+    }
+  } else if (topStyle === 'sweater') {
+    mesh(cyl(0.155, 0.15, 0.05, 14), matPlain(new THREE.Color(topHex).multiplyScalar(0.8).getHex(), 0.95), torso, [0, waistY + 0.02, 0]).scale.set(1, 1, 0.66);
+  }
+
+  if (bottom === 'skirt' || bottom === 'dress') {
+    const len = seated ? 0.22 : bottom === 'dress' ? 0.58 : 0.5;
+    const flare = seated ? 0.27 : 0.25;
+    const skirt = mesh(
+      sharedGeo(`skirt:${len}:${flare}`, () => {
+        const g = new THREE.CylinderGeometry(0.165, flare, len, 14, 1, true);
+        g.translate(0, -len / 2, 0);
+        return g;
+      }),
+      matPlain(bottomHex, 0.9, 0, { side: THREE.DoubleSide }),
+      torso,
+      [0, hipY + 0.08, 0],
+      true
+    );
+    skirt.scale.set(1, 1, 0.8);
+    if (seated) skirt.rotation.x = -1.2;
+  }
+
+  if (wearsLamba) {
+    // lamba drapé sur les épaules, un pan rejeté sur l'épaule gauche
+    const lm = lambaMat(pick(['#8a2f3c', '#2b4c7e', '#3a5f3a', '#6b4a2a'], rand));
+    const drape = mesh(
+      sharedGeo('lambaDrape', () => {
+        const g = new THREE.CylinderGeometry(0.2, 0.235, 0.34, 16, 1, true);
+        g.scale(1, 1, 0.72);
+        return g;
+      }),
+      lm,
+      torso,
+      [0, shoulderY - 0.13, 0],
+      true
+    );
+    drape.rotation.x = 0.05;
+    const flap = mesh(box(0.14, 0.4, 0.012), lm, torso, [0.11, shoulderY - 0.18, -0.12]);
+    flap.rotation.set(0.15, 0.4, -0.2);
+  }
+
+  // --- Accessoires du quotidien ---
+  if (!lite && !seated) {
+    if (role === 'student') {
+      const pack = mesh(box(0.27, 0.36, 0.13), matPlain(pick([0x1f2937, 0x7f1d1d, 0x14532d, 0x1e3a8a], rand), 0.85), torso, [0, waistY + 0.27, -0.16], true);
+      pack.rotation.x = -0.05;
+      mesh(box(0.2, 0.12, 0.05), matPlain(0x111827, 0.8), torso, [0, waistY + 0.16, -0.24]);
+      for (const sx of [-1, 1]) mesh(box(0.035, 0.4, 0.02), matPlain(0x111827, 0.8), torso, [sx * 0.1, waistY + 0.3, 0.1]);
+    } else if (female && role !== 'market' && rand() < 0.5) {
+      const bag = mesh(box(0.22, 0.17, 0.07), matPlain(pick([0x5b2b1a, 0x111111, 0x8a5a2b, 0x6d1f3a], rand), 0.6), torso, [0.2, hipY + 0.06, 0.02], true);
+      bag.rotation.z = 0.08;
+      mesh(box(0.02, 0.5, 0.012), matPlain(0x3a2a1c, 0.7), torso, [0.12, waistY + 0.32, 0.03]).rotation.z = 0.5;
+    }
+  }
+
+  // --- Tête ---
+  const head = new THREE.Group();
+  head.position.set(0, neckY, 0);
+  torso.add(head);
+  mesh(headSkinGeo(Math.floor(rand() * 3)), sMat, head, undefined, true);
+  mesh(hairGeo(hairStyle === 'cap' || hairStyle === 'satroka' ? 'short' : hairStyle), hairMat(hair), head);
+  if (hairStyle === 'cap' || hairStyle === 'policeCap') {
+    const capMat = matPlain(hairStyle === 'policeCap' ? 0x1e2a44 : pick(CAP_COLORS, rand), 0.85);
+    mesh(sharedGeo('capCrown', () => new THREE.SphereGeometry(0.11, 14, 8, 0, Math.PI * 2, 0, Math.PI * 0.5)), capMat, head, [0, 0.14, -0.005]).scale.set(0.98, 0.75, 1.05);
+    const visor = mesh(sharedGeo('capVisor', () => new THREE.CylinderGeometry(0.075, 0.075, 0.01, 12, 1, false, -Math.PI / 2, Math.PI)), hairStyle === 'policeCap' ? matPlain(0x0b0b0b, 0.3) : capMat, head, [0, 0.145, 0.07]);
+    visor.rotation.x = 0.12;
+    if (hairStyle === 'policeCap') mesh(box(0.05, 0.03, 0.01), matPlain(0xd4af37, 0.3, 0.8), head, [0, 0.19, 0.105]);
+  } else if (hairStyle === 'satroka') {
+    const sm = strawMat();
+    mesh(cyl(0.2, 0.215, 0.012, 20), sm, head, [0, 0.17, 0]);
+    mesh(cyl(0.095, 0.112, 0.1, 14), sm, head, [0, 0.225, 0]);
+    mesh(cyl(0.114, 0.114, 0.022, 14), matPlain(0x2a1d14, 0.8), head, [0, 0.19, 0]);
+  }
+  if (!lite && !seated && role === 'market' && female && rand() < 0.5) {
+    // sobika porté sur la tête
+    const sob = mesh(cyl(0.16, 0.12, 0.16, 14), strawMat(), head, [0, 0.31, 0], true);
+    sob.rotation.z = 0.04;
+    mesh(cyl(0.15, 0.15, 0.03, 14), matPlain(0xd84f2a, 0.8), head, [0, 0.4, 0]);
+  }
+
+  // --- Bras (épaule → coude → main) ---
+  const sleeveMat = topMat;
+  const createArm = (side: number) => {
+    const shoulder = new THREE.Group();
+    shoulder.position.set(side * 0.22, shoulderY, 0);
+    torso.add(shoulder);
+    mesh(sphere(0.056), bottom === 'dress' ? dressMat : sleeveMat, shoulder, [0, -0.01, 0]);
+    mesh(cyl(0.05, 0.042, 0.27, 8), sleeveMat, shoulder, [0, -0.135, 0], true);
+    const elbow = new THREE.Group();
+    elbow.position.set(0, -0.27, 0);
+    shoulder.add(elbow);
+    mesh(cyl(0.041, 0.033, 0.24, 8), sleeveLong ? sleeveMat : sMat, elbow, [0, -0.12, 0]);
+    const hand = mesh(handGeo(), sMat, elbow, [0, -0.235, 0]);
+    hand.rotation.y = side * 0.2;
+    return { shoulder, elbow };
+  };
+  const L = createArm(1);
+  const R = createArm(-1);
+
+  if (!lite && !seated && role === 'market' && female && rand() < 0.6) {
+    // sobika tenu à la main (panier tressé du marché)
+    const sob = mesh(cyl(0.13, 0.1, 0.15, 14), strawMat(), R.elbow, [0, -0.33, 0.04], true);
+    mesh(sharedGeo('sobHandle', () => new THREE.TorusGeometry(0.1, 0.008, 4, 12, Math.PI)), strawMat(), sob, [0, 0.075, 0]);
+  } else if (!lite && !seated && rand() < 0.12) {
+    // parapluie coloré
+    const umb = new THREE.Group();
+    umb.position.set(0, -0.24, 0.02);
+    R.elbow.add(umb);
+    mesh(cyl(0.008, 0.008, 0.85, 5), matPlain(0x222222, 0.5, 0.6), umb, [0, 0.4, 0]);
+    const canopy = mesh(sharedGeo('umbrella', () => new THREE.ConeGeometry(0.55, 0.22, 8, 1, true)), matPlain(pick([0xd62828, 0x1d4ed8, 0xf59e0b, 0x15803d, 0x7c3aed], rand), 0.7, 0, { side: THREE.DoubleSide }), umb, [0, 0.82, 0], true);
+    canopy.rotation.y = 0.3;
+  }
+
+  // --- Jambes (hanche → genou → pied) ---
+  const shoeHex = shoe === 'sneakers' ? pick([0xf5f5f5, 0x1f2937, 0xb91c1c, 0x2563eb], rand) : shoe === 'city' ? pick([0x1a1410, 0x3b2416], rand) : 0x3a2a1c;
+  const createLeg = (side: number) => {
+    const hip = new THREE.Group();
+    hip.position.set(side * (female ? 0.092 : 0.088), hipY, 0);
+    body.add(hip);
+    const knee = new THREE.Group();
+    knee.position.set(0, -0.43, 0);
+    hip.add(knee);
+    if (!lite) {
+      mesh(cyl(0.074, 0.054, 0.43, 8), legsSkin ? sMat : bottomMat, hip, [0, -0.215, 0], true);
+      mesh(cyl(0.053, 0.04, 0.4, 8), legsSkin ? sMat : bottomMat, knee, [0, -0.2, 0], true);
+      mesh(shoeGeo(shoe, shoeHex, skin), matVertexColor(0.7), knee, [0, -0.37, 0]);
+    }
+    return { hip, knee };
+  };
+  const LL = createLeg(1);
+  const RL = createLeg(-1);
+
+  const rig: ArticulatedPersonRig = {
+    group,
+    body,
+    torso,
+    head,
+    leftArm: L.shoulder,
+    rightArm: R.shoulder,
+    leftElbow: L.elbow,
+    rightElbow: R.elbow,
+    leftLeg: LL.hip,
+    rightLeg: RL.hip,
+    leftKnee: LL.knee,
+    rightKnee: RL.knee,
+    seated
+  };
+  resetPersonPose(rig);
+  return rig;
+}
+
+// --------------------------------------------------------------------------
+// Animations procédurales
+// --------------------------------------------------------------------------
+
+/** Cycle de marche complet : bras/jambes opposés, flexion des genoux, rebond du bassin. */
 export function animatePersonWalk(rig: ArticulatedPersonRig, phase: number, amplitude = 0.55) {
-  const swing = Math.sin(phase) * amplitude;
-  rig.leftLeg.rotation.x = swing;
-  rig.rightLeg.rotation.x = -swing;
-  rig.leftArm.rotation.x = -swing * 0.75;
-  rig.rightArm.rotation.x = swing * 0.75;
+  if (rig.seated) return;
+  const s = Math.sin(phase);
+  const c = Math.cos(phase);
+  rig.leftLeg.rotation.x = -s * amplitude;
+  rig.rightLeg.rotation.x = s * amplitude;
+  // le genou se plie pendant la phase de lever du pied
+  rig.leftKnee.rotation.x = 0.06 + Math.max(0, c) * amplitude * 1.55;
+  rig.rightKnee.rotation.x = 0.06 + Math.max(0, -c) * amplitude * 1.55;
+  rig.leftArm.rotation.set(s * amplitude * 0.75, 0, 0.06);
+  rig.rightArm.rotation.set(-s * amplitude * 0.75, 0, -0.06);
+  rig.leftElbow.rotation.x = -0.25 - Math.max(0, s) * amplitude * 0.6;
+  rig.rightElbow.rotation.x = -0.25 - Math.max(0, -s) * amplitude * 0.6;
+  rig.body.position.y = -0.035 + Math.abs(c) * 0.035;
+  rig.torso.rotation.set(0.04, s * amplitude * 0.14, 0);
+  rig.head.rotation.set(0.02, -s * amplitude * 0.08, 0);
+}
+
+/** Attente naturelle : transfert du poids, regard vers `lookYaw` (rad, repère local). */
+export function animatePersonIdle(rig: ArticulatedPersonRig, t: number, lookYaw = 0) {
+  if (rig.seated) return;
+  const sway = Math.sin(t * 0.9);
+  rig.body.position.set(sway * 0.025, -0.004 * Math.abs(sway), 0);
+  rig.torso.rotation.set(0.02, 0, -sway * 0.03);
+  rig.leftLeg.rotation.set(0, 0, 0.02 + Math.max(0, sway) * 0.05);
+  rig.rightLeg.rotation.set(0, 0, -0.02 + Math.min(0, sway) * 0.05);
+  rig.leftKnee.rotation.x = 0.04 + Math.max(0, -sway) * 0.12;
+  rig.rightKnee.rotation.x = 0.04 + Math.max(0, sway) * 0.12;
+  rig.leftArm.rotation.set(Math.sin(t * 0.7) * 0.04, 0, 0.08);
+  rig.rightArm.rotation.set(-Math.sin(t * 0.7) * 0.04, 0, -0.08);
+  rig.leftElbow.rotation.x = -0.18;
+  rig.rightElbow.rotation.x = -0.18;
+  rig.head.rotation.set(0.04 + Math.sin(t * 0.5) * 0.03, THREE.MathUtils.clamp(lookYaw, -1.1, 1.1), 0);
+}
+
+/** Geste de la main levée pour héler le taxibe qui approche. */
+export function animatePersonHail(rig: ArticulatedPersonRig, t: number, lookYaw = 0) {
+  animatePersonIdle(rig, t, lookYaw);
+  const wave = Math.sin(t * 7);
+  rig.rightArm.rotation.set(-0.45, 0, -2.45 + wave * 0.18);
+  rig.rightElbow.rotation.x = -0.55 + wave * 0.35;
+  rig.torso.rotation.z = 0.06;
+}
+
+/** Le receveur penché hors de la porte : main gauche sur la barre, grands gestes du bras droit. */
+export function animateReceveur(rig: ArticulatedPersonRig, t: number, calling: boolean) {
+  rig.leftArm.rotation.set(-0.2, 0, 2.6);
+  rig.leftElbow.rotation.x = -0.4;
+  rig.leftLeg.rotation.set(-0.12, 0, 0.12);
+  rig.rightLeg.rotation.set(0.05, 0, -0.05);
+  rig.leftKnee.rotation.x = 0.25;
+  rig.rightKnee.rotation.x = 0.1;
+  rig.body.position.set(0, 0, 0);
+  if (calling) {
+    const w = Math.sin(t * 6.5);
+    rig.rightArm.rotation.set(-0.9 + w * 0.6, 0, -1.3 - Math.abs(w) * 0.6);
+    rig.rightElbow.rotation.x = -0.3 - Math.max(0, w) * 0.9;
+    rig.torso.rotation.set(0.06, w * 0.12, -0.12);
+    rig.head.rotation.set(0, 0.35 + w * 0.2, 0);
+  } else {
+    rig.rightArm.rotation.set(-0.15 + Math.sin(t * 1.3) * 0.08, 0, -0.35);
+    rig.rightElbow.rotation.x = -0.5;
+    rig.torso.rotation.set(0.02, 0, -0.06);
+    rig.head.rotation.set(0, Math.sin(t * 0.6) * 0.4, 0);
+  }
 }
 
 export function resetPersonPose(rig: ArticulatedPersonRig) {
+  rig.body.position.set(0, 0, 0);
+  rig.torso.rotation.set(0, 0, 0);
   rig.head.rotation.set(0, 0, 0);
-  rig.leftLeg.rotation.set(0, 0, 0);
-  rig.rightLeg.rotation.set(0, 0, 0);
-  rig.leftArm.rotation.set(0, 0, 0);
-  rig.rightArm.rotation.set(0, 0, 0);
+  if (rig.seated) {
+    rig.leftLeg.rotation.set(-1.45, 0, 0.06);
+    rig.rightLeg.rotation.set(-1.45, 0, -0.06);
+    rig.leftKnee.rotation.x = 1.45;
+    rig.rightKnee.rotation.x = 1.45;
+    rig.leftArm.rotation.set(-0.3, 0, 0.05);
+    rig.rightArm.rotation.set(-0.3, 0, -0.05);
+    rig.leftElbow.rotation.x = -1.35;
+    rig.rightElbow.rotation.x = -1.35;
+  } else {
+    rig.leftLeg.rotation.set(0, 0, 0.02);
+    rig.rightLeg.rotation.set(0, 0, -0.02);
+    rig.leftKnee.rotation.x = 0.03;
+    rig.rightKnee.rotation.x = 0.03;
+    rig.leftArm.rotation.set(0, 0, 0.08);
+    rig.rightArm.rotation.set(0, 0, -0.08);
+    rig.leftElbow.rotation.x = -0.15;
+    rig.rightElbow.rotation.x = -0.15;
+  }
+}
+
+// --------------------------------------------------------------------------
+// Foules d'arrière-plan instanciées (marchés, trottoirs commerçants)
+// --------------------------------------------------------------------------
+
+/** Silhouette humaine statique à couleurs de sommets (jambes, buste, tête, bras) — 1 draw call par variante. */
+export function crowdGeometry(variant: number): THREE.BufferGeometry {
+  return sharedGeo(`crowd:${variant}`, () => {
+    const rand = mulberry32(variant * 131 + 7);
+    const skin = pick(SKIN_TONES, rand);
+    const top = pick(TOP_COLORS, rand);
+    const low = rand() < 0.4 ? pick(SKIRT_COLORS, rand) : pick(PANTS_COLORS, rand);
+    const female = rand() < 0.5;
+    const pb = new PartBuilder();
+    const step = (rand() - 0.5) * 0.5;
+    for (const sx of [-1, 1]) {
+      pb.add('c', new THREE.CylinderGeometry(0.07, 0.045, 0.86, 7), [sx * 0.09, 0.46, sx * step * 0.15], [sx * step, 0, 0], [1, 1, 1], { color: low });
+      pb.add('c', new THREE.BoxGeometry(0.1, 0.07, 0.24), [sx * 0.09, 0.035, 0.05 + sx * step * 0.3], [0, 0, 0], [1, 1, 1], { color: 0x1d1712 });
+      pb.add('c', new THREE.CylinderGeometry(0.048, 0.034, 0.56, 7), [sx * 0.22, 1.13, 0], [0, 0, sx * 0.08], [1, 1, 1], { color: top });
+      pb.add('c', new THREE.SphereGeometry(0.04, 6, 5), [sx * 0.245, 0.83, 0], [0, 0, 0], [0.7, 1.2, 0.9], { color: skin });
+    }
+    if (female) pb.add('c', new THREE.CylinderGeometry(0.16, 0.25, 0.55, 12, 1), [0, 0.7, 0], [0, 0, 0], [1, 1, 0.8], { color: low });
+    pb.add('c', torsoGeo(female, false).clone(), [0, 0.95, 0], [0, 0, 0], [1, 1, 1], { color: top });
+    pb.add('c', new THREE.CylinderGeometry(0.048, 0.056, 0.12, 7), [0, 1.44, 0], [0, 0, 0], [1, 1, 1], { color: skin });
+    pb.add('c', new THREE.SphereGeometry(0.1, 12, 10), [0, 1.61, 0], [0, 0, 0], [0.92, 1.1, 1.04], { color: skin });
+    pb.add('c', new THREE.SphereGeometry(0.106, 12, 8, 0, Math.PI * 2, 0, Math.PI * 0.5), [0, 1.62, -0.006], [-0.25, 0, 0], [0.95, 1.08, 1.06], { color: pick(HAIR_COLORS, rand) });
+    if (rand() < 0.3) pb.add('c', new THREE.CylinderGeometry(0.15, 0.11, 0.15, 10), [0, 1.82, 0], [0, 0, 0], [1, 1, 1], { color: 0xc9a25a });
+    return pb.build().get('c')!;
+  });
 }

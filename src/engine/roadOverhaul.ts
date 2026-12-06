@@ -2,7 +2,18 @@ import * as THREE from 'three';
 import type { TaxibeLine } from '../data/madagascarData';
 import type { RoadQuery } from './vehiclePhysics';
 import type { TanaSectors } from './tanaGeo';
-import { animatePersonWalk, createArticulatedPerson } from './malagasyCharacters';
+import { animatePersonWalk, createArticulatedPerson, PERSON_ANIM_RADIUS, type PersonRole } from './malagasyCharacters';
+import {
+    type Archetype,
+    BRICK_TINTS,
+    buildPowerLines,
+    instantiateArchetypes,
+    type Placement,
+    STUCCO_TINTS,
+    TRANO_COUNT,
+    tranoGasyArchetype
+} from './malagasyArchitecture';
+import { matAwning, matGranite, matPlain, matWood } from './pbrMaterials';
 
 const rnd = (n: number) => {
     const x = Math.sin(n * 127.1 + 311.7) * 43758.5453;
@@ -118,59 +129,6 @@ function canvasTex(w: number, h: number, draw: (c: CanvasRenderingContext2D) => 
     return t;
 }
 
-/** Normal map dérivée d'un canvas local (Sobel sur la luminance). */
-function canvasNormalTex(
-    source: HTMLCanvasElement,
-    rx = 1,
-    ry = 1,
-    strength = 1.2
-): THREE.CanvasTexture {
-    const w = source.width;
-    const h = source.height;
-    const src = source.getContext('2d')!.getImageData(0, 0, w, h).data;
-    const out = document.createElement('canvas');
-    out.width = w;
-    out.height = h;
-    const octx = out.getContext('2d')!;
-    const img = octx.createImageData(w, h);
-    const d = img.data;
-    const lum = (x: number, y: number) => {
-        const xi = ((x % w) + w) % w;
-        const yi = ((y % h) + h) % h;
-        const i = (yi * w + xi) * 4;
-        return (src[i] * 0.299 + src[i + 1] * 0.587 + src[i + 2] * 0.114) / 255;
-    };
-    for (let y = 0; y < h; y++) {
-        for (let x = 0; x < w; x++) {
-            const dx =
-                (lum(x + 1, y - 1) + 2 * lum(x + 1, y) + lum(x + 1, y + 1)) -
-                (lum(x - 1, y - 1) + 2 * lum(x - 1, y) + lum(x - 1, y + 1));
-            const dy =
-                (lum(x - 1, y + 1) + 2 * lum(x, y + 1) + lum(x + 1, y + 1)) -
-                (lum(x - 1, y - 1) + 2 * lum(x, y - 1) + lum(x + 1, y - 1));
-            let nx = -dx * strength;
-            let ny = -dy * strength;
-            const nz = 1;
-            const inv = 1 / Math.sqrt(nx * nx + ny * ny + 1);
-            nx *= inv;
-            ny *= inv;
-            const i = (y * w + x) * 4;
-            d[i] = Math.round((nx * 0.5 + 0.5) * 255);
-            d[i + 1] = Math.round((ny * 0.5 + 0.5) * 255);
-            d[i + 2] = Math.round((nz * inv * 0.5 + 0.5) * 255);
-            d[i + 3] = 255;
-        }
-    }
-    octx.putImageData(img, 0, 0);
-    const t = new THREE.CanvasTexture(out);
-    t.wrapS = t.wrapT = THREE.RepeatWrapping;
-    t.repeat.set(rx, ry);
-    t.colorSpace = THREE.NoColorSpace;
-    t.anisotropy = 16;
-    t.needsUpdate = true;
-    return t;
-}
-
 const SIGNS: [string, string][] = [
     ['HOTELY GASY', '#b91c1c'],
     ['MOFO GASY', '#d97706'],
@@ -214,17 +172,19 @@ export function buildRoadOverhaul(
     const nearStop = (z: number, r: number) => stopZs.some((s) => Math.abs(s - z) < r);
     const inTunnel = (z: number) => !!sectors && line.id === 'ligne-119' && z > sectors.tunnelStart - 30 && z < sectors.tunnelEnd + 30;
 
-    const ribbon = (za: number, zb: number, o1: number, o2: number, dy: number, mat: THREE.Material) => {
+    /** Bande le long de la route entre deux décalages ; `dy2` ≠ dy → face verticale (bordure). UV en mètres / tile. */
+    const ribbon = (za: number, zb: number, o1: number, o2: number, dy: number, mat: THREE.Material, tile = 3.5, dy2 = dy) => {
         const pos: number[] = [];
         const uv: number[] = [];
         const idx: number[] = [];
         const n = Math.max(1, Math.ceil((zb - za) / 4));
+        const w = Math.hypot(o2 - o1, dy2 - dy) / tile;
         for (let i = 0; i <= n; i++) {
             const z = za + ((zb - za) * i) / n;
             const a = at(z, o1, dy);
-            const b = at(z, o2, dy);
+            const b = at(z, o2, dy2);
             pos.push(a.x, a.y, a.z, b.x, b.y, b.z);
-            uv.push(0, z / 3.5, 1, z / 3.5);
+            uv.push(0, z / tile, w, z / tile);
             if (i < n) idx.push(i * 2, i * 2 + 1, i * 2 + 2, i * 2 + 1, i * 2 + 3, i * 2 + 2);
         }
         const geo = new THREE.BufferGeometry();
@@ -237,43 +197,19 @@ export function buildRoadOverhaul(
         g.add(m);
     };
 
-    // 1. Trottoirs dallés des deux côtés
-    const paveCanvas = document.createElement('canvas');
-    paveCanvas.width = 128;
-    paveCanvas.height = 128;
-    {
-        const c = paveCanvas.getContext('2d')!;
-        c.fillStyle = '#b9b1a4';
-        c.fillRect(0, 0, 128, 128);
-        c.strokeStyle = 'rgba(60,52,44,0.45)';
-        c.lineWidth = 2;
-        for (let i = 0; i <= 128; i += 32) {
-            c.strokeRect(i, 0, 1, 128);
-            c.strokeRect(0, i, 128, 1);
-        }
-        for (let i = 0; i < 260; i++) {
-            c.fillStyle = `rgba(${i % 2 ? '255,255,255' : '0,0,0'},0.05)`;
-            c.fillRect((i * 37) % 128, (i * 91) % 128, 3, 3);
-        }
-    }
-    const paveTex = new THREE.CanvasTexture(paveCanvas);
-    paveTex.wrapS = paveTex.wrapT = THREE.RepeatWrapping;
-    paveTex.colorSpace = THREE.SRGBColorSpace;
-    paveTex.anisotropy = 16;
-    paveTex.needsUpdate = true;
-    const paveNormal = canvasNormalTex(paveCanvas, 1, 1, 1.35);
-    const paveMat = new THREE.MeshStandardMaterial({
-        map: paveTex,
-        normalMap: paveNormal,
-        normalScale: new THREE.Vector2(0.8, 0.8),
-        roughness: 0.95,
-        side: THREE.DoubleSide
-    });
-    ribbon(-120, L + 320, 9.9, 6.2, 0.16, paveMat);
-    ribbon(-120, L + 320, -6.2, -9.9, 0.16, paveMat);
+    // 1. Trottoirs surélevés en pavés de granit (joints de latérite) + caniveaux + rive
+    const paveMat = matGranite();
+    const gutterMat = matPlain(0x2c2723, 0.55, 0, { polygonOffset: true, polygonOffsetFactor: -1 }); // béton humide
+    const edgeMat = matPlain(0x6e5e4e, 0.95, 0, { side: THREE.DoubleSide });
+    ribbon(-120, L + 320, 9.9, 7.2, 0.26, paveMat, 1.2);
+    ribbon(-120, L + 320, -7.2, -9.9, 0.26, paveMat, 1.2);
+    ribbon(-120, L + 320, 6.2, 5.72, 0.047, gutterMat);
+    ribbon(-120, L + 320, -5.72, -6.2, 0.047, gutterMat);
+    ribbon(-120, L + 320, 9.9, 9.9, 0.26, edgeMat, 1, -0.45);
+    ribbon(-120, L + 320, -9.9, -9.9, -0.45, edgeMat, 1, 0.26);
 
     // 2. Double ligne jaune continue dans les zones sinueuses
-    const yellow = new THREE.MeshBasicMaterial({ color: 0xf2b705, side: THREE.DoubleSide });
+    const yellow = matPlain(0xc9a03a, 0.9, 0, { transparent: true, opacity: 0.7, polygonOffset: true, polygonOffsetFactor: -2 });
     let runStart = -1;
     for (let z = 20; z <= L + 6; z += 6) {
         const on = z <= L && Math.abs(road.getRoadCurvature(z)) > 0.0018 && !nearStop(z, 30);
@@ -291,12 +227,13 @@ export function buildRoadOverhaul(
     const nPatch = Math.floor(L / 14);
     const patches = new THREE.InstancedMesh(
         new THREE.PlaneGeometry(1, 1),
-        new THREE.MeshBasicMaterial({ color: 0x131318, transparent: true, opacity: 0.3 }),
+        // rustines de bitume plus récent, plus sombre et plus lisse
+        matPlain(0x1d1c1e, 0.7, 0, { transparent: true, opacity: 0.55, polygonOffset: true, polygonOffsetFactor: -1 }),
         nPatch
     );
     const covers = new THREE.InstancedMesh(
         new THREE.CircleGeometry(0.45, 14),
-        new THREE.MeshBasicMaterial({ color: 0x4a4d55 }),
+        matPlain(0x3d3a37, 0.5, 0.7, { polygonOffset: true, polygonOffsetFactor: -2 }),
         Math.floor(L / 55)
     );
     const nearHole = (z: number, off: number, pad: number) => {
@@ -307,6 +244,8 @@ export function buildRoadOverhaul(
             return Math.hypot(hp.x - p.x, hp.z - p.z) < ph.radius * 1.35 + pad;
         });
     };
+    patches.receiveShadow = true;
+    covers.receiveShadow = true;
     for (let i = 0; i < nPatch; i++) {
         const z = 30 + i * 14 + rnd(i) * 10;
         const off = (rnd(i * 3) - 0.5) * 9;
@@ -324,38 +263,21 @@ export function buildRoadOverhaul(
     }
     g.add(patches, covers);
 
-    // 4. Poteaux électriques + câbles
-    const poleZ: number[] = [];
-    for (let z = 25; z < L + 40; z += 52) if (!inTunnel(z)) poleZ.push(z);
-    const poles = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.1, 0.15, 8.6, 6), new THREE.MeshStandardMaterial({ color: 0x6b5a48, roughness: 0.9 }), poleZ.length);
-    const cables: number[] = [];
+    // 4. Poteaux électriques béton + traverse bois, isolateurs, transfo, câbles affaissés (CatmullRom)
     const pts: THREE.Vector3[] = [];
-    poleZ.forEach((z, i) => {
-        const p = at(z, 10.3);
-        put(poles, i, new THREE.Vector3(p.x, p.y + 4.3, p.z), 0);
-        pts.push(p);
-    });
-    for (let i = 0; i < pts.length - 1; i++) {
-        [8.2, 7.7, 7.2].forEach((hh, w) => {
-            for (let s = 0; s < 6; s++) {
-                const t0 = s / 6;
-                const t1 = (s + 1) / 6;
-                const f = (t: number) => new THREE.Vector3().lerpVectors(pts[i], pts[i + 1], t).add(new THREE.Vector3(w * 0.25, hh - Math.sin(Math.PI * t) * 0.9, 0));
-                const a = f(t0);
-                const b = f(t1);
-                cables.push(a.x, a.y, a.z, b.x, b.y, b.z);
-            }
-        });
+    const poleYaws: number[] = [];
+    for (let z = 25; z < L + 40; z += 52) {
+        if (inTunnel(z)) continue;
+        pts.push(at(z, 10.3, 0.1));
+        poleYaws.push(yawAt(z));
     }
-    const cableGeo = new THREE.BufferGeometry();
-    cableGeo.setAttribute('position', new THREE.Float32BufferAttribute(cables, 3));
-    g.add(poles, new THREE.LineSegments(cableGeo, new THREE.LineBasicMaterial({ color: 0x1f2937 })));
+    buildPowerLines(g, pts, poleYaws);
 
     // 5. Guirlandes de drapeaux malgaches (blanc / rouge / vert)
     const flagZ: number[] = [];
     for (let z = 170; z < L - 60; z += 240) if (!nearStop(z, 45) && !inTunnel(z)) flagZ.push(z);
     const FL = 13;
-    const flags = new THREE.InstancedMesh(new THREE.PlaneGeometry(0.5, 0.62), new THREE.MeshBasicMaterial({ side: THREE.DoubleSide }), flagZ.length * FL);
+    const flags = new THREE.InstancedMesh(new THREE.PlaneGeometry(0.5, 0.62), new THREE.MeshStandardMaterial({ side: THREE.DoubleSide, roughness: 0.9 }), flagZ.length * FL);
     const fPoles = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.07, 0.1, 6.8, 6), new THREE.MeshStandardMaterial({ color: 0xe5e7eb }), flagZ.length * 2);
     const fc = [0xf8f8f2, 0xfc3d32, 0x007e3a];
     flagZ.forEach((z, i) => {
@@ -379,9 +301,15 @@ export function buildRoadOverhaul(
         if (nearStop(z, 22) || inTunnel(z)) continue;
         kiosks.push({ z, side: rnd(z * 2.3) < 0.5 ? -1 : 1, k: Math.floor(rnd(z * 4.1) * SIGNS.length) });
     }
-    const body = new THREE.InstancedMesh(new THREE.BoxGeometry(2.6, 2.4, 2.1), new THREE.MeshStandardMaterial({ roughness: 0.85 }), kiosks.length);
-    const awning = new THREE.InstancedMesh(new THREE.BoxGeometry(3, 0.12, 1.3), new THREE.MeshStandardMaterial({ roughness: 0.7 }), kiosks.length);
-    const pal = [0xe05a2b, 0xf4a236, 0x2563eb, 0x16a34a, 0xdc2626, 0xfacc15];
+    // kiosque en planches peintes (teinte par instance sur le grain du bois) + auvent rayé incliné
+    const body = new THREE.InstancedMesh(new THREE.BoxGeometry(2.6, 2.4, 2.1), matWood(), kiosks.length);
+    const awningGeo = new THREE.BoxGeometry(3, 0.06, 1.3);
+    awningGeo.rotateX(0.22);
+    const awning = new THREE.InstancedMesh(awningGeo, matAwning(), kiosks.length);
+    body.castShadow = true;
+    awning.castShadow = true;
+    // couleurs passées par le soleil (pas de saturation néon)
+    const pal = [0xd9a07a, 0xe8c27c, 0x8fb0c9, 0x9fc29a, 0xd98c7a, 0xeadca0];
     kiosks.forEach((ks, i) => {
         const yaw = yawAt(ks.z) + (ks.side > 0 ? -Math.PI / 2 : Math.PI / 2);
         const p = at(ks.z, ks.side * 11.2, 1.2);
@@ -407,7 +335,7 @@ export function buildRoadOverhaul(
             c.lineWidth = 4;
             c.strokeRect(4, 4, 248, 72);
         });
-        const im = new THREE.InstancedMesh(new THREE.PlaneGeometry(2.4, 0.75), new THREE.MeshBasicMaterial({ map: tex }), list.length);
+        const im = new THREE.InstancedMesh(new THREE.PlaneGeometry(2.4, 0.75), new THREE.MeshStandardMaterial({ map: tex, roughness: 0.85 }), list.length);
         list.forEach(({ ks }, j) => {
             const yaw = yawAt(ks.z) + (ks.side > 0 ? -Math.PI / 2 : Math.PI / 2);
             const fwd = new THREE.Vector3(Math.sin(yaw), 0, Math.cos(yaw));
@@ -443,56 +371,52 @@ export function buildRoadOverhaul(
             else if (r < 0.1 && Math.abs(off) > 40) trees.push({ z: z + r * 30, off: off + r * 20, r });
         });
     }
-    const wallTex = canvasTex(128, 128, (c) => {
-        c.fillStyle = '#f0e3d0';
-        c.fillRect(0, 0, 128, 128);
-        for (let row = 0; row < 2; row++)
-            for (let col = 0; col < 3; col++) {
-                c.fillStyle = '#4a3226';
-                c.fillRect(14 + col * 38, 16 + row * 60, 22, 30);
-                c.fillStyle = '#2e8b57';
-                c.fillRect(10 + col * 38, 16 + row * 60, 5, 30);
-            }
-    });
-    const wallC = [0xc2563a, 0xd98a52, 0xe8cfa8, 0xf1e8d8, 0xb8442a, 0xcf9a6a];
-    const roofC = [0x8c2f1c, 0x6b7280, 0xa85a1b, 0x7f1d1d, 0x34688f];
-    const walls = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial({ map: wallTex, roughness: 0.9 }), slots.length);
-    const roofGeo = new THREE.ConeGeometry(0.72, 1, 4);
-    roofGeo.rotateY(Math.PI / 4);
-    const roofs = new THREE.InstancedMesh(roofGeo, new THREE.MeshStandardMaterial({ roughness: 0.7, metalness: 0.15 }), slots.length);
-    slots.forEach((s, i) => {
-        const w = 5 + s.r * 4;
-        const dp = 5 + rnd(s.z + 9) * 3;
-        const hh = 3.2 + Math.floor(s.r * 3.4) * 2.6;
+    // Trano gasy des collines : archétypes LOD lointain instanciés par tronçons (façade tournée vers la route)
+    const hill = new Map<Archetype, Placement[]>();
+    slots.forEach((s) => {
+        const arch = tranoGasyArchetype(Math.floor(s.r * 97) % TRANO_COUNT, true);
         const p = terrainPoint(s.z, s.off);
-        const yaw = yawAt(s.z) + (rnd(s.off) - 0.5) * 0.6;
-        put(walls, i, new THREE.Vector3(p.x, p.y + hh / 2 - 0.4, p.z), yaw, w, hh, dp);
-        put(roofs, i, new THREE.Vector3(p.x, p.y + hh + 0.8, p.z), yaw, w * 0.98, 2.4, dp * 0.98);
-        walls.setColorAt(i, new THREE.Color(wallC[Math.floor(s.r * 91) % wallC.length]));
-        roofs.setColorAt(i, new THREE.Color(roofC[Math.floor(s.r * 53) % roofC.length]));
+        const list = hill.get(arch) ?? [];
+        hill.set(arch, list);
+        list.push({
+            x: p.x,
+            y: p.y - 0.4,
+            z: p.z,
+            yaw: yawAt(s.z) + (s.off > 0 ? -Math.PI / 2 : Math.PI / 2) + (rnd(s.off + s.z) - 0.5) * 0.5,
+            scale: 0.88 + rnd(s.z + 9) * 0.25,
+            tints: {
+                stucco: STUCCO_TINTS[Math.floor(s.r * 91) % STUCCO_TINTS.length],
+                brick: BRICK_TINTS[Math.floor(s.r * 53) % BRICK_TINTS.length]
+            }
+        });
     });
-    walls.castShadow = true;
-    const trunks = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.18, 0.3, 11, 5), new THREE.MeshStandardMaterial({ color: 0xcfc3b0 }), trees.length);
-    const crowns = new THREE.InstancedMesh(new THREE.IcosahedronGeometry(2.6, 0), new THREE.MeshStandardMaterial({ color: 0x4f7f58, roughness: 0.9 }), trees.length);
+    const hillChunks = instantiateArchetypes(
+        g,
+        [...hill].map(([arch, placements]) => ({ arch, placements })),
+        { chunk: 300, viewDistance: 560, shadows: false }
+    );
+    // eucalyptus : fût clair, houppier allongé
+    const trunks = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.18, 0.3, 11, 6), matPlain(0xcfc3b0, 0.85), trees.length);
+    const crowns = new THREE.InstancedMesh(new THREE.IcosahedronGeometry(2.6, 1), matPlain(0x56775a, 0.9), trees.length);
+    trunks.castShadow = true;
+    crowns.castShadow = true;
     trees.forEach((t, i) => {
         const p = terrainPoint(t.z, t.off);
         const sc = 0.8 + t.r * 4;
         put(trunks, i, new THREE.Vector3(p.x, p.y + 5.5 * sc, p.z), 0, sc, sc, sc);
         put(crowns, i, new THREE.Vector3(p.x, p.y + 11.5 * sc, p.z), 0, sc, sc * 1.7, sc);
     });
-    g.add(walls, roofs, trunks, crowns);
+    g.add(trunks, crowns);
 
-    // 8. Piétons + vendeurs sur les trottoirs (affichés seulement près du bus)
+    // 8. Piétons + vendeurs sur les trottoirs (articulations animées < PERSON_ANIM_RADIUS)
+    const roles: PersonRole[] = ['commuter', 'commuter', 'student', 'market', 'office', 'elder'];
     const peds = Array.from({ length: 72 }, (_, i) => {
         const isVendor = i % 5 === 0;
-        const rig = createArticulatedPerson(300 + i + (isVendor ? 400 : 0), false);
+        const rig = createArticulatedPerson({ seed: 300 + i + (isVendor ? 400 : 0), role: isVendor ? 'market' : roles[i % roles.length] });
         if (isVendor) {
             const basin = new THREE.Mesh(
                 new THREE.CylinderGeometry(0.28, 0.22, 0.15, 10),
-                new THREE.MeshStandardMaterial({
-                    color: [0x2563eb, 0xdc2626, 0x16a34a, 0xf59e0b][i % 4],
-                    roughness: 0.7
-                })
+                matPlain([0x4a6fb0, 0xb04a3a, 0x4a8a5a, 0xc9953a][i % 4], 0.7)
             );
             basin.position.y = 0.3;
             rig.head.add(basin);
@@ -509,16 +433,20 @@ export function buildRoadOverhaul(
 
     return {
         update(dt, playerZ) {
+            hillChunks.update(playerZ);
             for (const p of peds) {
                 p.z += p.v * dt;
                 if (p.z < 30 || p.z > L - 30) p.v = -p.v;
-                const vis = Math.abs(p.z - playerZ) < 150;
+                const dz = Math.abs(p.z - playerZ);
+                const vis = dz < 150;
                 p.rig.group.visible = vis;
                 if (!vis) continue;
-                p.ph += dt * 5.5;
-                const pos = at(p.z, p.off, 0.3);
+                const pos = at(p.z, p.off, 0.26);
                 p.rig.group.position.copy(pos);
                 p.rig.group.rotation.y = yawAt(p.z) + (p.v > 0 ? 0 : Math.PI);
+                if (dz > PERSON_ANIM_RADIUS) continue;
+                // cadence de pas proportionnelle à la vitesse de marche
+                p.ph += dt * 4.2 * Math.abs(p.v);
                 animatePersonWalk(p.rig, p.ph);
             }
         }

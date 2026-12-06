@@ -1,25 +1,100 @@
 import * as THREE from 'three';
 import { TaxibeLine } from '../data/madagascarData';
 import {
-  createAsphaltTexture,
-  createAsphaltNormalTexture,
   createPotholeDecal,
-  createBrickTexture,
-  createBrickNormalTexture,
   createLateriteTexture,
   createLateriteNormalTexture,
   createRicePaddyTexture,
-  createRoofTileTexture,
-  createRoofTileNormalTexture
 } from './proceduralTextures';
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import { RoadQuery } from './vehiclePhysics';
-import { ArticulatedPersonRig, createArticulatedPerson } from './malagasyCharacters';
+import { ArticulatedPersonRig, createArticulatedPerson, type PersonRole } from './malagasyCharacters';
 import type { TanaSectors } from './tanaGeo';
+import {
+  type Archetype,
+  AWNING_TINTS,
+  BRICK_TINTS,
+  commercialArchetype,
+  instantiateArchetypes,
+  type Placement,
+  STUCCO_TINTS,
+  tranoGasyArchetype
+} from './malagasyArchitecture';
+import {
+  glowTexture,
+  matBrick,
+  matGranite,
+  matIron,
+  matLamp,
+  matPlain,
+  matRoad,
+  matStone,
+  matStucco,
+  PartBuilder,
+  sharedGeo,
+  worldUV
+} from './pbrMaterials';
+import { makeTerrainSampler } from './roadOverhaul';
 
 /** Indices fournis par la trame de route réelle d'Antananarivo (tanaGeo) */
 export interface TanaWorldHints {
   sectors: TanaSectors;
   stopZ: Record<string, number>;
+}
+
+let lampSlotsCache: Map<string, THREE.BufferGeometry> | null = null;
+/** Lampadaire en fonte : socle, fût conique, bague, crosse courbe vers la chaussée (-X), lanterne. */
+function streetlampSlots() {
+  if (lampSlotsCache) return lampSlotsCache;
+  const pb = new PartBuilder();
+  pb.add('iron', new THREE.CylinderGeometry(0.2, 0.26, 0.7, 10), [0, 0.35, 0]);
+  pb.add('iron', new THREE.CylinderGeometry(0.07, 0.12, 6.0, 10), [0, 3.6, 0]);
+  pb.add('iron', new THREE.TorusGeometry(0.1, 0.035, 6, 10), [0, 1.2, 0], [Math.PI / 2, 0, 0]);
+  const arm = new THREE.CatmullRomCurve3([
+    new THREE.Vector3(0, 6.4, 0),
+    new THREE.Vector3(-0.25, 6.85, 0),
+    new THREE.Vector3(-0.9, 7.0, 0),
+    new THREE.Vector3(-1.45, 6.85, 0)
+  ]);
+  pb.add('iron', new THREE.TubeGeometry(arm, 10, 0.045, 6, false));
+  pb.add('iron', new THREE.ConeGeometry(0.34, 0.3, 10, 1, true), [-1.45, 6.72, 0]);
+  pb.add('lamp', new THREE.SphereGeometry(0.17, 10, 6, 0, Math.PI * 2, Math.PI / 2, Math.PI / 2), [-1.45, 6.62, 0]);
+  lampSlotsCache = pb.build();
+  return lampSlotsCache;
+}
+
+/**
+ * Fusionne les meshes statiques d'un groupe par (matériau × tronçon z) en coordonnées monde :
+ * des centaines d'objets → quelques draw calls, le frustum culling reste efficace par tronçon.
+ */
+function bakeStatic(root: THREE.Object3D, chunk: number): THREE.Group {
+  root.updateMatrixWorld(true);
+  const buckets = new Map<string, { mat: THREE.Material; geos: THREE.BufferGeometry[]; shadow: boolean }>();
+  const center = new THREE.Vector3();
+  root.traverse((o) => {
+    const m = o as THREE.Mesh;
+    if (!m.isMesh || Array.isArray(m.material)) return;
+    const g = (m.geometry.index ? m.geometry.toNonIndexed() : m.geometry.clone()).applyMatrix4(m.matrixWorld);
+    for (const name of Object.keys(g.attributes)) if (name !== 'position' && name !== 'normal' && name !== 'uv') g.deleteAttribute(name);
+    if (!g.getAttribute('normal')) g.computeVertexNormals();
+    if (!g.getAttribute('uv')) g.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(g.getAttribute('position').count * 2), 2));
+    g.computeBoundingBox();
+    g.boundingBox!.getCenter(center);
+    const key = `${m.material.uuid}:${Math.floor(center.z / chunk)}`;
+    const b = buckets.get(key) ?? { mat: m.material, geos: [], shadow: m.castShadow };
+    b.geos.push(g);
+    buckets.set(key, b);
+  });
+  const out = new THREE.Group();
+  buckets.forEach(({ mat, geos, shadow }) => {
+    const merged = mergeGeometries(geos, false);
+    if (!merged) return;
+    const mesh = new THREE.Mesh(merged, mat);
+    mesh.castShadow = shadow;
+    mesh.receiveShadow = true;
+    out.add(mesh);
+  });
+  return out;
 }
 
 function crossedBoundary(z: number, step: number, period: number): boolean {
@@ -225,16 +300,9 @@ function buildContinuousRoadAndTerrain(
   const curbW = 1.05;
 
   const isCobble = line.id === 'ligne-194';
-  const roadTex = createAsphaltTexture(line.roadHex, isCobble);
-  roadTex.repeat.set(1, 1);
-  const roadMat = new THREE.MeshStandardMaterial({
-    map: roadTex,
-    normalMap: createAsphaltNormalTexture(line.roadHex, isCobble),
-    normalScale: new THREE.Vector2(0.85, 0.85),
-    roughness: isCobble ? 0.85 : 0.82,
-    metalness: 0.05,
-    vertexColors: true
-  });
+  // bitume PBR (joints de goudron, fissures, poussière de latérite) + couleurs de sommets pour les creux de lavaka
+  const roadMat = matRoad(line.roadHex, isCobble).clone();
+  roadMat.vertexColors = true;
 
   // Grille fine de l'asphalte (25 verts en travers, 1 m en long) : assez
   // dense pour creuser de vrais bols de lavaka dans la chaussée, avec des
@@ -308,10 +376,12 @@ function buildContinuousRoadAndTerrain(
   // Dashed center line
   const dashCount = Math.floor(numSteps / 2);
   const dashMesh = new THREE.InstancedMesh(
-    new THREE.PlaneGeometry(0.2, stepZ * 0.88),
-    new THREE.MeshBasicMaterial({ color: 0xf4a236 }),
+    new THREE.PlaneGeometry(0.16, stepZ * 0.62),
+    // peinture délavée, mate (pas d'émissif)
+    matPlain(0xd9c08a, 0.92, 0, { transparent: true, opacity: 0.62, polygonOffset: true, polygonOffsetFactor: -2 }),
     dashCount
   );
+  dashMesh.receiveShadow = true;
   const dummy = new THREE.Object3D();
   for (let i = 0; i < dashCount; i++) {
     const z = zStart + i * 2 * stepZ + stepZ * 0.5;
@@ -345,9 +415,10 @@ function buildContinuousRoadAndTerrain(
   if (zebraCount > 0) {
     const zebraMesh = new THREE.InstancedMesh(
       zebraGeo,
-      new THREE.MeshBasicMaterial({ color: 0xf5f5f4, transparent: true, opacity: 0.72 }),
+      matPlain(0xe9e4d8, 0.9, 0, { transparent: true, opacity: 0.58, polygonOffset: true, polygonOffsetFactor: -2 }),
       zebraCount
     );
+    zebraMesh.receiveShadow = true;
     let zIdx = 0;
     for (const sz of stopZs) {
       const cwZ = sz + 11.5;
@@ -387,7 +458,7 @@ function buildContinuousRoadAndTerrain(
     if (planters.length > 0) {
       const curbBox = new THREE.InstancedMesh(
         new THREE.BoxGeometry(0.55, 0.24, 16),
-        new THREE.MeshStandardMaterial({ color: 0xe7dfd3, roughness: 0.85 }),
+        matStone(),
         planters.length
       );
       const shrubBox = new THREE.InstancedMesh(
@@ -437,45 +508,65 @@ function buildContinuousRoadAndTerrain(
       });
     }
     if (lampSpots.length > 0) {
-      const poleMesh = new THREE.InstancedMesh(
-        new THREE.CylinderGeometry(0.08, 0.13, 6.2, 6),
-        new THREE.MeshStandardMaterial({ color: 0x374151, metalness: 0.65, roughness: 0.45 }),
-        lampSpots.length
-      );
-      const lampHeadMesh = new THREE.InstancedMesh(
-        new THREE.BoxGeometry(1.1, 0.18, 0.32),
-        new THREE.MeshBasicMaterial({ color: isGolden ? 0xffd166 : 0xf1f5f9 }),
-        lampSpots.length
-      );
+      // Lampadaire en fonte : socle, fût conique, crosse courbe vers la chaussée, lanterne
+      const iron = streetlampSlots().get('iron')!;
+      const lamp = streetlampSlots().get('lamp')!;
+      const poleMesh = new THREE.InstancedMesh(iron, matIron(), lampSpots.length);
+      const lampHeadMesh = new THREE.InstancedMesh(lamp, matLamp(0xffcf8a, 3.2), lampSpots.length);
+      // flaques de lumière chaude au sol (Golden Hour) — billboard additif, pas de PointLight
+      const pool = isGolden
+        ? new THREE.InstancedMesh(
+            sharedGeo('lampPool', () => new THREE.PlaneGeometry(7, 7).rotateX(-Math.PI / 2)),
+            new THREE.MeshBasicMaterial({
+              map: glowTexture(),
+              color: 0xffa94d,
+              transparent: true,
+              opacity: 0.5,
+              blending: THREE.AdditiveBlending,
+              depthWrite: false
+            }),
+            lampSpots.length
+          )
+        : null;
       lampSpots.forEach((lp, i) => {
         dummy.rotation.order = 'YXZ';
-        dummy.rotation.set(0, lp.yaw, 0);
+        // la crosse (-X local) pointe vers la chaussée
+        dummy.rotation.set(0, lp.yaw + (lp.side > 0 ? 0 : Math.PI), 0);
         dummy.scale.set(1, 1, 1);
-        dummy.position.set(lp.x, lp.y + 3.1, lp.z);
+        dummy.position.set(lp.x, lp.y, lp.z);
         dummy.updateMatrix();
         poleMesh.setMatrixAt(i, dummy.matrix);
-        dummy.position.set(lp.x - lp.side * 0.45, lp.y + 6.15, lp.z);
-        dummy.updateMatrix();
         lampHeadMesh.setMatrixAt(i, dummy.matrix);
+        if (pool) {
+          dummy.rotation.set(0, 0, 0);
+          dummy.position.set(lp.x - lp.side * 1.7, lp.y + 0.12, lp.z);
+          dummy.updateMatrix();
+          pool.setMatrixAt(i, dummy.matrix);
+        }
       });
       poleMesh.instanceMatrix.needsUpdate = true;
       lampHeadMesh.instanceMatrix.needsUpdate = true;
+      poleMesh.castShadow = true;
       worldGroup.add(poleMesh, lampHeadMesh);
+      if (pool) {
+        pool.instanceMatrix.needsUpdate = true;
+        pool.renderOrder = 2;
+        worldGroup.add(pool);
+      }
     }
   }
 
-  // Curbs
-  const curbGeo = new THREE.BoxGeometry(curbW, 0.34, stepZ + 0.15);
-  const curbRed = new THREE.InstancedMesh(
-    curbGeo,
-    new THREE.MeshStandardMaterial({ color: 0x8d877d, roughness: 0.88 }),
-    numSteps
-  );
-  const curbWhite = new THREE.InstancedMesh(
-    curbGeo,
-    new THREE.MeshStandardMaterial({ color: 0xa39d92, roughness: 0.88 }),
-    numSteps
-  );
+  // Bordures en granit taillé (alternance granit rose / pierre grise de Tana)
+  const curbGeo = sharedGeo(`curb:${stepZ}`, () => {
+    const g = new THREE.BoxGeometry(curbW, 0.34, stepZ + 0.15, 1, 1, 3).toNonIndexed();
+    // léger chanfrein sur l'arête haute côté chaussée
+    const p = g.getAttribute('position');
+    for (let i = 0; i < p.count; i++) if (p.getY(i) > 0.1 && p.getX(i) < 0) p.setY(i, p.getY(i) - 0.04);
+    g.computeVertexNormals();
+    return worldUV(g, 1.2);
+  });
+  const curbRed = new THREE.InstancedMesh(curbGeo, matGranite(), numSteps);
+  const curbWhite = new THREE.InstancedMesh(curbGeo, matStone(), numSteps);
   let lr = 0;
   let lw = 0;
   for (let i = 0; i < numSteps; i++) {
@@ -609,216 +700,6 @@ function buildContinuousRoadAndTerrain(
 }
 
 /**
- * 3D Arched Analakely Colonial Arcade (legacy procedural fallback).
- */
-export function createAnalakelyArcade(
-  brickMat: THREE.MeshStandardMaterial,
-  roofMat: THREE.MeshStandardMaterial,
-  windowMat: THREE.Material,
-  seed: number
-): THREE.Group {
-  const arcade = new THREE.Group();
-  const w = 14.0;
-  const h = 8.6;
-  const d = 7.4;
-
-  const archShape = new THREE.Shape();
-  archShape.moveTo(-w / 2, 0);
-  archShape.lineTo(w / 2, 0);
-  archShape.lineTo(w / 2, h * 0.44);
-  archShape.lineTo(-w / 2, h * 0.44);
-  archShape.closePath();
-
-  [-4.2, 0, 4.2].forEach((ax) => {
-    const hole = new THREE.Path();
-    hole.moveTo(ax - 1.35, 0);
-    hole.lineTo(ax - 1.35, 2.2);
-    hole.absarc(ax, 2.2, 1.35, Math.PI, 0, true);
-    hole.lineTo(ax + 1.35, 0);
-    hole.closePath();
-    archShape.holes.push(hole);
-  });
-
-  const frontWallGeo = new THREE.ExtrudeGeometry(archShape, {
-    depth: 0.55,
-    bevelEnabled: false
-  });
-  const frontWall = new THREE.Mesh(frontWallGeo, brickMat);
-  frontWall.position.set(0, 0, d * 0.5 - 0.55);
-  frontWall.castShadow = true;
-  arcade.add(frontWall);
-
-  const innerShop = new THREE.Mesh(
-    new THREE.BoxGeometry(w - 0.3, h * 0.43, d * 0.72),
-    new THREE.MeshStandardMaterial({ color: 0x261c18, roughness: 0.9 })
-  );
-  innerShop.position.set(0, h * 0.215, -d * 0.12);
-  arcade.add(innerShop);
-
-  const upper = new THREE.Mesh(new THREE.BoxGeometry(w, h * 0.56, d), brickMat);
-  upper.position.set(0, h * 0.72, 0);
-  upper.castShadow = true;
-  upper.receiveShadow = true;
-  arcade.add(upper);
-
-  const cornice = new THREE.Mesh(
-    new THREE.BoxGeometry(w + 0.4, 0.28, d + 0.4),
-    new THREE.MeshStandardMaterial({ color: 0xfaf6f0, roughness: 0.7 })
-  );
-  cornice.position.set(0, h * 0.45, 0);
-  arcade.add(cornice);
-
-  const roof = new THREE.Mesh(new THREE.ConeGeometry(w * 0.74, 2.9, 4), roofMat);
-  roof.scale.set(1, 1, 0.62);
-  roof.position.y = h + 1.4;
-  roof.rotation.y = Math.PI / 4;
-  arcade.add(roof);
-
-  const frameMat = new THREE.MeshStandardMaterial({ color: 0xfaf6f0, roughness: 0.65 });
-  for (let wi = -2; wi <= 2; wi++) {
-    const wx = wi * 2.55;
-    const frame = new THREE.Mesh(new THREE.BoxGeometry(1.28, 1.65, 0.14), frameMat);
-    frame.position.set(wx, h * 0.72, d * 0.5 + 0.02);
-    arcade.add(frame);
-    const win = new THREE.Mesh(new THREE.PlaneGeometry(0.98, 1.38), windowMat);
-    win.position.set(wx, h * 0.72, d * 0.5 + 0.1);
-    arcade.add(win);
-  }
-
-  const parasolColors = [0xe05a2b, 0xf4a236, 0x2e8b57, 0x2563eb, 0xec4899];
-  for (let u = -1; u <= 1; u++) {
-    const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.04, 2.4, 6), frameMat);
-    pole.position.set(u * 3.8, 1.2, d * 0.68);
-    arcade.add(pole);
-    const canopy = new THREE.Mesh(
-      new THREE.ConeGeometry(1.48, 0.65, 8),
-      new THREE.MeshStandardMaterial({
-        color: parasolColors[(seed + u + 3) % parasolColors.length],
-        roughness: 0.7
-      })
-    );
-    canopy.position.set(u * 3.8, 2.35, d * 0.68);
-    canopy.castShadow = true;
-    arcade.add(canopy);
-  }
-
-  return arcade;
-}
-
-/**
- * Detailed 3D Trano Gasy house with stone plinth, recessed window frames, shutters & sculpted wooden varangue.
- */
-export function createTranoGasyHouse(
-  seed: number,
-  brickMats: THREE.MeshStandardMaterial[],
-  roofMat: THREE.MeshStandardMaterial,
-  woodMat: THREE.MeshStandardMaterial,
-  windowMat: THREE.Material
-): THREE.Group {
-  const house = new THREE.Group();
-  const w = 4.6 + (seed % 3) * 0.8;
-  const d = 5.4 + (seed % 2) * 1.1;
-  const h = 6.4 + (seed % 3) * 2.0;
-
-  const plinth = new THREE.Mesh(
-    new THREE.BoxGeometry(w + 0.4, 0.8, d + 0.4),
-    new THREE.MeshStandardMaterial({ color: 0x57534e, roughness: 0.92 })
-  );
-  plinth.position.y = 0.4;
-  house.add(plinth);
-
-  const body = new THREE.Mesh(
-    new THREE.BoxGeometry(w, h, d),
-    brickMats[seed % brickMats.length]
-  );
-  body.position.y = 0.8 + h * 0.5;
-  body.castShadow = true;
-  body.receiveShadow = true;
-  house.add(body);
-
-  const roof = new THREE.Mesh(new THREE.ConeGeometry(Math.max(w, d) * 0.82, 3.2, 4), roofMat);
-  roof.position.y = 0.8 + h + 1.55;
-  roof.rotation.y = Math.PI / 4;
-  roof.castShadow = true;
-  house.add(roof);
-
-  const varY = 0.8 + h * 0.52;
-  const balcony = new THREE.Mesh(new THREE.BoxGeometry(w + 0.9, 0.22, d + 0.9), woodMat);
-  balcony.position.y = varY;
-  house.add(balcony);
-
-  const topRail = new THREE.Mesh(new THREE.BoxGeometry(w + 0.85, 0.09, 0.1), woodMat);
-  topRail.position.set(0, varY + 0.65, (d + 0.8) * 0.5);
-  house.add(topRail);
-
-  for (let b = -3; b <= 3; b++) {
-    const baluster = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.58, 0.08), woodMat);
-    baluster.position.set((b / 3) * (w * 0.45), varY + 0.36, (d + 0.8) * 0.5);
-    house.add(baluster);
-  }
-
-  [-1, 1].forEach((px) => {
-    const pillar = new THREE.Mesh(new THREE.BoxGeometry(0.24, h + 0.2, 0.24), woodMat);
-    pillar.position.set(px * (w * 0.5 + 0.25), 0.8 + h * 0.5, d * 0.5 + 0.25);
-    house.add(pillar);
-  });
-
-  const shutterMat = new THREE.MeshStandardMaterial({ color: 0x2e8b57, roughness: 0.7 });
-  [0.3, 0.74].forEach((yf) => {
-    [-w * 0.24, w * 0.24].forEach((wx) => {
-      const frame = new THREE.Mesh(new THREE.BoxGeometry(0.86, 1.24, 0.1), woodMat);
-      frame.position.set(wx, 0.8 + h * yf, d * 0.5 + 0.02);
-      house.add(frame);
-      const win = new THREE.Mesh(new THREE.PlaneGeometry(0.68, 1.06), windowMat);
-      win.position.set(wx, 0.8 + h * yf, d * 0.5 + 0.08);
-      house.add(win);
-      [-0.48, 0.48].forEach((sx) => {
-        const sh = new THREE.Mesh(new THREE.BoxGeometry(0.2, 1.15, 0.08), shutterMat);
-        sh.position.set(wx + sx, 0.8 + h * yf, d * 0.5 + 0.05);
-        house.add(sh);
-      });
-    });
-  });
-
-  return house;
-}
-
-/**
- * 67Ha / Urban Multi-Story Concrete-and-Ochre Apartment Block ("Cité 67 Ha").
- */
-export function create67HaBlock(seed: number, windowMat: THREE.Material): THREE.Group {
-  const g = new THREE.Group();
-  const colors = [0xe7d8c3, 0xd9b89c, 0xcbd5e1, 0xe2c08d];
-  const wallMat = new THREE.MeshStandardMaterial({
-    color: colors[seed % colors.length],
-    roughness: 0.85
-  });
-  const trimMat = new THREE.MeshStandardMaterial({ color: 0xe05a2b, roughness: 0.7 });
-
-  const w = 12;
-  const h = 13 + (seed % 3) * 3;
-  const d = 8;
-  const body = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), wallMat);
-  body.position.y = h * 0.5;
-  body.castShadow = true;
-  body.receiveShadow = true;
-  g.add(body);
-
-  const floors = Math.floor(h / 3.2);
-  for (let f = 1; f < floors; f++) {
-    const band = new THREE.Mesh(new THREE.BoxGeometry(w + 0.6, 0.35, d + 0.6), trimMat);
-    band.position.y = f * 3.2;
-    g.add(band);
-    for (let wi = -2; wi <= 2; wi++) {
-      const win = new THREE.Mesh(new THREE.PlaneGeometry(1.1, 1.3), windowMat);
-      win.position.set(wi * 2.1, f * 3.2 + 1.3, d * 0.5 + 0.04);
-      g.add(win);
-    }
-  }
-  return g;
-}
-
-/**
  * Ambohijatovo Tunnel Portal & Interior Chamber (legacy procedural fallback).
  */
 function createAmbohijatovoTunnel(road: RoadQuery, zStart: number, zEnd: number): THREE.Group {
@@ -928,7 +809,7 @@ export function createMahamasinaStadium(): THREE.Group {
     g.add(mast);
     const head = new THREE.Mesh(
       new THREE.BoxGeometry(2.2, 3.2, 4.5),
-      new THREE.MeshBasicMaterial({ color: 0xfef9c3 })
+      matLamp(0xfff3d0, 2.4)
     );
     head.position.set(3.5, 28, fz);
     g.add(head);
@@ -941,8 +822,8 @@ export function createMahamasinaStadium(): THREE.Group {
  */
 export function createRovaPalace(): THREE.Group {
   const rova = new THREE.Group();
-  const stoneMat = new THREE.MeshStandardMaterial({ color: 0xc29b75, roughness: 0.85 });
-  const roofMat = new THREE.MeshStandardMaterial({ color: 0x451a12, roughness: 0.8 });
+  const stoneMat = matStone();
+  const roofMat = matPlain(0x3b2a26, 0.7, 0.1); // ardoise sombre du Rova
 
   const mainKeep = new THREE.Mesh(new THREE.BoxGeometry(22, 16, 16), stoneMat);
   mainKeep.position.y = 8;
@@ -976,12 +857,9 @@ export function createRovaPalace(): THREE.Group {
  */
 export function createJacarandaTree(seed: number): THREE.Group {
   const tree = new THREE.Group();
-  const trunkMat = new THREE.MeshStandardMaterial({ color: 0x4a3525, roughness: 0.92 });
+  const trunkMat = matPlain(0x4a3525, 0.92);
   const violetShades = [0x7c3aed, 0x8b5cf6, 0x9333ea, 0xa78bfa];
-  const blossomMat = new THREE.MeshStandardMaterial({
-    color: violetShades[seed % violetShades.length],
-    roughness: 0.72
-  });
+  const blossomMat = matPlain(violetShades[seed % violetShades.length], 0.72);
 
   const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.2, 0.42, 3.8, 8), trunkMat);
   trunk.position.y = 1.9;
@@ -1016,7 +894,7 @@ export function createJacarandaTree(seed: number): THREE.Group {
 
   const carpet = new THREE.Mesh(
     new THREE.CircleGeometry(2.8, 12),
-    new THREE.MeshBasicMaterial({ color: 0xa78bfa, transparent: true, opacity: 0.4 })
+    matPlain(0xa78bfa, 0.9, 0, { transparent: true, opacity: 0.45, depthWrite: false })
   );
   carpet.rotation.x = -Math.PI / 2;
   carpet.position.y = 0.08;
@@ -1027,8 +905,8 @@ export function createJacarandaTree(seed: number): THREE.Group {
 
 export function createRavinalaTree(): THREE.Group {
   const group = new THREE.Group();
-  const trunkMat = new THREE.MeshStandardMaterial({ color: 0x5c4433, roughness: 0.9 });
-  const leafMat = new THREE.MeshStandardMaterial({ color: 0x2e8b57, roughness: 0.65 });
+  const trunkMat = matPlain(0x5c4433, 0.9);
+  const leafMat = matPlain(0x2e7a4a, 0.7, 0, { side: THREE.DoubleSide });
 
   const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.2, 0.3, 4.0, 7), trunkMat);
   trunk.position.y = 2.0;
@@ -1054,7 +932,7 @@ export function createPineTree(seed: number): THREE.Group {
   const g = new THREE.Group();
   const trunk = new THREE.Mesh(
     new THREE.CylinderGeometry(0.16, 0.26, 3.2, 6),
-    new THREE.MeshStandardMaterial({ color: 0x452b1f, roughness: 0.9 })
+    matPlain(0x452b1f, 0.9)
   );
   trunk.position.y = 1.6;
   g.add(trunk);
@@ -1087,6 +965,8 @@ export function buildMalagasyWorld(
   potholes: PotholeVisual[];
   particles: ParticleSystem;
   clouds: THREE.Group;
+  /** masque les tronçons de bâti lointains (à appeler avec la position z du joueur) */
+  update: (playerZ: number) => void;
 } {
   const worldGroup = new THREE.Group();
   scene.add(worldGroup);
@@ -1129,115 +1009,74 @@ export function buildMalagasyWorld(
   const housesUntil = tana ? tana.sectors.housesUntil : 1650;
   const campusFrom = tana ? tana.sectors.campusFrom : 1650;
 
-  const brickMats = ['#b84a2c', '#9e331e', '#c85a32', '#a43c24', '#cd6b3b'].map(
-    (hex) =>
-      new THREE.MeshStandardMaterial({
-        map: createBrickTexture(hex),
-        normalMap: createBrickNormalTexture(hex),
-        normalScale: new THREE.Vector2(0.75, 0.75),
-        roughness: 0.88
-      })
-  );
-  const roofMat = new THREE.MeshStandardMaterial({
-    map: createRoofTileTexture(),
-    normalMap: createRoofTileNormalTexture(),
-    normalScale: new THREE.Vector2(0.8, 0.8),
-    roughness: 0.84
-  });
-  const whiteWoodMat = new THREE.MeshStandardMaterial({ color: 0xfaf6f0, roughness: 0.62 });
-  const windowGlowMat = new THREE.MeshBasicMaterial({
-    color: isGolden ? 0xffd166 : 0xbae6fd
-  });
+
+  const whiteWoodMat = matStucco('#f2ece0');
   const ricePaddyMat = new THREE.MeshStandardMaterial({
     map: createRicePaddyTexture(),
     roughness: 0.55,
     metalness: 0.1
   });
 
+  // Bâti des routes sans trame GPS : archétypes instanciés (trano gasy / commerces), façade vers la route
+  const legacyHouses = new Map<Archetype, Placement[]>();
+  const terrainPoint = makeTerrainSampler(line, road, tana?.sectors);
+  const addBuilding = (arch: Archetype, side: number, z: number, seed: number, extra = 0) => {
+    const off = side * (12.6 + arch.halfDepth + extra);
+    const p = terrainPoint(z, off);
+    const list = legacyHouses.get(arch) ?? [];
+    legacyHouses.set(arch, list);
+    list.push({
+      x: p.x,
+      y: Math.min(p.y, road.getRoadY(z) + 1.6) - 0.25,
+      z: p.z,
+      yaw: Math.atan2(road.getRoadSlopeX(z), 1) + (side > 0 ? -Math.PI / 2 : Math.PI / 2),
+      tints: {
+        stucco: STUCCO_TINTS[seed % STUCCO_TINTS.length],
+        brick: BRICK_TINTS[seed % BRICK_TINTS.length],
+        awning: AWNING_TINTS[seed % AWNING_TINTS.length]
+      }
+    });
+  };
+  // décor statique des routes sans trame GPS : fusionné par matériau et tronçon après construction
+  const legacyStatic = new THREE.Group();
+  const kilnGeo = sharedGeo('kiln', () => worldUV(new THREE.BoxGeometry(7.5, 4.2, 8.5).toNonIndexed(), 1.6));
+
   // --- DISTINCT BIOME SECTORS PER ROUTE (legacy fallback when !tana) ---
   if (!tana) {
     for (let z = 18; z < routeLength; z += 24) {
       const rX = road.getRoadX(z);
       const rY = road.getRoadY(z);
-      const yaw = Math.atan2(road.getRoadSlopeX(z), 1);
       const seed = Math.floor(z * 1.43);
 
       if (line.id === 'ligne-119') {
         if (z < avenueEnd) {
-          [-1, 1].forEach((side, sIdx) => {
-            if (crossedBoundary(z, 24, 76)) {
-              const arcade = createAnalakelyArcade(
-                brickMats[(seed + sIdx) % brickMats.length],
-                roofMat,
-                windowGlowMat,
-                seed + sIdx
-              );
-              arcade.position.set(rX + side * 14.5, rY, z);
-              arcade.rotation.y = yaw + (side > 0 ? -Math.PI / 2 : Math.PI / 2);
-              worldGroup.add(arcade);
-            }
-          });
+          if (crossedBoundary(z, 24, 76)) [-1, 1].forEach((side, sIdx) => addBuilding(commercialArchetype(seed + sIdx), side, z, seed + sIdx));
         } else if (z < lakeStart - 100) {
           if (z < tunnelStart - 20 || z > tunnelEnd + 20) {
             [-1, 1].forEach((side, sIdx) => {
-              if ((seed + sIdx) % 2 === 0) {
-                const h = createTranoGasyHouse(
-                  seed + sIdx,
-                  brickMats,
-                  roofMat,
-                  whiteWoodMat,
-                  windowGlowMat
-                );
-                h.position.set(rX + side * 15, rY + 2.5, z);
-                h.rotation.y = yaw + (side > 0 ? -Math.PI / 2 : Math.PI / 2);
-                worldGroup.add(h);
-              }
+              if ((seed + sIdx) % 2 === 0) addBuilding(tranoGasyArchetype(seed + sIdx), side, z, seed + sIdx);
             });
           }
         } else if (z >= blocksFrom) {
-          [-1, 1].forEach((side, sIdx) => {
-            if (crossedBoundary(z, 24, 56)) {
-              const block = create67HaBlock(seed + sIdx, windowGlowMat);
-              block.position.set(rX + side * 16.5, rY, z);
-              block.rotation.y = yaw + (side > 0 ? -Math.PI / 2 : Math.PI / 2);
-              worldGroup.add(block);
-            }
-          });
+          if (crossedBoundary(z, 24, 56)) [-1, 1].forEach((side, sIdx) => addBuilding(commercialArchetype(seed + sIdx + 1), side, z, seed + sIdx));
         }
       } else if (line.id === 'ligne-194') {
         if (z >= climbStart && z < housesUntil) {
           [-1, 1].forEach((side, sIdx) => {
-            if ((seed + sIdx) % 2 === 0) {
-              const house = createTranoGasyHouse(
-                seed + sIdx * 7,
-                brickMats,
-                roofMat,
-                whiteWoodMat,
-                windowGlowMat
-              );
-              house.position.set(rX + side * (12.5 + (seed % 5)), rY + (side > 0 ? 1.5 : 0), z);
-              house.rotation.y = yaw + (side > 0 ? -Math.PI / 2 : Math.PI / 2);
-              worldGroup.add(house);
-            }
+            if ((seed + sIdx) % 2 === 0) addBuilding(tranoGasyArchetype(seed + sIdx * 7), side, z, seed + sIdx, seed % 5);
           });
         } else if (z >= campusFrom) {
-          if (crossedBoundary(z, 24, 72)) {
-            const campus = create67HaBlock(seed + 2, windowGlowMat);
-            campus.scale.set(1.2, 0.75, 1.2);
-            campus.position.set(rX - 18, rY, z);
-            campus.rotation.y = yaw + Math.PI / 2;
-            worldGroup.add(campus);
-          }
+          if (crossedBoundary(z, 24, 72)) addBuilding(commercialArchetype(seed + 2), -1, z, seed, 2);
         }
       } else {
         // RN7 BIOMES
         if (z < 460 && (z < 180 || z > 340)) {
           if (crossedBoundary(z, 24, 48)) {
-            const kiln = new THREE.Mesh(
-              new THREE.BoxGeometry(7.5, 4.2, 8.5),
-              brickMats[seed % brickMats.length]
-            );
+            // four à briques artisanal en briques crues
+            const kiln = new THREE.Mesh(kilnGeo, matBrick());
             kiln.position.set(rX + 16, rY + 2.1, z);
+            kiln.castShadow = true;
+            kiln.receiveShadow = true;
             worldGroup.add(kiln);
           }
         } else if (z >= 480 && z < 1280) {
@@ -1249,37 +1088,12 @@ export function buildMalagasyWorld(
               );
               paddy.position.set(rX - 24 - step * 11, rY - 1.5 - step * 0.75, z);
               paddy.receiveShadow = true;
-              worldGroup.add(paddy);
+              legacyStatic.add(paddy);
             }
           }
-          if (crossedBoundary(z, 24, 96)) {
-            const house = createTranoGasyHouse(
-              seed,
-              brickMats,
-              roofMat,
-              whiteWoodMat,
-              windowGlowMat
-            );
-            house.scale.setScalar(0.85);
-            house.position.set(rX + 13.5, rY, z);
-            house.rotation.y = yaw - Math.PI / 2;
-            worldGroup.add(house);
-          }
+          if (crossedBoundary(z, 24, 96)) addBuilding(tranoGasyArchetype(seed), 1, z, seed);
         } else if (z >= 1850) {
-          if (crossedBoundary(z, 24, 48)) {
-            [-1, 1].forEach((side, sIdx) => {
-              const house = createTranoGasyHouse(
-                seed + sIdx,
-                brickMats,
-                roofMat,
-                whiteWoodMat,
-                windowGlowMat
-              );
-              house.position.set(rX + side * 14, rY, z);
-              house.rotation.y = yaw + (side > 0 ? -Math.PI / 2 : Math.PI / 2);
-              worldGroup.add(house);
-            });
-          }
+          if (crossedBoundary(z, 24, 48)) [-1, 1].forEach((side, sIdx) => addBuilding(tranoGasyArchetype(seed + sIdx), side, z, seed + sIdx));
         }
       }
 
@@ -1308,7 +1122,7 @@ export function buildMalagasyWorld(
         if (tj < 0.22) return;
         tree.position.set(rX + side * (8.4 + tj * 1.0), rY, z + 8 + (tj - 0.5) * 9);
         tree.scale.setScalar(0.8 + tj * 0.55);
-        worldGroup.add(tree);
+        legacyStatic.add(tree);
       });
 
       // RN7 Kilometer Posts
@@ -1323,10 +1137,17 @@ export function buildMalagasyWorld(
         cap.position.y = 0.82;
         kmPost.add(base, cap);
         kmPost.position.set(rX - 7.6, rY, z);
-        worldGroup.add(kmPost);
+        legacyStatic.add(kmPost);
       }
     }
   }
+
+  worldGroup.add(bakeStatic(legacyStatic, 240));
+
+  const houseChunks = instantiateArchetypes(
+    worldGroup,
+    [...legacyHouses].map(([arch, placements]) => ({ arch, placements }))
+  );
 
   // --- ICONIC ROUTE LANDMARKS (legacy fallback when !tana) ---
   if (line.id === 'ligne-119' && !tana) {
@@ -1415,6 +1236,10 @@ export function buildMalagasyWorld(
     cg.position.set(((c * 73) % 360) - 180, 95 + (c % 4) * 14, (c / cloudCount) * routeLength);
     clouds.add(cg);
   }
+  // un seul draw call pour tous les nuages (le groupe reste animé en bloc)
+  const cloudBaked = bakeStatic(clouds, 1e9);
+  clouds.clear();
+  clouds.add(...cloudBaked.children);
   scene.add(clouds);
 
   // --- BUS STOPS WITH ARTICULATED WAITING & ALIGHTING PASSENGERS ---
@@ -1448,7 +1273,7 @@ export function buildMalagasyWorld(
     returnZone.position.set(sX + 3.6, sY + 0.08, sZ);
     worldGroup.add(returnZone);
 
-    const returnPole = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.08, 3.3, 8), whiteWoodMat);
+    const returnPole = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.07, 3.3, 8), matIron());
     returnPole.position.set(sX + 7.6, sY + 1.65, sZ - 5.2);
     const returnSign = new THREE.Mesh(
       new THREE.BoxGeometry(1.3, 0.85, 0.14),
@@ -1462,7 +1287,7 @@ export function buildMalagasyWorld(
     shelter.position.set(sX - 7.8, sY, sZ);
     shelter.rotation.y = yaw;
 
-    const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.08, 3.3, 8), whiteWoodMat);
+    const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.07, 3.3, 8), matIron());
     pole.position.set(0.4, 1.65, 5.2);
     shelter.add(pole);
 
@@ -1481,7 +1306,7 @@ export function buildMalagasyWorld(
     shelter.add(shelterRoof);
 
     [-1.8, 1.8].forEach((pz) => {
-      const post = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.06, 2.5, 6), whiteWoodMat);
+      const post = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.06, 2.5, 8), matIron());
       post.position.set(-1.3, 1.25, pz);
       shelter.add(post);
     });
@@ -1490,8 +1315,18 @@ export function buildMalagasyWorld(
     // Waiting passengers
     const waitingRigs: ArticulatedPersonRig[] = [];
     const waitingHomePos: THREE.Vector3[] = [];
+    // profils selon le quartier : étudiants vers Ankatso, marchandes à Analakely / Petite Vitesse
+    const label = `${stop.id} ${stop.name}`;
+    const campus = /ankatso|univ|campus|ambohitsaina/i.test(label);
+    const market = /analakely|vitesse|march|isotry|anosibe|pochard|tsena/i.test(label);
+    const pickRole = (i: number): PersonRole => {
+      const r = (i * 37 + sIdx * 13) % 10;
+      if (campus) return r < 7 ? 'student' : 'commuter';
+      if (market) return r < 5 ? 'market' : r < 7 ? 'elder' : 'commuter';
+      return r < 2 ? 'office' : r < 3 ? 'elder' : r < 4 ? 'student' : r < 5 ? 'market' : 'commuter';
+    };
     for (let pIdx = 0; pIdx < stop.waitingCount; pIdx++) {
-      const rig = createArticulatedPerson(pIdx + sIdx * 11, false);
+      const rig = createArticulatedPerson({ seed: pIdx + sIdx * 11, role: pickRole(pIdx) });
       const home = new THREE.Vector3(
         sX - 7.1 - (pIdx % 2) * 0.68,
         sY + 0.14,
@@ -1507,7 +1342,7 @@ export function buildMalagasyWorld(
     // Alighting passenger rigs
     const alightingRigs: ArticulatedPersonRig[] = [];
     for (let aIdx = 0; aIdx < 6; aIdx++) {
-      const rig = createArticulatedPerson(aIdx + 20 + sIdx * 7, false);
+      const rig = createArticulatedPerson({ seed: aIdx + 20 + sIdx * 7, role: pickRole(aIdx + 5) });
       rig.group.visible = false;
       rig.group.rotation.y = -Math.PI / 2;
       worldGroup.add(rig.group);
@@ -1617,5 +1452,5 @@ export function buildMalagasyWorld(
     }
   };
 
-  return { stopVisuals, potholes, particles, clouds };
+  return { stopVisuals, potholes, particles, clouds, update: houseChunks.update };
 }
