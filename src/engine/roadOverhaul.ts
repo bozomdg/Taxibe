@@ -124,7 +124,7 @@ function canvasTex(w: number, h: number, draw: (c: CanvasRenderingContext2D) => 
     t.wrapS = t.wrapT = THREE.RepeatWrapping;
     t.repeat.set(rx, ry);
     t.colorSpace = THREE.SRGBColorSpace;
-    t.anisotropy = 16;
+    t.anisotropy = 4;
     t.needsUpdate = true;
     return t;
 }

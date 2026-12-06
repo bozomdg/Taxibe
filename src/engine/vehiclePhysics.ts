@@ -67,6 +67,10 @@ export interface VehiclePhysicsState {
   delayedSteerInput: number;
   delayedThrottle: number;
   delayedBrake: number;
+  /** Maintien du frein à l'arrêt avant passage auto en marche arrière */
+  assistReverseHold: number;
+  /** Vrai si le freinage en cours a commencé pendant un trajet en marche avant */
+  assistBrakedFromMove: boolean;
 }
 
 export interface PhysicsInputs {
@@ -235,7 +239,9 @@ export function createInitialPhysicsState(startZ = 40, startLane = -2.6): Vehicl
     wheelHitMs: [-1e9, -1e9, -1e9, -1e9],
     delayedSteerInput: 0,
     delayedThrottle: 0,
-    delayedBrake: 0
+    delayedBrake: 0,
+    assistReverseHold: 0,
+    assistBrakedFromMove: false
   };
 }
 
@@ -475,12 +481,33 @@ export function stepVehiclePhysics(
     );
     const wheelOmega = state.vForward / wheelRadius;
 
+    if (!assist || brakeAmount <= 0.08) {
+      state.assistReverseHold = 0;
+      state.assistBrakedFromMove = false;
+    } else if (state.vForward > 0.45) {
+      state.assistReverseHold = 0;
+      state.assistBrakedFromMove = true;
+    } else if (Math.abs(state.vForward) <= 0.45) {
+      state.assistReverseHold += subDt;
+    }
+
+    const wantForwardInAssist = assist && throttleAmount > 0.06 && brakeAmount <= 0.05;
+    const assistForwardBrake = wantForwardInAssist && state.vForward < -0.55;
+    const reverseHoldThreshold = state.assistBrakedFromMove ? 0.52 : 0.08;
+    const readyForAutoReverse =
+      assist &&
+      !wantForwardInAssist &&
+      brakeAmount > 0.15 &&
+      state.vForward <= 0.45 &&
+      (drive.gearIndex === -1 || state.assistReverseHold >= reverseHoldThreshold);
+
     // En automatique, S sert de frein en marche avant puis de commande de
-    // recul dès que le véhicule est arrêté ou déjà en marche arrière.
+    // recul après un court maintien à l'arrêt (ou si déjà en marche arrière).
     const autoReverseDemand =
       assist &&
+      !wantForwardInAssist &&
       brakeAmount > 0.03 &&
-      (drive.gearIndex === -1 || Math.abs(state.vForward) <= 0.45);
+      ((drive.gearIndex === -1 && state.vForward <= 0.45) || readyForAutoReverse);
 
     let clutchPedal = THREE.MathUtils.clamp(inputs.clutch ?? (assist ? 1 : 0), 0, 1);
     let chokeAmount = THREE.MathUtils.clamp(inputs.choke ?? 0, 0, 1);
@@ -497,7 +524,9 @@ export function stepVehiclePhysics(
       // ce qui évite à la fois le calage et le blocage « débrayé à l'arrêt »
       // (où la voiture ne pouvait jamais s'élancer).
       let targetClutch = 1; // 1 = débrayé, 0 = embrayé
-      if (drive.gearIndex !== 0 && drive.engineState === 'running') {
+      if (assistForwardBrake) {
+        targetClutch = 1;
+      } else if (drive.gearIndex !== 0 && drive.engineState === 'running') {
         if (Math.abs(state.vForward) > 1.0) {
           targetClutch = 0; // lancé : embrayage complet
         } else if (throttleAmount > 0.06 || autoReverseDemand) {
@@ -540,6 +569,21 @@ export function stepVehiclePhysics(
         chokeAmount = drive.coolantTemp < 55 ? 1 : 0;
       }
 
+      // En automatique, Z (accélérateur) doit toujours sortir de la marche arrière.
+      if (wantForwardInAssist) {
+        if (drive.gearIndex === -1) {
+          drive.clutchPedal = 1;
+          clutchPedal = 1;
+          if (state.vForward >= -0.55) {
+            drive.gearIndex = 1;
+          }
+        } else if (drive.gearIndex === 0 && state.vForward >= -0.55) {
+          drive.clutchPedal = 1;
+          clutchPedal = 1;
+          drive.gearIndex = 1;
+        }
+      }
+
       // Passages automatiques, comme l'ancienne boîte 5 rapports.
       if (drive.gearIndex === 0 && throttleAmount > 0.08 && state.vForward >= -0.2) {
         // Départ : la première s'enclenche toute seule.
@@ -559,7 +603,7 @@ export function stepVehiclePhysics(
         }
       }
 
-      // Marche arrière : frein maintenu à l'arrêt, exactement comme avant.
+      // Marche arrière : touche R à l'arrêt, ou maintien de S après arrêt complet.
       const reversePressed = Boolean(inputs.shiftDown) && !state.shiftDownHeld;
       if (
         reversePressed &&
@@ -570,18 +614,15 @@ export function stepVehiclePhysics(
         clutchPedal = 1;
         drive.gearIndex = -1;
       } else if (
-        brakeAmount > 0.45 &&
-        // Véhicule (quasi) arrêté seulement : si on recule en côte, S doit
-        // d'abord FREINER, pas enclencher la marche arrière en roulant.
+        readyForAutoReverse &&
         Math.abs(state.vForward) <= 0.45 &&
         drive.gearIndex !== -1
       ) {
+        drive.clutchPedal = 1;
+        clutchPedal = 1;
         drive.gearIndex = -1;
       } else if (
         drive.gearIndex === -1 &&
-        // Une fois la marche arrière sélectionnée, l'accélérateur doit pouvoir
-        // produire le recul. Ne repasse en première qu'après un vrai mouvement
-        // vers l'avant, sinon la marche arrière sautait dès qu'on accélérait.
         state.vForward > 0.6
       ) {
         drive.gearIndex = 1;
@@ -608,9 +649,15 @@ export function stepVehiclePhysics(
     state.shiftDownHeld = Boolean(inputs.shiftDown);
 
     const drivetrainThrottle =
-      assist && drive.gearIndex === -1 && brakeAmount > 0.03
+      assist &&
+      drive.gearIndex === -1 &&
+      brakeAmount > 0.03 &&
+      state.vForward <= 0.45 &&
+      !wantForwardInAssist
         ? Math.max(throttleAmount, brakeAmount)
-        : throttleAmount;
+        : assistForwardBrake
+          ? 0
+          : throttleAmount;
 
     // Adhérence du train arrière (propulsion) : transfert de charge + revêtement.
     // Accélérer charge l'arrière (+), freiner le décharge (−).
@@ -646,10 +693,16 @@ export function stepVehiclePhysics(
     // Freinage : plafonné par la capacité des freins ET par l'adhérence (m·g·μ).
     // En assisté, marche arrière enclenchée = S est la commande de recul, pas un frein.
     const gripLimitN = totalMass * 9.81 * surfaceGrip * 0.97;
-    const assistReverseDrive = assist && state.isReversing;
+    const assistReverseDrive =
+      assist &&
+      state.isReversing &&
+      brakeAmount > 0.03 &&
+      state.vForward <= 0.45 &&
+      !wantForwardInAssist;
     let brakeCapN = 0;
-    if (brakeAmount > 0.03 && !assistReverseDrive) {
-      brakeCapN = Math.min(D.brakeCapacityN * brakeAmount, gripLimitN);
+    if ((brakeAmount > 0.03 && !assistReverseDrive) || assistForwardBrake) {
+      const cmd = assistForwardBrake ? throttleAmount : brakeAmount;
+      brakeCapN = Math.min(D.brakeCapacityN * cmd, gripLimitN);
     }
     if (inputs.handbrake) {
       // Le frein à main n'agit que sur l'essieu arrière

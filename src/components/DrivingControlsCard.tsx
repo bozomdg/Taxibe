@@ -34,6 +34,8 @@ const KEYS: { key: string; label: string }[] = [
       'Vue chauffeur : clique la clé (démarreur), la tirette de starter, le levier de vitesses (clic droit = rétrograder) ou le frein à main'
   },
   { key: 'H', label: 'Klaxon' },
+  { key: 'L', label: 'Phares (Éteints → Croisement → Pleins phares)' },
+  { key: 'K', label: 'Essuie-glaces (Arrêt → Lent → Rapide)' },
   { key: 'P', label: 'Basculer conduite manuelle / conduite assistée' },
   { key: '1 / 2 / 3', label: 'Bière · Toka gasy · Cigarette (vue chauffeur)' }
 ];

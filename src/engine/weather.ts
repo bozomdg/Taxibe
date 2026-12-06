@@ -99,6 +99,8 @@ const RAIN_VERT = /* glsl */ `
   uniform float uNear;
   uniform vec3 uCam;
   uniform vec3 uBox;
+  uniform vec4 uTunnelMeta;
+  uniform vec4 uTunnelPts[6];
   attribute float aEnd;
   attribute float aSeed;
   varying float vAlpha;
@@ -108,10 +110,35 @@ const RAIN_VERT = /* glsl */ `
     vec3 rel = mod(p - uCam + 0.5 * uBox, uBox) - 0.5 * uBox;
     vec3 dir = normalize(uVel * speedVar);
     vec3 world = uCam + rel - dir * uLen * aEnd;
+    vec3 midWorld = uCam + rel - dir * (uLen * 0.5);
+    float shelter = 0.0;
+    if (uTunnelMeta.w > 0.5 && midWorld.z >= uTunnelMeta.x - 0.8 && midWorld.z <= uTunnelMeta.y + 0.8) {
+      float span = max(1.0, uTunnelMeta.y - uTunnelMeta.x);
+      float tNorm = clamp((midWorld.z - uTunnelMeta.x) / span, 0.0, 1.0) * 5.0;
+      float idxF = floor(tNorm);
+      float frac = tNorm - idxF;
+      vec4 pA = uTunnelPts[0];
+      vec4 pB = uTunnelPts[1];
+      for (int i = 0; i < 5; i++) {
+        if (abs(idxF - float(i)) < 0.5) {
+          pA = uTunnelPts[i];
+          pB = uTunnelPts[i + 1];
+        }
+      }
+      if (idxF >= 4.5) {
+        pA = uTunnelPts[4];
+        pB = uTunnelPts[5];
+        frac = 1.0;
+      }
+      vec4 center = mix(pA, pB, frac);
+      if (abs(midWorld.x - center.x) < center.w && midWorld.y < center.y + uTunnelMeta.z) {
+        shelter = 1.0;
+      }
+    }
     float edge = 1.0 - smoothstep(0.62, 1.0, max(abs(rel.x) / (0.5 * uBox.x), abs(rel.z) / (0.5 * uBox.z)));
     float vis = step(aSeed, uIntensity);
     float near = smoothstep(uNear * 0.65, uNear, length(rel));
-    vAlpha = uAlpha * edge * vis * near * mix(1.0, 0.25, aEnd);
+    vAlpha = uAlpha * edge * vis * near * (1.0 - shelter) * mix(1.0, 0.25, aEnd);
     gl_Position = projectionMatrix * viewMatrix * vec4(world, 1.0);
   }
 `;
@@ -155,7 +182,7 @@ export class WeatherSystem {
 
   private rain: THREE.LineSegments;
   private rainMat: THREE.ShaderMaterial;
-  private rainBox = new THREE.Vector3(36, 24, 36);
+  private rainBox = new THREE.Vector3(28, 20, 28);
   private rainOffset = new THREE.Vector3();
   private windBias = new THREE.Vector2();
 
@@ -245,6 +272,17 @@ export class WeatherSystem {
         uNear: { value: opts.nearFade ?? 2.4 },
         uCam: { value: new THREE.Vector3() },
         uBox: { value: box },
+        uTunnelMeta: { value: new THREE.Vector4(0, 0, 14.5, 0) },
+        uTunnelPts: {
+          value: [
+            new THREE.Vector4(),
+            new THREE.Vector4(),
+            new THREE.Vector4(),
+            new THREE.Vector4(),
+            new THREE.Vector4(),
+            new THREE.Vector4()
+          ]
+        },
         uColor: { value: new THREE.Color(0.84, 0.89, 0.95) }
       },
       vertexShader: RAIN_VERT,
@@ -276,6 +314,29 @@ export class WeatherSystem {
   /** Inclinaison apparente de la pluie due au déplacement du véhicule (monde). */
   setWindBias(vx: number, vz: number): void {
     this.windBias.set(vx, vz);
+  }
+
+  /** Exclut la pluie 3D à l'intérieur d'un tunnel couvert le long de la route. */
+  setTunnelBounds(
+    zStart: number,
+    zEnd: number,
+    sampleRoad: (z: number) => { x: number; y: number; slopeX: number },
+    halfWidthBase = 9.0,
+    roofHeight = 14.5
+  ): void {
+    const meta = this.rainMat.uniforms.uTunnelMeta.value as THREE.Vector4;
+    if (zEnd <= zStart) {
+      meta.set(0, 0, roofHeight, 0);
+      return;
+    }
+    const pts = this.rainMat.uniforms.uTunnelPts.value as THREE.Vector4[];
+    for (let i = 0; i < 6; i++) {
+      const z = zStart + ((zEnd - zStart) * i) / 5;
+      const r = sampleRoad(z);
+      const cosYaw = Math.max(0.4, Math.cos(Math.atan2(r.slopeX, 1)));
+      pts[i].set(r.x, r.y, z, halfWidthBase / cosYaw);
+    }
+    meta.set(zStart, zEnd, roofHeight, 1);
   }
 
   /** Change la météo avec une transition progressive (secondes). */

@@ -51,7 +51,7 @@ function toTexture(cv: HTMLCanvasElement, srgb: boolean): THREE.CanvasTexture {
   const t = new THREE.CanvasTexture(cv);
   t.wrapS = t.wrapT = THREE.RepeatWrapping;
   t.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
-  t.anisotropy = 8;
+  t.anisotropy = 4;
   t.needsUpdate = true;
   return t;
 }

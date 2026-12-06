@@ -117,10 +117,9 @@ const WS_RAIN_FRAG = /* glsl */ `
     }
 
     vec3 l1 = rainLayer(vUv, 13.0, 1.0, 1.3);
-    vec3 l2 = rainLayer(vUv, 24.0, 0.65, 7.9);
-    vec3 l3 = rainLayer(vUv, 42.0, 0.22, 19.4);
+    vec3 l2 = rainLayer(vUv, 25.0, 0.52, 7.9);
 
-    float drops = max(l1.x, max(l2.x * 0.85, l3.x * 0.65));
+    float drops = max(l1.x, l2.x * 0.85);
     float trails = max(l1.y, l2.y * 0.6);
 
     float wetGlass = smoothstep(0.04, 0.55, wipeFactor);
@@ -147,7 +146,8 @@ export interface WindshieldRainSystem {
     speedMs: number,
     wiperAngle0: number,
     wiperAngle1: number,
-    skyColor: THREE.Color
+    skyColor: THREE.Color,
+    sheltered?: boolean
   ) => void;
   dispose: () => void;
 }
@@ -196,6 +196,7 @@ export function createWindshieldRain(
   let prevA0 = 0;
   let prevA1 = 0;
   let time = 0;
+  let effectiveRain = 0;
 
   const clearSweep = (rowOffset: number, fromAng: number, toAng: number) => {
     const aMin = Math.max(0, Math.min(fromAng, toAng) - 0.04);
@@ -213,9 +214,18 @@ export function createWindshieldRain(
     speedMs: number,
     wiperAngle0: number,
     wiperAngle1: number,
-    skyColor: THREE.Color
+    skyColor: THREE.Color,
+    sheltered = false
   ) => {
-    mesh.visible = rainIntensity > 0.02;
+    const targetRain = sheltered ? 0 : rainIntensity;
+    if (sheltered) {
+      effectiveRain = Math.max(0, Math.min(effectiveRain, rainIntensity) - dt * 0.28);
+    } else {
+      const rate = targetRain > effectiveRain ? 3.5 : 1.5;
+      effectiveRain = THREE.MathUtils.lerp(effectiveRain, targetRain, Math.min(1, dt * rate));
+    }
+
+    mesh.visible = effectiveRain > 0.02;
     if (!mesh.visible) {
       wipeData.fill(255);
       prevA0 = wiperAngle0;
@@ -223,26 +233,32 @@ export function createWindshieldRain(
       return;
     }
 
-    time += dt;
-    const accum = Math.max(1, Math.round(rainIntensity * dt * 65));
-    for (let i = 0; i < wipeData.length; i++) {
-      const next = wipeData[i] + accum;
-      wipeData[i] = next > 255 ? 255 : next;
+    let wipeDirty = false;
+    time += dt * (sheltered ? 0.25 : 1);
+    if (!sheltered && rainIntensity > 0.02) {
+      const accum = Math.max(1, Math.round(rainIntensity * dt * 65));
+      for (let i = 0; i < wipeData.length; i++) {
+        const next = wipeData[i] + accum;
+        wipeData[i] = next > 255 ? 255 : next;
+      }
+      wipeDirty = true;
     }
 
     // Essuyage synchronisé avec les 2 balais physiques
     if (Math.abs(wiperAngle0 - prevA0) > 0.002) {
       clearSweep(0, prevA0, wiperAngle0);
+      wipeDirty = true;
     }
     if (Math.abs(wiperAngle1 - prevA1) > 0.002) {
       clearSweep(WIPE_BINS, prevA1, wiperAngle1);
+      wipeDirty = true;
     }
     prevA0 = wiperAngle0;
     prevA1 = wiperAngle1;
-    wipeTex.needsUpdate = true;
+    if (wipeDirty) wipeTex.needsUpdate = true;
 
     mat.uniforms.uTime.value = time;
-    mat.uniforms.uRain.value = rainIntensity;
+    mat.uniforms.uRain.value = effectiveRain;
     mat.uniforms.uSpeed.value = Math.abs(speedMs);
     (mat.uniforms.uSkyColor.value as THREE.Color).copy(skyColor);
   };

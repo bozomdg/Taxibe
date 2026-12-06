@@ -515,7 +515,7 @@ export function instantiateArchetypes(
   opts: { chunk?: number; viewDistance?: number; shadows?: boolean } = {}
 ): CulledChunks {
   const chunk = opts.chunk ?? 240;
-  const viewDistance = opts.viewDistance ?? 420;
+  const viewDistance = opts.viewDistance ?? 310;
   const out: CulledChunks['meshes'] = [];
   for (const { arch, placements } of entries) {
     const byChunk = new Map<number, Placement[]>();
@@ -692,7 +692,7 @@ export function buildRetainingWallsAndStairs(
     update(playerZ) {
       for (const mm of meshes) {
         const dz = playerZ < mm.zMin ? mm.zMin - playerZ : playerZ > mm.zMax ? playerZ - mm.zMax : 0;
-        mm.mesh.visible = dz < 460;
+        mm.mesh.visible = dz < 330;
       }
     }
   };

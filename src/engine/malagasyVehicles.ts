@@ -39,6 +39,8 @@ export interface TrafficVehicleRig {
   steerPivots: THREE.Object3D[];
   wheelRadius: number;
   length: number;
+  frontExtent: number;
+  backExtent: number;
   halfWidth: number;
   mass: number;
   baseSpeed: number;
@@ -65,6 +67,8 @@ interface Template {
   slots: Map<string, THREE.BufferGeometry>;
   wheels: WheelSpec[];
   length: number;
+  frontExtent?: number;
+  backExtent?: number;
   halfWidth: number;
   driverSeat: THREE.Vector3 | null;
   headlights: THREE.Vector3[];
@@ -257,7 +261,9 @@ function citroen2cv(): Template {
       { x: -0.66, z: -1.2, r, w: 0.15, front: false }
     ],
     length: 3.9,
-    halfWidth: 0.78,
+    frontExtent: 1.98,
+    backExtent: 1.98,
+    halfWidth: 0.74,
     driverSeat: v3(0.27, 0.22, -0.3),
     headlights
   };
@@ -313,7 +319,9 @@ function renault4l(): Template {
       { x: -0.68, z: -1.25, r, w: 0.17, front: false }
     ],
     length: 3.75,
-    halfWidth: 0.78,
+    frontExtent: 1.98,
+    backExtent: 1.96,
+    halfWidth: 0.76,
     driverSeat: v3(0.33, 0.22, -0.3),
     headlights
   };
@@ -401,7 +409,9 @@ function van(spec: VanSpec): Template {
       { x: -hw + 0.14, z: zR, r, w: 0.24, front: false }
     ],
     length: L,
-    halfWidth: hw + 0.2,
+    frontExtent: L * 0.5 + 0.08,
+    backExtent: L * 0.5 + 0.08,
+    halfWidth: hw + 0.03,
     driverSeat: v3(hw * 0.45, bottom + 0.38, cowlZ - 0.95),
     headlights
   };
@@ -454,7 +464,9 @@ function pickup(): Template {
       { x: -hw + 0.12, z: -1.3, r, w: 0.22, front: false }
     ],
     length: 5.0,
-    halfWidth: hw + 0.2,
+    frontExtent: 2.58,
+    backExtent: 2.5,
+    halfWidth: hw + 0.03,
     driverSeat: v3(0.38, 0.58, 0.65),
     headlights
   };
@@ -480,7 +492,9 @@ function scooter(): Template {
       { x: 0, z: -0.62, r: 0.22, w: 0.11, front: false }
     ],
     length: 1.9,
-    halfWidth: 0.4,
+    frontExtent: 0.9,
+    backExtent: 0.86,
+    halfWidth: 0.34,
     driverSeat: v3(0, 0.38, -0.3),
     headlights: [v3(0, 1.0, 0.68)]
   };
@@ -528,7 +542,9 @@ function sarety(): Template {
       { x: -0.86, z: -0.6, r: 0.62, w: 0.12, front: false, wooden: true }
     ],
     length: 6.6,
-    halfWidth: 0.95,
+    frontExtent: 4.78,
+    backExtent: 1.85,
+    halfWidth: 0.92,
     driverSeat: v3(0.2, 0.6, 0.45),
     headlights: [],
     legPivots
@@ -794,6 +810,8 @@ export function buildTrafficVehicle(type: TrafficVehicleType, seed: number, isGo
     steerPivots,
     wheelRadius: t.wheels[0].r,
     length: t.length,
+    frontExtent: t.frontExtent ?? t.length * 0.5,
+    backExtent: t.backExtent ?? t.length * 0.5,
     halfWidth: t.halfWidth,
     mass,
     baseSpeed,

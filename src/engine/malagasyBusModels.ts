@@ -5,6 +5,7 @@ import {
   createLicensePlateTexture,
   createLineSignTexture
 } from './proceduralTextures';
+import { glowTexture } from './pbrMaterials';
 import { ArticulatedPersonRig, createArticulatedPerson } from './malagasyCharacters';
 import { buildCockpitModel, buildWipers, type CockpitArms } from './cockpitModel';
 import { createWindshieldRain, type WindshieldRainSystem } from './windshieldRain';
@@ -51,6 +52,13 @@ export interface TaxibeModelRig {
   headlightLamp: THREE.Mesh;
   headlightMat: THREE.MeshStandardMaterial;
   headlightBeams: THREE.SpotLight[];
+  headlightCones: THREE.Mesh[];
+  headlightGlows: THREE.Sprite[];
+  footprint: {
+    halfWidth: number;
+    halfFront: number;
+    halfBack: number;
+  };
   windshieldRain: WindshieldRainSystem;
   windshieldMat: THREE.MeshStandardMaterial;
   updateOdometer: (totalKm: number) => void;
@@ -1310,6 +1318,30 @@ export function buildMalagasyTaxibe(
   });
 
   const headlightBeams: THREE.SpotLight[] = [];
+  const headlightCones: THREE.Mesh[] = [];
+  const headlightGlows: THREE.Sprite[] = [];
+
+  const coneCanvas = document.createElement('canvas');
+  coneCanvas.width = 16;
+  coneCanvas.height = 128;
+  const coneCtx = coneCanvas.getContext('2d')!;
+  const coneGrad = coneCtx.createLinearGradient(0, 0, 0, 128);
+  coneGrad.addColorStop(0.0, 'rgba(255, 244, 210, 0.85)');
+  coneGrad.addColorStop(0.28, 'rgba(255, 240, 195, 0.36)');
+  coneGrad.addColorStop(1.0, 'rgba(255, 236, 180, 0.0)');
+  coneCtx.fillStyle = coneGrad;
+  coneCtx.fillRect(0, 0, 16, 128);
+  const coneTex = new THREE.CanvasTexture(coneCanvas);
+  coneTex.colorSpace = THREE.SRGBColorSpace;
+  coneTex.needsUpdate = true;
+
+  const coneLen = 16;
+  const coneGeo = new THREE.CylinderGeometry(0.11, 2.35, coneLen, 20, 1, true);
+  coneGeo.translate(0, -coneLen * 0.5, 0);
+  coneGeo.rotateX(-Math.PI / 2);
+
+  const glowTex = glowTexture();
+
   [-halfW * 0.68, halfW * 0.68].forEach((hx, idx) => {
     const sideSign = idx === 0 ? -1 : 1;
     const bezel = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.25, 0.06), trimMat);
@@ -1320,11 +1352,42 @@ export function buildMalagasyTaxibe(
     lamp.position.set(hx, grilleY, grilleZ + 0.008);
     chassis.add(lamp);
 
-    const beam = new THREE.SpotLight(0xfff4d6, 0, 75, Math.PI / 5, 0.45, 1.3);
+    const beam = new THREE.SpotLight(0xfff4d6, 0, 75, Math.PI / 4.8, 0.6, 1.0);
     beam.position.set(hx, grilleY, grilleZ + 0.06);
-    beam.target.position.set(hx * 0.6, 0.0, grilleZ + 34);
+    beam.target.position.set(hx * 0.6, 0.0, grilleZ + 26);
     chassis.add(beam, beam.target);
     headlightBeams.push(beam);
+
+    const coneMat = new THREE.MeshBasicMaterial({
+      map: coneTex,
+      color: 0xfff3d1,
+      transparent: true,
+      opacity: 0,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.DoubleSide
+    });
+    const cone = new THREE.Mesh(coneGeo, coneMat);
+    cone.position.set(hx, grilleY, grilleZ + 0.06);
+    cone.rotation.x = 0.055;
+    cone.visible = false;
+    chassis.add(cone);
+    headlightCones.push(cone);
+
+    const glowMat = new THREE.SpriteMaterial({
+      map: glowTex,
+      color: 0xffe9b3,
+      transparent: true,
+      opacity: 0,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false
+    });
+    const glow = new THREE.Sprite(glowMat);
+    glow.position.set(hx, grilleY, grilleZ + 0.08);
+    glow.scale.setScalar(1.2);
+    glow.visible = false;
+    chassis.add(glow);
+    headlightGlows.push(glow);
 
     const blinker = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.21, 0.14), amberMat);
     blinker.position.set(hx + sideSign * 0.2, grilleY, grilleZ - 0.05);
@@ -1470,6 +1533,13 @@ export function buildMalagasyTaxibe(
     headlightLamp: cockpit.headlightLamp,
     headlightMat,
     headlightBeams,
+    headlightCones,
+    headlightGlows,
+    footprint: {
+      halfWidth: halfW,
+      halfFront: zFront + 0.14,
+      halfBack: -zRear + 0.11
+    },
     windshieldRain,
     windshieldMat,
     updateOdometer: cockpit.updateOdometer,

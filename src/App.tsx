@@ -20,7 +20,8 @@ import {
   ChevronRight,
   Thermometer,
   Gauge,
-  CloudRain
+  CloudRain,
+  Lightbulb
 } from 'lucide-react';
 import {
   TAXIBE_LINES,
@@ -143,8 +144,9 @@ export function App() {
   // Modal garage
   const [isGarageOpen, setIsGarageOpen] = useState<boolean>(false);
 
-  // Horn trigger counter
+  // Horn & Headlight trigger counters
   const [hornTrigger, setHornTrigger] = useState<number>(0);
+  const [headlightTrigger, setHeadlightTrigger] = useState<number>(0);
   const [cockpitAction, setCockpitAction] = useState<{ id: number; action: CockpitAction } | null>(null);
   const triggerCockpitAction = (action: CockpitAction) => {
     setCameraMode('cockpit');
@@ -235,7 +237,8 @@ export function App() {
     worldEventMessage: '',
     worldEventType: null,
     weatherKind: 'clear',
-    weatherRain: 0
+    weatherRain: 0,
+    headlightMode: 0
   });
 
   const handleTelemetryUpdate = useCallback((newState: TelemetryState) => {
@@ -304,6 +307,7 @@ export function App() {
         isPaused={isAnyModalOpen}
         touchControls={touchControls}
         hornTrigger={hornTrigger}
+        headlightTrigger={headlightTrigger}
         cockpitAction={cockpitAction}
         onRequestCockpitMode={() => setCameraMode('cockpit')}
         onTelemetryUpdate={handleTelemetryUpdate}
@@ -562,6 +566,38 @@ export function App() {
                 Auto
               </span>
             )}
+          </button>
+
+          <button
+            onClick={(e) => {
+              e.currentTarget.blur();
+              setHeadlightTrigger((h) => h + 1);
+            }}
+            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl hud-glass hover:bg-white/15 text-xs font-medium transition cursor-pointer ${
+              telemetry.headlightMode === 2
+                ? 'text-[#7DD3FC] border border-[#38BDF8]/50'
+                : telemetry.headlightMode === 1
+                  ? 'text-[#FDE9C9] border border-[#F4A236]/50'
+                  : 'text-[#FAF6F0]'
+            }`}
+            title="Phares (touche L) : Éteints / Croisement / Pleins phares"
+          >
+            <Lightbulb
+              className={`w-3.5 h-3.5 ${
+                telemetry.headlightMode === 2
+                  ? 'text-[#38BDF8]'
+                  : telemetry.headlightMode === 1
+                    ? 'text-[#F4A236]'
+                    : 'text-[#D6C7B8]'
+              }`}
+            />
+            <span className="hidden sm:inline">
+              {telemetry.headlightMode === 2
+                ? 'Pleins phares'
+                : telemetry.headlightMode === 1
+                  ? 'Croisement'
+                  : 'Phares'}
+            </span>
           </button>
 
           <button
