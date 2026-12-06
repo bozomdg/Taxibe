@@ -100,25 +100,97 @@ class TaxibeSoundEngine {
     });
   }
 
-  // Pothole (Lavaka) suspension thud
-  public playLavakaHit() {
+  private noiseBuffer: AudioBuffer | null = null;
+
+  private getNoise(ctx: AudioContext): AudioBuffer {
+    if (!this.noiseBuffer || this.noiseBuffer.sampleRate !== ctx.sampleRate) {
+      const len = Math.floor(ctx.sampleRate * 0.6);
+      const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+      const data = buf.getChannelData(0);
+      for (let i = 0; i < len; i++) data[i] = Math.random() * 2 - 1;
+      this.noiseBuffer = buf;
+    }
+    return this.noiseBuffer;
+  }
+
+  /**
+   * Choc de nid-de-poule : « boum » sourd de la suspension + claquement de tôle et de
+   * pneu qui grandit avec la violence du choc (intensity ≈ vitesse de remontée en m/s).
+   */
+  public playLavakaHit(intensity = 1.5) {
     const ctx = this.getContext();
     if (!ctx) return;
 
+    const k = Math.min(1, Math.max(0.15, intensity / 4.5));
     const now = ctx.currentTime;
+
+    // Boum grave
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
     osc.type = 'sine';
-    osc.frequency.setValueAtTime(125, now);
-    osc.frequency.exponentialRampToValueAtTime(32, now + 0.22);
-
-    gain.gain.setValueAtTime(0.45, now);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.24);
-
+    osc.frequency.setValueAtTime(95 + 50 * k, now);
+    osc.frequency.exponentialRampToValueAtTime(30, now + 0.24);
+    gain.gain.setValueAtTime(0.25 + 0.4 * k, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.28);
     osc.connect(gain);
     gain.connect(ctx.destination);
     osc.start(now);
-    osc.stop(now + 0.25);
+    osc.stop(now + 0.3);
+
+    // Claquement (pneu sur l'arête, tôle et galerie qui tremblent)
+    const src = ctx.createBufferSource();
+    src.buffer = this.getNoise(ctx);
+    const band = ctx.createBiquadFilter();
+    band.type = 'bandpass';
+    band.frequency.setValueAtTime(380 + 900 * k, now);
+    band.Q.value = 1.1;
+    const nGain = ctx.createGain();
+    nGain.gain.setValueAtTime(0.08 + 0.32 * k * k, now);
+    nGain.gain.exponentialRampToValueAtTime(0.001, now + 0.09 + 0.12 * k);
+    src.connect(band);
+    band.connect(nGain);
+    nGain.connect(ctx.destination);
+    src.start(now);
+    src.stop(now + 0.25);
+
+    // Gros choc : la tôle et la galerie résonnent encore un peu
+    if (k > 0.55) {
+      const rattle = ctx.createOscillator();
+      const rGain = ctx.createGain();
+      rattle.type = 'square';
+      rattle.frequency.setValueAtTime(190, now + 0.03);
+      rattle.frequency.exponentialRampToValueAtTime(120, now + 0.22);
+      rGain.gain.setValueAtTime(0.0001, now);
+      rGain.gain.linearRampToValueAtTime(0.05 * k, now + 0.035);
+      rGain.gain.exponentialRampToValueAtTime(0.001, now + 0.26);
+      rattle.connect(rGain);
+      rGain.connect(ctx.destination);
+      rattle.start(now);
+      rattle.stop(now + 0.28);
+    }
+  }
+
+  /** Roue dans une flaque de nid-de-poule : gerbe d'eau */
+  public playSplash(intensity = 0.6) {
+    const ctx = this.getContext();
+    if (!ctx) return;
+    const k = Math.min(1, Math.max(0.1, intensity));
+    const now = ctx.currentTime;
+    const src = ctx.createBufferSource();
+    src.buffer = this.getNoise(ctx);
+    const lp = ctx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.setValueAtTime(2600, now);
+    lp.frequency.exponentialRampToValueAtTime(500, now + 0.35);
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.0001, now);
+    g.gain.linearRampToValueAtTime(0.32 * k, now + 0.02);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.42);
+    src.connect(lp);
+    lp.connect(g);
+    g.connect(ctx.destination);
+    src.start(now);
+    src.stop(now + 0.45);
   }
 
   // Receveur whistle when arriving at a stop

@@ -106,7 +106,7 @@ export function App() {
     nextStopName: TAXIBE_LINES[0].stops[0].name,
     nextStopDistance: 210,
     receveurMessage:
-      'Ligne 119 prête ! Appuyez sur ↑ / Z / W pour démarrer vers Ampefiloha & le Lac Anosy !',
+      "Vonona ny zotra 119! Tsindrio ny ↑ / Z / W mba hiainga mankany Ampefiloha sy ny Farihin'Anosy!",
     receveurMood: 'call',
     currentGps: TAXIBE_LINES[0].stops[0].gpsCoords,
     gear: 'N',
@@ -119,7 +119,7 @@ export function App() {
     stress: 32,
     intoxication: 0,
     cigaretteCount: 5,
-    cockpitMessage: 'Touches 1 / 2 / 3 : boire ou fumer, même en roulant.',
+    cockpitMessage: 'Bokotra 1 / 2 / 3: misotro na mifoka, na dia mandeha aza ny fiara.',
     worldEventMessage: '',
     worldEventType: null
   });
@@ -492,12 +492,12 @@ export function App() {
       {telemetry.inStopZone && (
         <div className="fixed top-28 left-1/2 -translate-x-1/2 z-20 px-5 py-3 rounded-2xl hud-glass-warm border border-[#34A853] text-center shadow-2xl animate-bounce">
           <div className="text-xs font-mono-num uppercase tracking-wider text-[#34A853] font-bold">
-            Zone d’Arrêt Taxibe — {telemetry.activeStopName}
+            Fiantsonan'ny taxibe — {telemetry.activeStopName}
           </div>
           <div className="text-sm font-display font-bold text-white mt-0.5">
             {telemetry.speedKmh < 10
-              ? `Porte ouverte : Descente & montée des passagers (${telemetry.boardingProgress}%)`
-              : 'Freinez (↓ ou S) à moins de 10 km/h pour embarquer les passagers !'}
+              ? `Misokatra ny varavarana: midina sy miakatra ny mpandeha (${telemetry.boardingProgress}%)`
+              : 'Miadana ho latsaky ny 10 km/h (↓ na S) mba hampiakarana ny mpandeha!'}
           </div>
           {telemetry.speedKmh < 10 && (
             <div className="mt-2 w-56 mx-auto h-2 rounded-full bg-black/50 overflow-hidden">
@@ -521,7 +521,7 @@ export function App() {
             }`}
         >
           <div className="text-[10px] font-bold uppercase tracking-[0.2em] opacity-80">
-            {telemetry.worldEventType === 'accident' ? 'Accident' : telemetry.worldEventType === 'police' ? 'Contrôle de police' : 'Passage piéton'}
+            {telemetry.worldEventType === 'accident' ? 'Loza' : telemetry.worldEventType === 'police' ? 'Fisavana polisy' : 'Lalan-kiampita'}
           </div>
           <div className="mt-1 text-sm font-bold">{telemetry.worldEventMessage}</div>
         </div>

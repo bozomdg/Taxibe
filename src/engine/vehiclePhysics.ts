@@ -1,5 +1,7 @@
 import * as THREE from 'three';
 import { TaxibeLine, TaxibeVehicleSpec } from '../data/madagascarData';
+import { HoleImpact, PotholeField, WheelHoleContact } from './road/potholes';
+import { type Terminus, clampToTerminus, terminusZoneAt } from './terminus';
 
 export type GearLabel = 'R' | 'N' | '1' | '2' | '3' | '4' | '5';
 
@@ -49,6 +51,9 @@ export interface VehiclePhysicsState {
   delayedSteerInput: number;
   delayedThrottle: number;
   delayedBrake: number;
+
+  /** Roues (masses non suspendues) au contact des nids-de-poule */
+  wheels: WheelHoleContact;
 }
 
 export interface PhysicsInputs {
@@ -58,13 +63,6 @@ export interface PhysicsInputs {
   right: boolean;
   handbrake: boolean;
   intoxication?: number;
-}
-
-export interface PotholeCollider {
-  zPos: number;
-  xPos: number;
-  radius: number;
-  lastHitTime: number;
 }
 
 export interface RoadQuery {
@@ -108,7 +106,8 @@ export function createInitialPhysicsState(startZ = 40, startLane = -2.6): Vehicl
     isDrifting: false,
     delayedSteerInput: 0,
     delayedThrottle: 0,
-    delayedBrake: 0
+    delayedBrake: 0,
+    wheels: new WheelHoleContact()
   };
 }
 
@@ -120,11 +119,33 @@ function dieselTorqueCurve(rpm: number): number {
 }
 
 export interface StepResult {
+  /** Plus fort choc de bord de trou pendant le pas (m/s), 0 sinon */
   hitLavakaSeverity: number;
+  /** Chocs de roue (bords de trous, chutes, flaques) survenus pendant le pas */
+  impacts: HoleImpact[];
   hitCurb: boolean;
   roadPitch: number;
   roadYaw: number;
+  /** Terminus où le taxibe vient de faire demi-tour (sens de marche inversé), sinon null */
+  flipped: Terminus | null;
 }
+
+/** Cap max. par rapport à la route, hors gare routière (on ne fait pas demi-tour en ligne) */
+const HEADING_LIMIT = 0.95;
+/** Au-delà de ce cap relatif, dans une gare, le taxibe roule dans l'autre sens */
+const FLIP_HEADING = 2.3;
+const wrapPi = (a: number) => a - Math.PI * 2 * Math.round(a / (Math.PI * 2));
+
+/** Part du choc de bord transmise directement à la caisse (silentblocs, pneu dur) */
+const IMPACT_TRANSFER = 0.03;
+/**
+ * Butée de suspension : rapport de masse roue (≈ 60 kg) / (roue + caisse ramenée au coin,
+ * ≈ 450 kg). Sert au partage de la quantité de mouvement quand la roue cogne la caisse.
+ */
+const BUMP_SHARE = 0.12;
+/** Amortisseur dégressif : au-delà de ce débattement (m/s) il « s'ouvre » (clapets) */
+const DAMPER_KNEE = 0.35;
+const DAMPER_HIGH_SLOPE = 0.3;
 
 export function stepVehiclePhysics(
   state: VehiclePhysicsState,
@@ -132,19 +153,65 @@ export function stepVehiclePhysics(
   vehicle: TaxibeVehicleSpec,
   line: TaxibeLine,
   road: RoadQuery,
-  potholes: PotholeCollider[],
+  holes: PotholeField | null,
   passengersOnBoard: number,
   wheelBase: number,
   trackWidth: number,
   wheelRadius: number,
   dt: number,
-  nowMs: number
+  nowMs: number,
+  /** Position des roues dans le repère du véhicule [x, z] (AvG, AvD, ArG, ArD) */
+  wheelLocal?: ReadonlyArray<readonly [number, number]>,
+  /** Gares routières des terminus (rond-point de demi-tour) */
+  termini?: readonly Terminus[]
 ): StepResult {
-  const subSteps = 2;
+  const subSteps = 3;
   const subDt = Math.min(dt, 0.05) / subSteps;
 
   let hitLavakaSeverity = 0;
   let hitCurb = false;
+  let flipped: Terminus | null = null;
+  const impacts: HoleImpact[] = [];
+
+  /**
+   * Choc contre une bordure : (nx, nz) = normale monde vers l'aire praticable. Retire la
+   * vitesse qui entre dans la bordure (léger rebond, frottement le long), secoue le coin
+   * touché. Renvoie la vitesse d'impact (m/s).
+   */
+  const wallBounce = (nx: number, nz: number): number => {
+    const sx = road.getRoadSlopeX(state.z);
+    const yaw = (state.routeDir === 1 ? Math.atan2(sx, 1) : Math.atan2(-sx, -1)) + state.headingRel;
+    const fx = Math.sin(yaw);
+    const fz = Math.cos(yaw);
+    const lx = Math.cos(yaw);
+    const lz = -Math.sin(yaw);
+    const vx = state.vForward * fx + state.vLateral * lx;
+    const vz = state.vForward * fz + state.vLateral * lz;
+    const vn = -(vx * nx + vz * nz);
+    if (vn <= 0) return 0;
+    const k = 1.15 * vn;
+    const vx2 = (vx + k * nx) * 0.97;
+    const vz2 = (vz + k * nz) * 0.97;
+    state.vForward = vx2 * fx + vz2 * fz;
+    state.vLateral = vx2 * lx + vz2 * lz;
+    state.yawRate *= 0.6;
+    if (vn > 1.2) {
+      hitCurb = true;
+      const front = -(nx * fx + nz * fz);
+      const left = -(nx * lx + nz * lz);
+      const [a, b]: [number, number] =
+        Math.abs(front) > Math.abs(left) ? (front > 0 ? [0, 1] : [2, 3]) : left > 0 ? [0, 2] : [1, 3];
+      state.cornerVel[a] += 1.6;
+      state.cornerVel[b] += 1.4;
+    }
+    return vn;
+  };
+  const wl: ReadonlyArray<readonly [number, number]> = wheelLocal ?? [
+    [trackWidth * 0.5, wheelBase * 0.5],
+    [-trackWidth * 0.5, wheelBase * 0.5],
+    [trackWidth * 0.5, -wheelBase * 0.5],
+    [-trackWidth * 0.5, -wheelBase * 0.5]
+  ];
 
   const isCobbleLine = line.id === 'ligne-194';
   const maxSpeedMs = vehicle.maxSpeedKmh / 3.6;
@@ -165,6 +232,11 @@ export function stepVehiclePhysics(
 
   for (let s = 0; s < subSteps; s++) {
     const dir = state.routeDir;
+    // Gare routière (au-delà de l'arrêt terminus) : manœuvre libre, demi-tour au rond-point.
+    // Juste avant, le cap reste libre tant que le taxibe n'est pas redressé.
+    const zone = terminusZoneAt(termini, state.z);
+    const freeZone =
+      zone ?? (Math.abs(state.headingRel) > HEADING_LIMIT ? terminusZoneAt(termini, state.z, 40) : null);
 
     // 1. Géométrie de la route selon le sens de circulation (Aller = +1, Retour = -1)
     const yBack = road.getRoadY(state.z - 1.5 * dir);
@@ -180,7 +252,7 @@ export function stepVehiclePhysics(
 
     // 2. Détection du revêtement
     const absLane = Math.abs(state.laneOffset);
-    if (absLane > 5.45) {
+    if (absLane > 5.45 && !zone) {
       state.surfaceType = 'laterite';
     } else if (isCobbleLine) {
       state.surfaceType = 'cobble';
@@ -362,6 +434,14 @@ export function stepVehiclePhysics(
       const yawTorque = halfWB * fyFront - halfWB * fyRear;
       state.yawRate += (yawTorque / yawInertia) * subDt;
       state.yawRate *= Math.exp(-5.5 * subDt);
+      // Manœuvre à basse vitesse : le taxibe suit sa géométrie de braquage (Ackermann),
+      // comme un vrai Sprinter (~7 m de rayon) — le modèle de pneus seul l'élargissait à ~15 m
+      // vers 15 km/h, trop pour les ronds-points des gares. Sans effet au-delà de ~29 km/h.
+      const kinBlend = 1 - THREE.MathUtils.smoothstep(absV, 3, 8);
+      if (kinBlend > 0) {
+        const kinYawRate = (state.vForward * Math.tan(state.steerAngle)) / wheelBase;
+        state.yawRate += (kinYawRate - state.yawRate) * Math.min(1, kinBlend * 14 * subDt);
+      }
 
       const turnRadiusCurvature = Math.tan(state.steerAngle) / wheelBase;
       const corneringLatG = (state.vForward * state.vForward * turnRadiusCurvature) / 9.81;
@@ -385,26 +465,52 @@ export function stepVehiclePhysics(
     state.z += dir * worldForwardSpeed * subDt;
     state.laneOffset += dir * worldLaneSpeed * subDt;
     state.headingRel += (state.yawRate - dir * worldForwardSpeed * roadCurvature) * subDt;
-    state.headingRel = THREE.MathUtils.clamp(state.headingRel, -0.95, 0.95);
+    if (freeZone) {
+      state.headingRel = wrapPi(state.headingRel);
+    } else {
+      state.headingRel = THREE.MathUtils.clamp(state.headingRel, -HEADING_LIMIT, HEADING_LIMIT);
+    }
 
     const maxLane = 6.2;
-    if (Math.abs(state.laneOffset) > maxLane) {
+    if (zone) {
+      // Voie d'accès, aire de la gare ou anneau du rond-point : bordures tout autour
+      const x0 = road.getRoadX(state.z) + state.laneOffset;
+      const z0 = state.z;
+      const c = clampToTerminus(zone, x0, z0);
+      if (c.push > 0) {
+        state.z = c.z;
+        state.laneOffset = c.x - road.getRoadX(c.z);
+        wallBounce((c.x - x0) / c.push, (c.z - z0) / c.push);
+      }
+    } else if (Math.abs(state.laneOffset) > maxLane) {
       const sideSign = Math.sign(state.laneOffset);
       state.laneOffset = sideSign * maxLane;
-      if (Math.abs(worldLaneSpeed) > 1.2) {
-        hitCurb = true;
-        const hitLeftSide = sideSign * dir > 0;
-        if (hitLeftSide) {
-          state.cornerVel[0] += 1.6;
-          state.cornerVel[2] += 1.4;
-        } else {
-          state.cornerVel[1] += 1.6;
-          state.cornerVel[3] += 1.4;
+      if (freeZone) {
+        // Taxibe encore en travers (sortie de gare) : simple appui sur la bordure
+        wallBounce(-sideSign, 0);
+      } else {
+        if (Math.abs(worldLaneSpeed) > 1.2) {
+          hitCurb = true;
+          const hitLeftSide = sideSign * dir > 0;
+          if (hitLeftSide) {
+            state.cornerVel[0] += 1.6;
+            state.cornerVel[2] += 1.4;
+          } else {
+            state.cornerVel[1] += 1.6;
+            state.cornerVel[3] += 1.4;
+          }
         }
+        state.vLateral *= -0.15;
+        state.headingRel *= 0.45;
+        state.vForward *= 0.96;
       }
-      state.vLateral *= -0.15;
-      state.headingRel *= 0.45;
-      state.vForward *= 0.96;
+    }
+
+    // Demi-tour réel : le taxibe pointe vers l'autre sens de la ligne
+    if (freeZone && Math.abs(state.headingRel) > FLIP_HEADING) {
+      state.routeDir = state.routeDir === 1 ? -1 : 1;
+      state.headingRel = wrapPi(state.headingRel - Math.PI);
+      flipped = freeZone;
     }
 
     state.wheelSpin += (state.vForward / wheelRadius) * subDt;
@@ -412,51 +518,98 @@ export function stepVehiclePhysics(
     const fuelBurn = (0.0012 + (effectiveThrottle ? (state.rpm / 3500) * 0.0045 : 0)) * subDt;
     state.fuelPercent = Math.max(0, state.fuelPercent - fuelBurn * 100 * 0.08);
 
-    // 8. Suspensions indépendantes aux 4 roues + Lavaka
-    const halfT = trackWidth * 0.5;
-    const wheelOffsets: [number, number][] = [
-      [state.laneOffset + halfT * dir, state.z + halfWB * dir],
-      [state.laneOffset - halfT * dir, state.z + halfWB * dir],
-      [state.laneOffset + halfT * dir, state.z - halfWB * dir],
-      [state.laneOffset - halfT * dir, state.z - halfWB * dir]
-    ];
-
-    for (const ph of potholes) {
-      if (Math.abs(state.z - ph.zPos) > 5.0) continue;
-      if (nowMs - ph.lastHitTime < 900) continue;
-
-      for (let w = 0; w < 4; w++) {
-        const [wx, wz] = wheelOffsets[w];
-        const d = Math.hypot(wx - ph.xPos, wz - ph.zPos);
-        if (d < ph.radius * 0.95) {
-          ph.lastHitTime = nowMs;
-          const impactSpeed = Math.abs(state.vForward) * 3.6;
-          const impulse = THREE.MathUtils.clamp(impactSpeed / 22, 0.6, 3.6);
-          state.cornerVel[w] += impulse;
-          state.cornerVel[w ^ 1] += impulse * 0.25;
-
-          if (impactSpeed > 26) {
-            hitLavakaSeverity = Math.max(hitLavakaSeverity, impulse);
-            const dmg = Math.max(1, Math.round((impactSpeed - 24) / 14 / vehicle.suspension));
-            state.suspensionHealth = Math.max(0, state.suspensionHealth - dmg);
-          }
-          break;
-        }
-      }
-    }
+    // 8. Roues (masses non suspendues), nids-de-poule réels et suspensions indépendantes.
+    //    Position monde de chaque roue = même transformation que le modèle affiché.
+    const roadYawNow = state.routeDir === 1 ? Math.atan2(slopeX, 1) : Math.atan2(-slopeX, -1);
+    const yawNow = roadYawNow + state.headingRel;
+    const cosY = Math.cos(yawNow);
+    const sinY = Math.sin(yawNow);
+    const rootX = road.getRoadX(state.z) + state.laneOffset;
+    const rootZ = state.z;
+    const fSign = state.vForward >= 0 ? 1 : -1;
+    // Amortisseurs fatigués : la caisse rebondit davantage
+    const damper = damperC * (0.5 + 0.5 * (state.suspensionHealth / 100));
+    const impactsBefore = impacts.length;
 
     const roughnessAmp =
       state.surfaceType === 'laterite' ? 0.032 : state.surfaceType === 'cobble' ? 0.011 : 0.002;
     for (let w = 0; w < 4; w++) {
+      const lx = wl[w][0];
+      const lz = wl[w][1];
+      const wx = rootX + lx * cosY + lz * sinY;
+      const wz = rootZ - lx * sinY + lz * cosY;
+      const push = state.wheels.step(
+        w,
+        holes,
+        wx,
+        wz,
+        sinY * fSign,
+        cosY * fSign,
+        wheelRadius,
+        state.cornerDisp[w],
+        subDt,
+        impacts
+      );
+      if (push > 0) {
+        // Le bord du trou relance la roue : sec dans la caisse, perte de vitesse,
+        // coup de volant du côté touché (roues avant).
+        state.cornerVel[w] += push * IMPACT_TRANSFER;
+        const isFront = w < 2;
+        const loss = Math.min(Math.abs(state.vForward), push * (isFront ? 0.035 : 0.025));
+        state.vForward -= Math.sign(state.vForward) * loss;
+        if (isFront && Math.abs(state.vForward) > 1) {
+          const side = w === 0 ? 1 : -1;
+          state.yawRate += side * push * 0.03;
+          state.steerAngle += side * push * 0.008;
+        }
+      }
+
       const phase = state.z * 2.1 + w * 1.7;
       const roadBump =
         Math.sin(phase) * Math.cos(phase * 0.43) * roughnessAmp * Math.min(1, absV / 4);
-      const springForce =
-        -springK * (state.cornerDisp[w] - roadBump) - damperC * state.cornerVel[w];
+      const wy = state.wheels.y[w];
+      const wvy = state.wheels.vy[w];
+      // Amortisseur dégressif : ferme pour tenir la caisse, il s'ouvre sur les chocs secs
+      const rel = state.cornerVel[w] - wvy;
+      const absRel = Math.abs(rel);
+      const dampRel =
+        absRel < DAMPER_KNEE ? rel : Math.sign(rel) * (DAMPER_KNEE + (absRel - DAMPER_KNEE) * DAMPER_HIGH_SLOPE);
+      const springForce = -springK * (state.cornerDisp[w] - (wy + roadBump)) - damper * dampRel;
       state.cornerVel[w] += springForce * subDt;
       state.cornerDisp[w] += state.cornerVel[w] * subDt;
-      state.cornerDisp[w] = THREE.MathUtils.clamp(state.cornerDisp[w], -0.22, 0.22);
-      state.wheelTravel[w] = roadBump * 0.7 - state.cornerDisp[w] * 0.35;
+      // Butée : la roue ne remonte pas à plus de 12 cm vers la caisse. Quand elle cogne,
+      // la caisse (lourde) n'encaisse que sa part du choc.
+      const bump = wy - state.cornerDisp[w] - 0.12;
+      if (bump > 0) {
+        state.cornerDisp[w] += BUMP_SHARE * bump;
+        state.wheels.y[w] = wy - (1 - BUMP_SHARE) * bump;
+        if (wvy > state.cornerVel[w]) {
+          const vc = state.cornerVel[w] + BUMP_SHARE * (wvy - state.cornerVel[w]);
+          state.cornerVel[w] = vc;
+          state.wheels.vy[w] = vc;
+        }
+      }
+      if (state.cornerDisp[w] > 0.24) {
+        state.cornerDisp[w] = 0.24;
+        if (state.cornerVel[w] > 0) state.cornerVel[w] = 0;
+      } else if (state.cornerDisp[w] < -0.24) {
+        state.cornerDisp[w] = -0.24;
+        if (state.cornerVel[w] < 0) state.cornerVel[w] = 0;
+      }
+      // Roue affichée : le pneu s'écrase mais la jante ne traverse pas le sol
+      state.wheelTravel[w] = Math.max(state.wheels.y[w], state.wheels.ground[w] - 0.015) + roadBump * 0.7;
+    }
+
+    // Dégâts : seuls les vrais chocs de bord abîment les amortisseurs (et un coup de
+    // jante bien plus que le reste). Rouler au pas dans les trous ne casse rien.
+    for (let i = impactsBefore; i < impacts.length; i++) {
+      const im = impacts[i];
+      if (im.kind !== 'edge') continue;
+      hitLavakaSeverity = Math.max(hitLavakaSeverity, im.strength);
+      if (im.strength > 2.3) {
+        const dmg = Math.min(4.5, 0.42 * Math.pow(im.strength - 2.3, 1.4)) / vehicle.suspension;
+        state.suspensionHealth = Math.max(0, state.suspensionHealth - dmg);
+      }
     }
 
     const staticSag = -0.028 * (loadRatio - 1.0);
@@ -467,10 +620,13 @@ export function stepVehiclePhysics(
     const leftAvg = (state.cornerDisp[0] + state.cornerDisp[2]) * 0.5;
     const rightAvg = (state.cornerDisp[1] + state.cornerDisp[3]) * 0.5;
 
+    // Angles géométriques (débattements / empattement, voie) + transferts de charge.
+    // rotation.x > 0 = nez qui plonge ; rotation.z > 0 = côté gauche (+x local) qui monte.
     const targetPitch =
-      (rearAvg - frontAvg) * 0.18 + THREE.MathUtils.clamp(-accelLong * 0.0045, -0.045, 0.045);
+      Math.atan2(rearAvg - frontAvg, wheelBase) +
+      THREE.MathUtils.clamp(-accelLong * 0.0045, -0.045, 0.045);
     const targetRoll =
-      (rightAvg - leftAvg) * 0.22 +
+      Math.atan2(leftAvg - rightAvg, trackWidth) +
       THREE.MathUtils.clamp(-state.lateralG * 0.14 * (0.85 + loadRatio * 0.25), -0.11, 0.11);
 
     state.chassisHeave = THREE.MathUtils.lerp(state.chassisHeave, staticSag + avgDisp, subDt * 18);
@@ -478,10 +634,23 @@ export function stepVehiclePhysics(
     state.chassisRoll = THREE.MathUtils.lerp(state.chassisRoll, targetRoll, subDt * 12);
   }
 
+  // Repère de la route à la position finale, dans le sens de marche final (le sens a pu
+  // s'inverser pendant le pas : le cap affiché doit rester continu)
+  {
+    const dirEnd = state.routeDir;
+    const sx = road.getRoadSlopeX(state.z);
+    roadYaw = dirEnd === 1 ? Math.atan2(sx, 1) : Math.atan2(-sx, -1);
+    const yB = road.getRoadY(state.z - 1.5 * dirEnd);
+    const yF = road.getRoadY(state.z + 1.5 * dirEnd);
+    roadPitch = -Math.atan2((yF - yB) / 3.0, 1);
+  }
+
   return {
     hitLavakaSeverity,
+    impacts,
     hitCurb,
     roadPitch,
-    roadYaw
+    roadYaw,
+    flipped
   };
 }

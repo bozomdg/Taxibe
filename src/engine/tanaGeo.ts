@@ -43,6 +43,68 @@ export interface TanaSectors {
   campusFrom: number;
   behoririkaStart: number;
   behoririkaEnd: number;
+  /** Centre du lac Anosy en repère route : abscisse z et décalage latéral signé (0 = pas de lac) */
+  lakeZ: number;
+  lakeOff: number;
+}
+
+/** Dimensions du lac en cœur (échelle du ShapeGeometry unitaire) */
+export const LAKE_W = 205;
+export const LAKE_D = 175;
+
+/** Lac Anosy placé dans le monde (même repère pour l'eau, le terrain et la ville) */
+export function lakePlacement(sectors: TanaSectors | undefined, road: RoadQuery | undefined) {
+  if (!sectors || !road || !sectors.lakeOff) return null;
+  const z = sectors.lakeZ;
+  const roadY = road.getRoadY(z);
+  return {
+    x: road.getRoadX(z) + sectors.lakeOff,
+    z,
+    yaw: Math.atan2(road.getRoadSlopeX(z), 1),
+    /** Fond de la cuvette (pelouse / promenade) */
+    floorY: roadY - 0.9
+  };
+}
+
+const smooth01 = (e0: number, e1: number, x: number) => {
+  const t = Math.min(1, Math.max(0, (x - e0) / (e1 - e0)));
+  return t * t * (3 - 2 * t);
+};
+
+/**
+ * Cuvette du lac (coordonnées monde) : 1 dans le lac et sa promenade, 0 au-delà, avec une
+ * pente douce entre les deux. Le cœur est approché par une ellipse dans son repère local.
+ */
+export function makeLakeBasin(sectors: TanaSectors | undefined, road: RoadQuery | undefined): (x: number, z: number) => number {
+  const lake = lakePlacement(sectors, road);
+  if (!lake) return () => 0;
+  const c = Math.cos(lake.yaw);
+  const s = Math.sin(lake.yaw);
+  const ax = LAKE_W * 0.62;
+  const az = LAKE_D * 0.62;
+  return (x: number, z: number) => {
+    const dx = x - lake.x;
+    const dz = z - lake.z;
+    const lx = c * dx - s * dz;
+    const lz = s * dx + c * dz;
+    const e = Math.sqrt((lx / ax) ** 2 + ((lz + LAKE_D * 0.12) / az) ** 2);
+    return 1 - smooth01(1.3, 1.75, e);
+  };
+}
+
+/** Poids (0..1) de la colline du tunnel d'Ambohijatovo : montée et descente sur ~90 m */
+export function tunnelHillWeight(lineId: string, sectors: TanaSectors | undefined, z: number, a: number): number {
+  if (!sectors || lineId !== 'ligne-119' || sectors.tunnelEnd <= sectors.tunnelStart) return 0;
+  const wz = smooth01(sectors.tunnelStart - 85, sectors.tunnelStart + 5, z) * (1 - smooth01(sectors.tunnelEnd - 5, sectors.tunnelEnd + 85, z));
+  return wz * (1 - smooth01(110, 170, a));
+}
+
+/**
+ * Profil de la colline du tunnel (hauteur au-dessus de la route) selon le décalage latéral :
+ * 15,2 m au bord (au ras du sommet de la voûte maçonnée), un dôme vers 50 m, puis la pente.
+ */
+export function tunnelHillHeight(a: number, noise: number): number {
+  return 15.2 + 3.5 * smooth01(14, 50, a) - Math.max(0, a - 90) * 0.12 + noise * 0.3 * smooth01(14, 45, a);
 }
 
 export interface RouteFrame {
@@ -390,6 +452,8 @@ class RouteFrameImpl implements RouteFrame {
         TANA_LANDMARKS.lacAnosy.lon
       );
       this.sectors = {
+        lakeZ: lakeProj.z,
+        lakeOff: lakeProj.side * Math.min(170, Math.max(150, lakeProj.cross)),
         // Plus d’arcades d’Analakely : la ligne ne traverse plus l’Avenue.
         avenueStart: 0,
         avenueEnd: 0,
@@ -425,7 +489,9 @@ class RouteFrameImpl implements RouteFrame {
         housesUntil: zAndohalo + 650,
         campusFrom: zAnkatso - 420,
         behoririkaStart: 0,
-        behoririkaEnd: 0
+        behoririkaEnd: 0,
+        lakeZ: 0,
+        lakeOff: 0
       };
     }
   }

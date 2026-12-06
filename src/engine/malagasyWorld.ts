@@ -4,12 +4,125 @@ import {
   createAsphaltTexture,
   createBrickTexture,
   createLateriteTexture,
+  createGrassTexture,
   createRicePaddyTexture,
   createRoofTileTexture
 } from './proceduralTextures';
 import { RoadQuery } from './vehiclePhysics';
 import { ArticulatedPersonRig, createArticulatedPerson } from './malagasyCharacters';
-import type { TanaSectors } from './tanaGeo';
+import { type TanaSectors, lakePlacement, makeLakeBasin } from './tanaGeo';
+import { terrainRelief } from './roadOverhaul';
+import { applyTerrainBlend, valueNoise2 } from './render/terrainMaterial';
+import { WORLD_Z0, WORLD_Z_AFTER, inApronOpening, inRingSpan, inTerminusFootprint, roadTermini } from './terminus';
+import {
+  PotholeField,
+  buildPotholeMeshes,
+  generateLineHoles,
+  patchRoadMaterial
+} from './road/potholes';
+
+/** Demi-largeur de la chaussée des lignes (m) */
+export const LINE_ROAD_HALF_WIDTH = 6.2;
+/** Pas des sections du ruban de chaussée (m) */
+const ROAD_STEP_Z = 6;
+/** Le ruban de chaussée et le terrain couvrent aussi les routes au-delà des terminus */
+const ROAD_Z_START = WORLD_Z0;
+/** Surélévation du ruban de chaussée au-dessus de getRoadY */
+const ROAD_LIFT = 0.04;
+/** Peinture routière : 6 mm au-dessus de la chaussée + décalage de profondeur */
+const ROAD_PAINT_LIFT = ROAD_LIFT + 0.006;
+
+function roadPaintMaterial(color: number, map?: THREE.Texture): THREE.MeshStandardMaterial {
+  const m = new THREE.MeshStandardMaterial({
+    color,
+    map: map ?? null,
+    roughness: 0.66,
+    metalness: 0,
+    transparent: !!map,
+    depthWrite: !map,
+    polygonOffset: true,
+    polygonOffsetFactor: -2,
+    polygonOffsetUnits: -2
+  });
+  m.userData.noWeathering = true;
+  return m;
+}
+
+/** Baie d'arrêt peinte : cadre jaune en tirets et inscription au sol (4,2 × 18 m) */
+let stopBayTexture: THREE.CanvasTexture | null = null;
+function getStopBayTexture(): THREE.CanvasTexture {
+  if (stopBayTexture) return stopBayTexture;
+  const c = document.createElement('canvas');
+  c.width = 256;
+  c.height = 1024;
+  const ctx = c.getContext('2d')!;
+  ctx.clearRect(0, 0, 256, 1024);
+  const pxPerM = 1024 / 18;
+  const paint = (x: number, y: number, w: number, h: number) => {
+    // Peinture usée : quelques manques
+    ctx.fillStyle = 'rgba(242,190,48,0.92)';
+    ctx.fillRect(x, y, w, h);
+    ctx.fillStyle = 'rgba(0,0,0,1)';
+    ctx.globalCompositeOperation = 'destination-out';
+    for (let i = 0; i < (w * h) / 60; i++) {
+      const px = x + ((i * 37) % Math.max(1, w));
+      const py = y + ((i * 91) % Math.max(1, h));
+      ctx.globalAlpha = 0.25 + ((i * 13) % 7) / 14;
+      ctx.fillRect(px, py, 2, 2);
+    }
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = 'source-over';
+  };
+  const line = Math.round(0.14 * pxPerM);
+  // Bords longs en tirets (1 m peint, 0,6 m vide), bords courts pleins
+  for (let y = 0; y < 1024; y += 1.6 * pxPerM) {
+    paint(0, y, line, pxPerM);
+    paint(256 - line, y, line, pxPerM);
+  }
+  paint(0, 0, 256, line);
+  paint(0, 1024 - line, 256, line);
+  // Inscription lisible depuis le poste de conduite (lettres allongées)
+  ctx.save();
+  ctx.translate(128, 512);
+  ctx.scale(1, 2.4);
+  ctx.fillStyle = 'rgba(242,190,48,0.9)';
+  ctx.font = 'bold 54px sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('ARRÊT', 0, -34);
+  ctx.font = 'bold 40px sans-serif';
+  ctx.fillText('TAXI-BE', 0, 30);
+  ctx.restore();
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.anisotropy = 8;
+  stopBayTexture = t;
+  return t;
+}
+
+/**
+ * Hauteur exacte du ruban de chaussée au point monde (x, z) : les sections du ruban sont
+ * perpendiculaires à la route (et non alignées sur l'axe x), puis interpolées linéairement.
+ */
+export function makeRoadSurfaceSampler(road: RoadQuery) {
+  return (x: number, z: number): number => {
+    let zc = z;
+    for (let it = 0; it < 3; it++) {
+      const m = road.getRoadSlopeX(zc);
+      const len = Math.hypot(m, 1);
+      const nx = 1 / len;
+      const nz = -m / len;
+      const s = (x - road.getRoadX(zc)) * nx + (z - zc) * nz;
+      zc = z - nz * s;
+    }
+    const f = (zc - ROAD_Z_START) / ROAD_STEP_Z;
+    const i = Math.floor(f);
+    const z0 = ROAD_Z_START + i * ROAD_STEP_Z;
+    const y0 = road.getRoadY(z0);
+    const y1 = road.getRoadY(z0 + ROAD_STEP_Z);
+    return y0 + (y1 - y0) * (f - i) + ROAD_LIFT;
+  };
+}
 
 /** Indices fournis par la trame de route réelle d'Antananarivo (tanaGeo) */
 export interface TanaWorldHints {
@@ -36,14 +149,6 @@ export interface StopVisual {
   gpsCoords: string;
 }
 
-export interface PotholeVisual {
-  zPos: number;
-  xPos: number;
-  radius: number;
-  mesh: THREE.Group;
-  lastHitTime: number;
-}
-
 export interface ParticleSystem {
   update: (
     dt: number,
@@ -67,12 +172,13 @@ function buildContinuousRoadAndTerrain(
   routeLength: number,
   isGolden: boolean,
   tana?: TanaWorldHints
-) {
-  const zStart = -120;
-  const zEnd = routeLength + 320;
-  const stepZ = 6;
+): { roadMat: THREE.MeshStandardMaterial; isCobble: boolean } {
+  const zStart = ROAD_Z_START;
+  const zEnd = routeLength + WORLD_Z_AFTER;
+  const termini = roadTermini(road);
+  const stepZ = ROAD_STEP_Z;
   const numSteps = Math.floor((zEnd - zStart) / stepZ);
-  const roadHalfW = 6.2;
+  const roadHalfW = LINE_ROAD_HALF_WIDTH;
   const curbW = 1.05;
 
   const isCobble = line.id === 'ligne-194';
@@ -92,7 +198,7 @@ function buildContinuousRoadAndTerrain(
   for (let i = 0; i <= numSteps; i++) {
     const z = zStart + i * stepZ;
     const rx = road.getRoadX(z);
-    const ry = road.getRoadY(z) + 0.04;
+    const ry = road.getRoadY(z) + ROAD_LIFT;
     const slopeX = road.getRoadSlopeX(z);
     const len = Math.hypot(slopeX, 1);
     const nx = 1 / len;
@@ -126,14 +232,18 @@ function buildContinuousRoadAndTerrain(
   const dashCount = Math.floor(numSteps / 2);
   const dashMesh = new THREE.InstancedMesh(
     new THREE.PlaneGeometry(0.2, stepZ * 0.88),
-    new THREE.MeshBasicMaterial({ color: 0xf4a236 }),
+    roadPaintMaterial(0xe39b2f),
     dashCount
   );
+  dashMesh.receiveShadow = true;
   const dummy = new THREE.Object3D();
-  for (let i = 0; i < dashCount; i++) {
-    const z = zStart + i * 2 * stepZ + stepZ * 0.5;
+  let nDash = 0;
+  for (let k = 0; k < dashCount; k++) {
+    const z = zStart + k * 2 * stepZ + stepZ * 0.5;
+    if (inRingSpan(termini, z, 24)) continue;
+    const i = nDash++;
     const rx = road.getRoadX(z);
-    const ry = road.getRoadY(z) + 0.065;
+    const ry = road.getRoadY(z) + ROAD_PAINT_LIFT;
     const yaw = Math.atan2(road.getRoadSlopeX(z), 1);
     const pitch = -Math.atan2((road.getRoadY(z + 1) - road.getRoadY(z - 1)) / 2, 1);
 
@@ -143,6 +253,7 @@ function buildContinuousRoadAndTerrain(
     dummy.updateMatrix();
     dashMesh.setMatrixAt(i, dummy.matrix);
   }
+  dashMesh.count = nDash;
   dashMesh.instanceMatrix.needsUpdate = true;
   worldGroup.add(dashMesh);
 
@@ -151,17 +262,14 @@ function buildContinuousRoadAndTerrain(
   const zebraGeo = new THREE.PlaneGeometry(0.55, 2.2);
   const zebraCount = stopZs.length * 9;
   if (zebraCount > 0) {
-    const zebraMesh = new THREE.InstancedMesh(
-      zebraGeo,
-      new THREE.MeshBasicMaterial({ color: 0xf5f5f4, transparent: true, opacity: 0.72 }),
-      zebraCount
-    );
+    const zebraMesh = new THREE.InstancedMesh(zebraGeo, roadPaintMaterial(0xdedad1), zebraCount);
+    zebraMesh.receiveShadow = true;
     let zIdx = 0;
     for (const sz of stopZs) {
       const cwZ = sz + 11.5;
       if (cwZ >= routeLength - 15) continue;
       const rx = road.getRoadX(cwZ);
-      const ry = road.getRoadY(cwZ) + 0.068;
+      const ry = road.getRoadY(cwZ) + ROAD_PAINT_LIFT;
       const slopeX = road.getRoadSlopeX(cwZ);
       const yaw = Math.atan2(slopeX, 1);
       const pitch = -Math.atan2((road.getRoadY(cwZ + 1) - road.getRoadY(cwZ - 1)) / 2, 1);
@@ -230,7 +338,7 @@ function buildContinuousRoadAndTerrain(
   // Urban streetlamps ("lampadaires") along Antananarivo streets
   if (tana) {
     const lampSpots: { x: number; y: number; z: number; yaw: number; side: number }[] = [];
-    for (let z = 45; z < routeLength - 40; z += 48) {
+    for (let z = 45 - 48 * 18; z < routeLength + WORLD_Z_AFTER - 60; z += 48) {
       if (
         line.id === 'ligne-119' &&
         z > tana.sectors.tunnelStart - 12 &&
@@ -239,6 +347,10 @@ function buildContinuousRoadAndTerrain(
         continue;
       }
       const side = Math.floor(z / 48) % 2 === 0 ? 1 : -1;
+      if (z > routeLength - 40 || z < 45) {
+        const lx = road.getRoadX(z) + side * 7.35;
+        if (inTerminusFootprint(termini, lx, z, 4)) continue;
+      }
       lampSpots.push({
         x: road.getRoadX(z) + side * 7.35,
         y: road.getRoadY(z) + 0.08,
@@ -301,21 +413,23 @@ function buildContinuousRoadAndTerrain(
     const nx = 1 / len;
     const nz = -slopeX / len;
 
+    if (inRingSpan(termini, z, 19.2)) continue;
     const target = i % 2 === 0 ? curbRed : curbWhite;
-    const idx = i % 2 === 0 ? lr : lw;
-    if (i % 2 === 0) lr += 2;
-    else lw += 2;
 
     dummy.rotation.order = 'YXZ';
     dummy.rotation.set(pitch, yaw, 0);
 
-    dummy.position.set(rx + nx * (roadHalfW + curbW * 0.45), ry, z + nz * (roadHalfW + curbW * 0.45));
-    dummy.updateMatrix();
-    target.setMatrixAt(idx, dummy.matrix);
-
-    dummy.position.set(rx - nx * (roadHalfW + curbW * 0.45), ry, z - nz * (roadHalfW + curbW * 0.45));
-    dummy.updateMatrix();
-    target.setMatrixAt(idx + 1, dummy.matrix);
+    for (const side of [1, -1]) {
+      if (inApronOpening(termini, z, side, -0.5)) continue;
+      dummy.position.set(
+        rx + side * nx * (roadHalfW + curbW * 0.45),
+        ry,
+        z + side * nz * (roadHalfW + curbW * 0.45)
+      );
+      dummy.updateMatrix();
+      if (i % 2 === 0) target.setMatrixAt(lr++, dummy.matrix);
+      else target.setMatrixAt(lw++, dummy.matrix);
+    }
   }
   curbRed.count = lr;
   curbWhite.count = lw;
@@ -326,32 +440,31 @@ function buildContinuousRoadAndTerrain(
   worldGroup.add(curbRed);
   worldGroup.add(curbWhite);
 
-  // Sculpted Terrain Ribbon with biome-aware elevation
+  // Sol : herbe rase des Hautes Terres et latérite mêlées (render/terrainMaterial),
+  // textures en tuiles de 8 m posées en coordonnées route
   const lateriteTex = createLateriteTexture(line.groundHex);
-  lateriteTex.repeat.set(14, numSteps * 0.25);
+  lateriteTex.repeat.set(1, 1);
+  const grassTex = createGrassTexture();
+  grassTex.anisotropy = 8;
   const terrainMat = new THREE.MeshStandardMaterial({
     map: lateriteTex,
     roughness: 0.94,
     metalness: 0.02
   });
+  applyTerrainBlend(terrainMat, grassTex);
+  const lakeLK = line.hasLakeAnosy ? lakePlacement(tana?.sectors, road) : null;
+  const lakeBasinW = lakeLK ? makeLakeBasin(tana?.sectors, road) : null;
+  const lakeSideW = tana ? tana.sectors.lakeSide : 1;
 
-  const offsets = tana
-    ? [-260, -180, -120, -70, -34, -14, -6.6, 6.6, 14, 34, 70, 120, 180, 260]
-    : [-150, -98, -56, -28, -14, -6.6, 6.6, 14, 28, 56, 98, 150];
-  const offSpan = Math.max(...offsets.map((o) => Math.abs(o)));
+  // Relief partagé avec roadOverhaul : maisons, arbres et étals tombent pile sur ce maillage
+  const relief = terrainRelief(line, tana?.sectors, road);
+  const offsets = relief.cols;
   const roadColIdx = offsets.findIndex((o) => Math.abs(o) < 8);
   const cols = offsets.length;
   const tPos: number[] = [];
   const tUvs: number[] = [];
+  const tEarth: number[] = [];
   const tIdx: number[] = [];
-
-  const tunnelRibbonStart = tana ? tana.sectors.tunnelStart : 660;
-  const tunnelRibbonEnd = tana ? tana.sectors.tunnelEnd : 960;
-  const lakeRibbonStart = tana ? tana.sectors.lakeStart : 1160;
-  const lakeRibbonEnd = tana ? tana.sectors.lakeEnd : 1640;
-  const lakeSide = tana ? tana.sectors.lakeSide : 1;
-  const paddyStart = line.id === 'kofmad-rn7' ? 420 : (tana ? tana.sectors.campusFrom - 80 : 420);
-  const paddyEnd = line.id === 'kofmad-rn7' ? 1300 : routeLength + 320;
 
   for (let i = 0; i <= numSteps; i++) {
     const z = zStart + i * stepZ;
@@ -362,41 +475,32 @@ function buildContinuousRoadAndTerrain(
     const nx = 1 / len;
     const nz = -slopeX / len;
 
+    const hs = offsets.map((off) => relief.hAt(z, off));
     for (let c = 0; c < cols; c++) {
       const off = offsets[c];
-      const absOff = Math.abs(off);
-      let h = -0.12;
+      const h = hs[c];
+      const wx = rx + nx * off;
+      const wz = z + nz * off;
+      tPos.push(wx, ry + h, wz);
+      tUvs.push(off / 8, z / 8);
 
-      if (absOff > 10) {
-        const hillNoise =
-          Math.sin(z * 0.015 + off * 0.045) * 6.5 +
-          Math.cos(z * 0.031 - off * 0.06) * 3.8 +
-          Math.sin(z * 0.007 + off * 0.02) * 8.0;
-
-        if (line.id === 'ligne-119' && z > tunnelRibbonStart && z < tunnelRibbonEnd) {
-          h = absOff > 12 ? 12 + (absOff - 12) * 0.35 + hillNoise * 0.3 : 0.2;
-        } else if (
-          line.hasLakeAnosy &&
-          (lakeSide > 0 ? off > 12 : off < -12) &&
-          z > lakeRibbonStart &&
-          z < lakeRibbonEnd
-        ) {
-          h = absOff > 85 ? Math.max(0, hillNoise + 10) : -0.9;
-        } else if (line.id === 'kofmad-rn7' && z > 180 && z < 360) {
-          h = -4.2;
-        } else if (line.hasRicePaddies && off < -12 && z > paddyStart && z < paddyEnd) {
-          h = -1.8 - Math.min(3.8, (absOff - 14) * 0.055);
-        } else {
-          const distFactor = Math.min(1, (absOff - 10) / 55);
-          const ridgeLift = absOff > 45 ? (absOff - 45) * 0.24 : 0;
-          h =
-            (hillNoise * 0.72 + ridgeLift) * distFactor +
-            (line.id === 'ligne-194' ? 5.2 * distFactor : 0);
-        }
+      // Part de terre nue : plaques au hasard, talus raides érodés, accotements poussiéreux,
+      // pelouses autour du lac Anosy, rizières vertes
+      const c0 = Math.max(0, c - 1);
+      const c1 = Math.min(cols - 1, c + 1);
+      const slope = Math.abs(hs[c1] - hs[c0]) / Math.max(1, Math.abs(offsets[c1] - offsets[c0]));
+      let e =
+        0.2 +
+        (valueNoise2(wx * 0.011, wz * 0.011) - 0.5) * 0.75 +
+        (valueNoise2(wx * 0.043 + 7.3, wz * 0.043) - 0.5) * 0.35 +
+        Math.min(0.5, Math.max(0, slope - 0.35) * 0.6);
+      if (Math.abs(off) <= 14.5) e = Math.max(e, 0.72);
+      if (lakeBasinW && Math.sign(off) === lakeSideW) {
+        const w = lakeBasinW(wx, wz);
+        e = e * (1 - w) + 0.05 * w;
       }
-
-      tPos.push(rx + nx * off, ry + h, z + nz * off);
-      tUvs.push((off + offSpan) / (offSpan * 2), i / numSteps);
+      if (line.hasRicePaddies && off < -12 && h < -1.7) e = 0.04;
+      tEarth.push(Math.min(1, Math.max(0, e)));
     }
 
     if (i < numSteps) {
@@ -415,12 +519,15 @@ function buildContinuousRoadAndTerrain(
   const terrainGeo = new THREE.BufferGeometry();
   terrainGeo.setAttribute('position', new THREE.Float32BufferAttribute(tPos, 3));
   terrainGeo.setAttribute('uv', new THREE.Float32BufferAttribute(tUvs, 2));
+  terrainGeo.setAttribute('earth', new THREE.Float32BufferAttribute(tEarth, 1));
   terrainGeo.setIndex(tIdx);
   terrainGeo.computeVertexNormals();
 
   const terrainMesh = new THREE.Mesh(terrainGeo, terrainMat);
   terrainMesh.receiveShadow = true;
   worldGroup.add(terrainMesh);
+
+  return { roadMat, isCobble };
 }
 
 /**
@@ -910,14 +1017,23 @@ export function buildMalagasyWorld(
   tana?: TanaWorldHints
 ): {
   stopVisuals: StopVisual[];
-  potholes: PotholeVisual[];
+  potholeField: PotholeField;
+  roadSurfaceY: (x: number, z: number) => number;
   particles: ParticleSystem;
   clouds: THREE.Group;
 } {
   const worldGroup = new THREE.Group();
   scene.add(worldGroup);
 
-  buildContinuousRoadAndTerrain(worldGroup, line, road, routeLength, isGolden, tana);
+  const { roadMat, isCobble } = buildContinuousRoadAndTerrain(
+    worldGroup,
+    line,
+    road,
+    routeLength,
+    isGolden,
+    tana
+  );
+  const roadSurfaceY = makeRoadSurfaceSampler(road);
 
   const tunnelStart = tana ? tana.sectors.tunnelStart : 760;
   const tunnelEnd = tana ? tana.sectors.tunnelEnd : 825;
@@ -1223,27 +1339,24 @@ export function buildMalagasyWorld(
     const sY = road.getRoadY(sZ);
     const yaw = Math.atan2(road.getRoadSlopeX(sZ), 1);
 
-    // Outbound (Aller -X) stop bay
+    // Baie d'arrêt peinte au sol, voie aller (-X) : inscription lisible en arrivant
     const zoneGeo = new THREE.PlaneGeometry(4.2, 18);
-    const zoneMat = new THREE.MeshBasicMaterial({
-      color: 0x2e8b57,
-      transparent: true,
-      opacity: 0.42,
-      side: THREE.DoubleSide
-    });
+    const zoneMat = roadPaintMaterial(0xffffff, getStopBayTexture());
     const zoneMesh = new THREE.Mesh(zoneGeo, zoneMat);
     zoneMesh.rotation.order = 'YXZ';
-    zoneMesh.rotation.y = yaw;
+    zoneMesh.rotation.y = yaw + Math.PI;
     zoneMesh.rotation.x = -Math.PI / 2;
-    zoneMesh.position.set(sX - 3.6, sY + 0.08, sZ);
+    zoneMesh.position.set(sX - 3.6, sY + ROAD_PAINT_LIFT, sZ);
+    zoneMesh.receiveShadow = true;
     worldGroup.add(zoneMesh);
 
-    // Return (Retour +X) stop bay marker & sign
+    // Voie retour (+X)
     const returnZone = new THREE.Mesh(zoneGeo, zoneMat);
     returnZone.rotation.order = 'YXZ';
     returnZone.rotation.y = yaw;
     returnZone.rotation.x = -Math.PI / 2;
-    returnZone.position.set(sX + 3.6, sY + 0.08, sZ);
+    returnZone.position.set(sX + 3.6, sY + ROAD_PAINT_LIFT, sZ);
+    returnZone.receiveShadow = true;
     worldGroup.add(returnZone);
 
     const returnPole = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.08, 3.3, 8), whiteWoodMat);
@@ -1254,7 +1367,8 @@ export function buildMalagasyWorld(
     );
     returnSign.position.set(sX + 7.6, sY + 3.25, sZ - 5.2);
     returnSign.rotation.y = yaw;
-    worldGroup.add(returnPole, returnSign);
+    // (pas de poteau planté sur l'aire d'une gare routière)
+    if (!inTerminusFootprint(roadTermini(road), sX + 7.6, sZ - 5.2)) worldGroup.add(returnPole, returnSign);
 
     const shelter = new THREE.Group();
     shelter.position.set(sX - 7.8, sY, sZ);
@@ -1328,36 +1442,30 @@ export function buildMalagasyWorld(
     });
   });
 
-  // Lavaka (Potholes) — aligned with real stopZs
-  const potholes: PotholeVisual[] = [];
-  const potholeMat = new THREE.MeshStandardMaterial({ color: 0x161210, roughness: 1.0 });
-  const potholeRimMat = new THREE.MeshStandardMaterial({ color: 0x7c2d12, roughness: 0.95 });
-
-  const potholeStep = Math.floor(82 / Math.max(0.35, line.potholeDensity));
-  for (let z = 110; z < routeLength - 80; z += potholeStep) {
-    const nearStop = stopZs.some((sz) => Math.abs(sz - z) < 28);
-    if (nearStop) continue;
-
-    const laneOffset = ((z * 17) % 9.2) - 4.6;
-    const rX = road.getRoadX(z);
-    const rY = road.getRoadY(z);
-
-    const phGroup = new THREE.Group();
-    const rim = new THREE.Mesh(new THREE.CylinderGeometry(1.3, 1.4, 0.06, 12), potholeRimMat);
-    const hole = new THREE.Mesh(new THREE.CylinderGeometry(0.98, 1.05, 0.08, 12), potholeMat);
-    hole.position.y = 0.015;
-    phGroup.add(rim, hole);
-    phGroup.position.set(rX + laneOffset, rY + 0.055, z);
-    worldGroup.add(phGroup);
-
-    potholes.push({
-      zPos: z,
-      xPos: laneOffset,
-      radius: 1.3,
-      mesh: phGroup,
-      lastHitTime: 0
-    });
-  }
+  // Lavaka (nids-de-poule) : de vrais trous creusés dans la chaussée, groupés en
+  // « sites » abîmés, surtout dans les traces de roues. Jamais près des arrêts,
+  // des passages piétons ni (RN7) sur le pont de l'Ikopa.
+  const avoidZ = [
+    ...stopZs.flatMap((sz) => [sz, sz + 11.5]),
+    ...[0.22, 0.49, 0.76].map((r) => routeLength * r)
+  ];
+  const lineSeed = [...line.id].reduce((acc, ch) => (acc * 31 + ch.charCodeAt(0)) >>> 0, 7);
+  const isRural = line.id === 'kofmad-rn7';
+  const holes = generateLineHoles({
+    routeLength,
+    density: line.potholeDensity,
+    avoidZ,
+    seed: lineSeed,
+    worldAt: (z, lane) => ({ x: road.getRoadX(z) + lane, z }),
+    surfaceY: roadSurfaceY,
+    wetRatio: isRural ? 0.42 : 0.3,
+    depthScale: isRural ? 1.2 : 1
+  }).filter((h) => !(isRural && h.z > 170 && h.z < 360));
+  const potholeField = new PotholeField(holes);
+  worldGroup.add(buildPotholeMeshes(holes, roadSurfaceY, { cobble: isCobble }));
+  patchRoadMaterial(roadMat, potholeField, {
+    lineWear: { width: LINE_ROAD_HALF_WIDTH * 2, tile: 6.5 }
+  });
 
   // Particle System — fumée diesel et poussière de latérite en sprites doux
   // qui gonflent et s'estompent ; pétales de jacaranda en petites lamelles.
@@ -1465,7 +1573,7 @@ export function buildMalagasyWorld(
     }
   };
 
-  return { stopVisuals, potholes, particles, clouds };
+  return { stopVisuals, potholeField, roadSurfaceY, particles, clouds };
 }
 
 /** Bouffée de fumée : disque doux irrégulier (alpha), teinté par le SpriteMaterial */

@@ -15,7 +15,8 @@ import {
 } from '../engine/vehiclePhysics';
 import { buildMalagasyWorld, StopVisual } from '../engine/malagasyWorld';
 import { getRouteFrame } from '../engine/tanaGeo';
-import { buildTanaCity } from '../engine/tanaCity';
+import { buildTanaCity, tanaCrossStreets, tanaLandmarkObstacles, tanaSkylineHills } from '../engine/tanaCity';
+import { createCityStreamer, primeCityStreamer, type Obstacle } from '../engine/city/cityStreamer';
 import { shapeRoad, clearRoadsideObjects, buildRoadOverhaul } from '../engine/roadOverhaul';
 import { buildGhostTaxibe, GhostTaxibeRig, shortestAngle } from '../engine/ghostTaxibe';
 import type { PlayerSnapshot } from '../net/protocol';
@@ -23,6 +24,20 @@ import { readGraphicsQuality } from '../engine/graphicsQuality';
 import { Atmosphere, createAtmosphereSettings, sunDirection } from '../engine/render/atmosphere';
 import { PostPipeline } from '../engine/render/postPipeline';
 import { enhanceSurfaces } from '../engine/render/surfaceDetail';
+import { PotholeFx } from '../engine/road/potholes';
+import { CameraShake } from '../engine/road/cameraShake';
+import {
+  makeTermini,
+  ringTrafficPath,
+  roadTermini,
+  terminusZoneAt,
+  toLocal,
+  withTermini,
+  type RingPath,
+  type Terminus
+} from '../engine/terminus';
+import { buildTerminusStations, shortName } from '../engine/terminusStation';
+import { buildHillTown } from '../engine/city/hillTown';
 
 export type CameraMode = 'chase' | 'cockpit' | 'drone';
 export type CockpitAction = 'beer' | 'toka' | 'cigarette';
@@ -107,6 +122,8 @@ interface TrafficCar {
   type: '2cv' | '4l' | 'brousse';
   length: number;
   lastHitTime: number;
+  /** Tour du rond-point d'une gare routière en cours (abscisse s sur le trajet) */
+  ring: { t: Terminus; path: RingPath; s: number } | null;
 }
 
 interface PedestrianCrossing {
@@ -289,15 +306,37 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
     };
     // Route adoucie (cap max ~25°) : fini les arbres/bâtiments qui finissent sur la chaussée
     const shapedFlag = routeFrame as unknown as { shaped?: boolean } | null;
+    // Au bout de la ligne, la route file tout droit jusqu'au rond-point de la gare routière
     if (routeFrame && shapedFlag && !shapedFlag.shaped) {
-      routeFrame.road = shapeRoad(routeFrame.road, line, routeFrame.totalLength);
+      routeFrame.road = withTermini(
+        shapeRoad(routeFrame.road, line, routeFrame.totalLength),
+        routeFrame.totalLength
+      );
       shapedFlag.shaped = true;
     }
-    const road: RoadQuery = routeFrame ? routeFrame.road : legacyRoad;
+    const road: RoadQuery = routeFrame ? routeFrame.road : withTermini(legacyRoad, ROUTE_LENGTH);
     const routeLength = routeFrame ? routeFrame.totalLength : ROUTE_LENGTH;
+    const termini = roadTermini(road) ?? makeTermini(road, routeLength);
+    // Trajet des voitures au rond-point de chaque gare ([départ, arrivée] comme termini)
+    const ringPaths: RingPath[] = termini.map((t) => ringTrafficPath(t));
+    // Tunnel d'Ambohijatovo (ligne 119) : 1 sous la voûte, 0 à 40 m des portails — la vue
+    // drone y descend au niveau d'une caméra de poursuite (sinon la colline cache le taxibe)
+    const tunnelSpan: readonly [number, number] | null =
+      line.id !== 'ligne-119'
+        ? null
+        : routeFrame
+          ? routeFrame.sectors.tunnelEnd > routeFrame.sectors.tunnelStart
+            ? [routeFrame.sectors.tunnelStart, routeFrame.sectors.tunnelEnd]
+            : null
+          : [760, 825];
+    const tunnelCover = (z: number) =>
+      tunnelSpan
+        ? THREE.MathUtils.smoothstep(z, tunnelSpan[0] - 46, tunnelSpan[0] - 6) *
+          (1 - THREE.MathUtils.smoothstep(z, tunnelSpan[1] + 6, tunnelSpan[1] + 46))
+        : 0;
 
     // --- 4. BUILD MADAGASCAR SCENERY, LANDMARKS, STOPS & POTHOLES ---
-    const { stopVisuals, potholes, particles, clouds } = buildMalagasyWorld(
+    const { stopVisuals, potholeField, particles, clouds } = buildMalagasyWorld(
       scene,
       line,
       road,
@@ -308,9 +347,21 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
     // Les nuages sont désormais dessinés (et éclairés) par le ciel de l'atmosphère
     clouds.visible = false;
 
+    const cityObstacles: Obstacle[] = [];
     if (routeFrame) {
       const city = buildTanaCity(scene, line, routeFrame, isGolden);
       clearRoadsideObjects(city, road);
+      // Jacarandas (après dégagement de la chaussée) : les maisons laissent la place aux arbres
+      const m4 = new THREE.Matrix4();
+      city.traverse((o) => {
+        const im = o as THREE.InstancedMesh;
+        if (!im.isInstancedMesh || im.name !== 'jacarandaTrunk') return;
+        for (let i = 0; i < im.count; i++) {
+          im.getMatrixAt(i, m4);
+          cityObstacles.push({ x: m4.elements[12], z: m4.elements[14], r: 3.6 });
+        }
+      });
+      cityObstacles.push(...tanaLandmarkObstacles(line, routeFrame));
     }
     const overhaul = buildRoadOverhaul(
       scene,
@@ -318,8 +369,29 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
       road,
       routeLength,
       stopVisuals.map((s) => s.zPos),
-      routeFrame ? routeFrame.sectors : undefined
+      routeFrame ? routeFrame.sectors : undefined,
+      (x, z, r) => potholeField.isNear(x, z, r)
     );
+    for (const t of overhaul.trees) cityObstacles.push({ x: t.x, z: t.z, r: 2.4 });
+
+    // Gares routières des deux terminus : rond-point de demi-tour, quai, gare, parking
+    buildTerminusStations(scene, line, termini, { shadows: shadowsOn });
+
+    // Maisons de Tana générées en flux autour du bus (rangées de rue + collines)
+    const skylineHills = routeFrame ? tanaSkylineHills(routeFrame) : [];
+    const cityStreamer = createCityStreamer(scene, line, road, routeLength, {
+      frame: routeFrame ?? undefined,
+      stopZs: stopVisuals.map((s) => s.zPos),
+      maxAnisotropy: renderer.capabilities.getMaxAnisotropy(),
+      shadows: shadowsOn,
+      obstacles: cityObstacles,
+      hills: skylineHills,
+      crossStreets: routeFrame ? tanaCrossStreets(line, routeFrame) : []
+    });
+    // Au-delà des rangées de rue : les mille collines couvertes de maisons jusqu'à l'horizon
+    if (routeFrame) {
+      buildHillTown(scene, line, routeFrame, { hills: skylineHills, obstacles: cityObstacles, tier: quality.tier });
+    }
 
     // --- 5. BUILD DENSE, INTELLIGENT MALAGASY TRAFFIC ---
     // Densité modulée par le profil graphique (Low divise par deux le trafic)
@@ -365,13 +437,27 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
         mesh,
         type: carType,
         length,
-        lastHitTime: 0
+        lastHitTime: 0,
+        ring: null
       });
     }
 
     // --- 6. BUILD PLAYER TAXIBE MODEL RIG ---
     const taxibe = buildMalagasyTaxibe(vehicle, line);
     scene.add(taxibe.root);
+    // Position réelle des roues (repère du véhicule) pour le contact avec les nids-de-poule
+    const wheelLocal = taxibe.wheelMeshes.map((wm) => {
+      const pivot = wm.parent ?? wm;
+      return [pivot.position.x, pivot.position.z] as const;
+    });
+    // Gerbes de gravillons / d'eau boueuse et secousse de caméra au passage des trous
+    const potholeFx = new PotholeFx();
+    scene.add(potholeFx.group);
+    const camShake = new CameraShake();
+    const chaseCamBase = new THREE.Vector3();
+    const impactPos = new THREE.Vector3();
+    const impactFwd = new THREE.Vector3();
+    let lastBigHitAt = -Infinity;
 
     // Animated pedestrians wait beside and cross at three marked road crossings.
     const pedestrianCrossings: PedestrianCrossing[] = [0.22, 0.49, 0.76].map((ratio, index) => {
@@ -469,8 +555,29 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
     window.addEventListener('keydown', handleKeyDown);
     window.addEventListener('keyup', handleKeyUp);
 
-    // --- 8. SIMULATION, TERMINUS U-TURN & PHYSICS STATE ---
+    // --- 8. SIMULATION & PHYSICS STATE (demi-tour au rond-point des gares routières) ---
     const phys = createInitialPhysicsState(40, -2.6);
+    // Outil de mise au point (dev uniquement, retiré du build) : téléporter le taxibe,
+    // poser une caméra libre
+    const debugCam = { on: false, pos: [0, 0, 0], look: [0, 0, 0] };
+    if (import.meta.env.DEV) {
+      (window as unknown as { __taxibeDebug?: unknown }).__taxibeDebug = {
+        phys,
+        routeLength,
+        potholeField,
+        road,
+        wheelLocal,
+        camShake,
+        potholeFx,
+        debugCam,
+        scene,
+        THREE,
+        stopZs: stopVisuals.map((s) => s.zPos),
+        sectors: routeFrame ? routeFrame.sectors : undefined,
+        termini,
+        trafficCars
+      };
+    }
     const exhaustWorldPos = new THREE.Vector3();
 
     let lapCount = 1;
@@ -481,15 +588,15 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
     let stopAlightCount = 0;
     let stopBoardCount = 0;
     let doorSlideOffset = 0;
-    let receveurMessage = `Ligne ${line.number} prête ! Direction ${line.stops[line.stops.length - 1]?.name ?? line.stops[0].name
-      } — Mandrosoa tompoko ô !`;
+    let receveurMessage = `Vonona ny zotra ${line.number}! Mankany ${line.stops[line.stops.length - 1]?.name ?? line.stops[0].name
+      } — Mandrosoa tompoko ô!`;
     let receveurMood: 'call' | 'board' | 'go' | 'warn' = 'call';
     let lastWhistleStopId = '';
     let thirst = 38;
     let stress = 32;
     let intoxication = 0;
     let cigaretteCount = 5;
-    let cockpitMessage = 'Touches 1 / 2 / 3 : boire ou fumer, même en roulant.';
+    let cockpitMessage = 'Bokotra 1 / 2 / 3: misotro na mifoka, na dia mandeha aza ny fiara.';
     let worldEventMessage = '';
     let worldEventType: TelemetryState['worldEventType'] = null;
     let worldEventTimer = 0;
@@ -501,16 +608,21 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
     let headDrinkTilt = 0;
     const busDoorWorld = new THREE.Vector3();
 
-    // Smooth Terminus U-turn state (prevents cross-map teleportation)
-    let uTurnActive = false;
-    let uTurnProgress = 0;
-    let uTurnStartDir: 1 | -1 = 1;
-    let uTurnAnchorZ = 0;
-    let uTurnStartLane = -2.6;
-    let uTurnTargetLane = 2.6;
+    // Gares routières : terminus attendu (le demi-tour n'y compte qu'une fois par arrivée)
+    let expectTerminus: Terminus['kind'] = 'end';
+    let stationGreeted: Terminus | null = null;
+    // Cap suivi par la caméra, lissé (continu quand le sens de marche s'inverse)
+    let camYaw = 0;
+    let camYawReady = false;
 
-    const resetStopsForDirection = (newDir: 1 | -1) => {
+    // keepServed : arrêt de la gare qu'on vient de desservir à l'arrivée — il reste « fait »
+    // pour le retour (pas de nouvel appel du receveur, ses passagers restés attendent le suivant)
+    const resetStopsForDirection = (newDir: 1 | -1, keepServed: StopVisual | null = null) => {
       stopVisuals.forEach((sv, idx) => {
+        if (idx === 0 || idx === stopVisuals.length - 1) {
+          phys.fuelPercent = Math.min(100, phys.fuelPercent + 35);
+        }
+        if (sv === keepServed) return;
         sv.boardedThisLap = false;
         sv.alightedThisLap = false;
         const stopRoadX = road.getRoadX(sv.zPos);
@@ -528,9 +640,6 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
           rig.group.visible = false;
           resetPersonPose(rig);
         });
-        if (idx === 0 || idx === stopVisuals.length - 1) {
-          phys.fuelPercent = Math.min(100, phys.fuelPercent + 35);
-        }
       });
     };
 
@@ -670,7 +779,7 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
           if (!crossing.completed && crossing.startedAt === null && distance < 82) {
             crossing.startedAt = now;
             crossing.group.visible = true;
-            worldEventMessage = 'Passants sur le passage : ralentissez.';
+            worldEventMessage = "Misy mpandeha an-tongotra eo amin'ny lalan-kiampita: miadana!";
             worldEventType = 'pedestrian';
             worldEventTimer = 3;
           }
@@ -711,7 +820,7 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
           if (activePoliceCheckpoint) {
             activePoliceCheckpoint.lastControlAt = now;
             policeHoldTimer = 0;
-            worldEventMessage = 'Contrôle de police : garez-vous, ne repartez pas.';
+            worldEventMessage = "Fisavana polisy: mijanòna eo amin'ny sisin-dalana, aza miainga!";
             worldEventType = 'police';
             worldEventTimer = 8;
           }
@@ -719,7 +828,7 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
         if (activePoliceCheckpoint) {
           isThrottle = false;
           isBrake = Math.abs(phys.vForward) > 0.7;
-          worldEventMessage = 'Contrôle de police : immobilisez le taxibe.';
+          worldEventMessage = 'Fisavana polisy: ajanòny tsara ny taxibe.';
           worldEventType = 'police';
           worldEventTimer = 1.1;
           if (Math.abs(phys.vForward) <= 0.7) {
@@ -731,13 +840,13 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
               ariaryEarned = Math.max(0, ariaryEarned - fine);
               intoxication = Math.min(intoxication, 10);
               stress = Math.min(100, stress + 14);
-              worldEventMessage = `Contrôle terminé : vous êtes sobre. Amende ${fine.toLocaleString('fr-FR')} Ar.`;
+              worldEventMessage = `Vita ny fisavana: tsy mamo intsony ianao. Lamandy ${fine.toLocaleString('fr-FR')} Ar.`;
               worldEventType = 'police';
               worldEventTimer = 6;
               activePoliceCheckpoint = null;
               policeHoldTimer = 0;
             } else {
-              worldEventMessage = `Contrôle d’alcoolémie en cours… ${Math.ceil(4.5 - policeHoldTimer)} s`;
+              worldEventMessage = `Fitsapana fahamamoana… ${Math.ceil(4.5 - policeHoldTimer)} s`;
               worldEventType = 'police';
               worldEventTimer = 1;
             }
@@ -748,8 +857,8 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
         let activeRoadYaw = 0;
         let activeRoadPitch = 0;
 
-        if (!uTurnActive) {
-          // Normal 4-wheel vehicle physics
+        {
+          // Physique 4 roues ; aux terminus, vraie manœuvre autour du rond-point de la gare
           const stepRes = stepVehiclePhysics(
             phys,
             {
@@ -762,108 +871,92 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
             vehicle,
             line,
             road,
-            potholes,
+            potholeField,
             passengersOnBoard,
             taxibe.wheelBase,
             taxibe.trackWidth,
             taxibe.wheelRadius,
             dt,
-            now
+            now,
+            wheelLocal,
+            termini
           );
 
           soundEngine.updateEngineHum(phys.rpm, isThrottle, false);
 
-          if (stepRes.hitLavakaSeverity > 0) {
-            soundEngine.playLavakaHit();
-            receveurMessage =
-              'Tandremo ny Lavaka Ra-Chauffeur ! Doucement sur les amortisseurs !';
-            receveurMood = 'warn';
+          // Nids-de-poule : on voit, on entend et on sent chaque choc
+          if (stepRes.impacts.length > 0) {
+            const travelYaw = stepRes.roadYaw + phys.headingRel;
+            impactFwd.set(Math.sin(travelYaw), 0, Math.cos(travelYaw));
+            let edgeMax = 0;
+            let wetHit = false;
+            let rimHit = false;
+            for (const im of stepRes.impacts) {
+              impactPos.set(im.x, im.y, im.z);
+              if (im.kind === 'edge') {
+                edgeMax = Math.max(edgeMax, im.strength);
+                if (im.rim > 1.5) rimHit = true;
+                potholeFx.burst(impactPos, im.strength, im.wet, impactFwd, Math.abs(phys.vForward));
+                camShake.kick(im.strength * (im.wheel < 2 ? 1 : 0.8));
+              } else if (im.wet) {
+                wetHit = true;
+                potholeFx.burst(impactPos, 1.2 + Math.abs(phys.vForward) * 0.18, true, impactFwd, Math.abs(phys.vForward));
+                camShake.kick(0.5);
+              } else {
+                camShake.kick(im.strength * 0.5);
+              }
+            }
+            if (edgeMax > 0) soundEngine.playLavakaHit(edgeMax);
+            if (wetHit) soundEngine.playSplash(Math.min(1, 0.35 + Math.abs(phys.vForward) / 14));
+            if (edgeMax > 3 && now - lastBigHitAt > 2500) {
+              lastBigHitAt = now;
+              stress = Math.min(100, stress + Math.min(9, edgeMax * 1.2));
+              receveurMessage = rimHit
+                ? 'Aiiie! Nidona mafy ny kodiarana! Tandremo ny lavaka Ra-Chauffeur, sao ho vaky!'
+                : edgeMax > 5.5
+                  ? 'Aiiie! Tandremo ny lavaka Ra-Chauffeur! Ho simba ny fiara!'
+                  : 'Tandremo ny lavaka Ra-Chauffeur! Moramora kely azafady!';
+              receveurMood = 'warn';
+            }
           } else if (stepRes.hitCurb) {
-            soundEngine.playLavakaHit();
+            soundEngine.playLavakaHit(1.2);
+            camShake.kick(0.9);
           }
 
-          // Trigger smooth Terminus U-Turn instead of teleporting across the map
-          if (phys.routeDir === 1 && phys.z >= routeLength - 12) {
-            uTurnActive = true;
-            uTurnProgress = 0;
-            uTurnStartDir = 1;
-            uTurnAnchorZ = Math.min(routeLength - 8, phys.z);
-            uTurnStartLane = phys.laneOffset;
-            uTurnTargetLane = 2.6;
+          const originName = shortName(line.stops[0]?.name ?? 'fiaingana');
+          const terminusName = shortName(line.stops[line.stops.length - 1]?.name ?? 'terminus');
+          // Entrée dans la gare routière attendue : le receveur annonce le rond-point
+          const stationHere = terminusZoneAt(termini, phys.z);
+          if (stationHere && stationHere.kind === expectTerminus && stationGreeted !== stationHere) {
+            stationGreeted = stationHere;
+            const gareName = stationHere.kind === 'end' ? terminusName : originName;
+            receveurMessage = `Tonga eto amin'ny gara ${gareName} isika! Manaraha ny fihodinana eo aloha mba hiverina.`;
+            receveurMood = 'call';
+          }
+
+          // Demi-tour fait autour du rond-point : la ligne repart dans l'autre sens
+          const turned = stepRes.flipped;
+          if (turned && turned.kind === expectTerminus && phys.routeDir === -turned.arriveDir) {
+            expectTerminus = turned.kind === 'end' ? 'start' : 'end';
+            stationGreeted = null;
             activeStopIdForCycle = '';
-          } else if (phys.routeDir === -1 && phys.z <= 12) {
-            uTurnActive = true;
-            uTurnProgress = 0;
-            uTurnStartDir = -1;
-            uTurnAnchorZ = Math.max(8, phys.z);
-            uTurnStartLane = phys.laneOffset;
-            uTurnTargetLane = -2.6;
-            activeStopIdForCycle = '';
+            const gareStop = turned.kind === 'end' ? stopVisuals[stopVisuals.length - 1] : stopVisuals[0];
+            const gareServed = gareStop && gareStop.boardedThisLap ? gareStop : null;
+            resetStopsForDirection(phys.routeDir, gareServed);
+            if (gareServed) lastWhistleStopId = gareServed.stopId;
+            if (phys.routeDir === 1) {
+              lapCount += 1;
+              receveurMessage = `Dia faha-${lapCount}! Vita ny fihodinana, mankany ${terminusName} indray isika.`;
+            } else {
+              receveurMessage = `Vita ny fihodinana teo amin'ny gara! Miverina mankany ${originName} isika.`;
+            }
+            receveurMood = 'go';
+            soundEngine.playKapokaRoa();
           }
 
           activeRoadYaw = stepRes.roadYaw;
           activeRoadPitch = stepRes.roadPitch;
           totalYaw = stepRes.roadYaw + phys.headingRel;
-        } else {
-          // Smooth semicircular 180-degree turnaround at the terminus
-          uTurnProgress = Math.min(1, uTurnProgress + dt * 0.58);
-          const ease = uTurnProgress * uTurnProgress * (3 - 2 * uTurnProgress);
-          const theta = ease * Math.PI;
-
-          phys.laneOffset = THREE.MathUtils.lerp(
-            uTurnStartLane,
-            uTurnTargetLane,
-            (1 - Math.cos(theta)) * 0.5
-          );
-          phys.z = THREE.MathUtils.clamp(
-            uTurnAnchorZ + uTurnStartDir * Math.sin(theta) * 5.2,
-            2,
-            routeLength - 2
-          );
-          phys.vForward = 3.4;
-          phys.vLateral = 0;
-          phys.steerAngle = 0.42;
-          phys.rpm = THREE.MathUtils.lerp(phys.rpm, 1550, dt * 6);
-          phys.wheelSpin += (3.4 / taxibe.wheelRadius) * dt;
-          phys.chassisPitch = THREE.MathUtils.lerp(phys.chassisPitch, 0, dt * 8);
-          phys.chassisRoll = THREE.MathUtils.lerp(phys.chassisRoll, -0.04, dt * 8);
-
-          soundEngine.updateEngineHum(phys.rpm, true, false);
-
-          const slopeX = road.getRoadSlopeX(phys.z);
-          const startRoadYaw =
-            uTurnStartDir === 1 ? Math.atan2(slopeX, 1) : Math.atan2(-slopeX, -1);
-          activeRoadYaw = startRoadYaw + theta;
-          totalYaw = activeRoadYaw;
-
-          const yBack = road.getRoadY(phys.z - 1.5 * uTurnStartDir);
-          const yFront = road.getRoadY(phys.z + 1.5 * uTurnStartDir);
-          activeRoadPitch = -Math.atan2(((yFront - yBack) / 3.0) * Math.cos(theta), 1);
-
-          if (uTurnProgress >= 1) {
-            uTurnActive = false;
-            const nextDir: 1 | -1 = uTurnStartDir === 1 ? -1 : 1;
-            phys.routeDir = nextDir;
-            phys.laneOffset = uTurnTargetLane;
-            phys.headingRel = 0;
-            phys.yawRate = 0;
-            phys.vLateral = 0;
-            phys.vForward = 2.8;
-
-            resetStopsForDirection(nextDir);
-
-            if (nextDir === 1) {
-              lapCount += 1;
-              receveurMessage = `Tour ${lapCount} — Demi-tour effectué ! Direction ${line.stops[line.stops.length - 1]?.name ?? 'Terminus'
-                } !`;
-            } else {
-              const terminusName = line.stops[line.stops.length - 1]?.name ?? 'Terminus';
-              const originName = line.stops[0]?.name ?? 'Départ';
-              receveurMessage = `Terminus ${terminusName} ! Demi-tour terminé, cap sur ${originName} !`;
-            }
-            receveurMood = 'go';
-            soundEngine.playKapokaRoa();
-          }
         }
 
         // Besoins et interactions cockpit : actions disponibles même pendant la conduite.
@@ -885,16 +978,16 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
             activeCockpitItem = requestedAction;
             actionDuration = COCKPIT_ACTION_TIME;
             cockpitMessage = isToka
-              ? 'Toka gasy : gorgée prise. L’ivresse monte plus vite.'
-              : 'Bière : gorgée prise. La soif diminue.';
+              ? 'Toaka gasy: indray mitelina. Mihamamo haingana kokoa ianao.'
+              : 'Labiera: indray mitelina. Mihena ny hetaheta.';
           } else if (cigaretteCount <= 0) {
-            cockpitMessage = 'Paquet vide : il ne reste plus de cigarettes gasy.';
+            cockpitMessage = 'Lany ny sigara: tsy misy sigara gasy intsony ao anaty fonosana.';
           } else {
             cigaretteCount -= 1;
             stress = Math.max(0, stress - 17);
             activeCockpitItem = 'cigarette';
             actionDuration = COCKPIT_ACTION_TIME;
-            cockpitMessage = `Cigarette gasy allumée • ${cigaretteCount} restante(s).`;
+            cockpitMessage = `Sigara gasy nampirehetina • ${cigaretteCount} sisa.`;
           }
         }
         actionDuration = Math.max(0, actionDuration - dt);
@@ -1032,6 +1125,8 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
           taxibe.wheelMeshes[w].position.y = phys.wheelTravel[w];
         }
 
+        potholeFx.update(dt);
+
         // Update particles
         exhaustWorldPos.copy(taxibe.exhaustLocalPos);
         taxibe.chassis.localToWorld(exhaustWorldPos);
@@ -1047,6 +1142,7 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
 
         clouds.position.x = Math.sin(now * 0.00008) * 18;
         overhaul.update(dt, phys.z);
+        cityStreamer.update(phys.z);
 
         // --- MULTIPLAYER TICK ---
         syncGhosts();
@@ -1072,81 +1168,139 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
         }
 
         // --- INTELLIGENT TRAFFIC UPDATE (FOLLOWING, QUEUING, OVERTAKING & COLLISIONS) ---
+        // Au bout de la ligne, les voitures font le tour du rond-point de la gare routière et
+        // repartent en sens inverse : plus de téléportation ni de voitures figées au terminus.
         const playerMass = 2350 + passengersOnBoard * 72;
-        const playerSpeedSigned =
-          (uTurnActive ? 0 : phys.vForward) * (phys.routeDir === 1 ? 1 : -1);
+        const playerSpeedSigned = phys.vForward * (phys.routeDir === 1 ? 1 : -1);
+        const playerX = road.getRoadX(phys.z) + phys.laneOffset;
 
         for (let i = 0; i < trafficCars.length; i++) {
           const car = trafficCars[i];
           let minAheadGap = Infinity;
           let aheadSpeed = car.baseSpeed;
           let blockedByStoppedBus = false;
+          let targetSpeed = car.baseSpeed;
 
-          // 1. Check distance to other AI cars in the same direction
-          for (let j = 0; j < trafficCars.length; j++) {
-            if (i === j) continue;
-            const other = trafficCars[j];
-            if (other.dir !== car.dir) continue;
-            if (Math.abs(other.laneX - car.laneX) > 1.85) continue;
-
-            const dzAhead = (other.zPos - car.zPos) * car.dir;
-            if (dzAhead > 0 && dzAhead < minAheadGap) {
-              minAheadGap = dzAhead - (car.length + other.length) * 0.5;
-              aheadSpeed = other.currentSpeed;
-            }
-          }
-
-          // 2. Check distance to player's taxi-be if in the same direction & lane
-          if (!uTurnActive && phys.routeDir === car.dir) {
-            const dzPlayer = (phys.z - car.zPos) * car.dir;
-            if (dzPlayer > 0 && Math.abs(phys.laneOffset - car.laneX) < 2.15) {
-              const bumperGap = dzPlayer - (car.length * 0.5 + 3.4);
-              if (bumperGap < minAheadGap) {
-                minAheadGap = bumperGap;
-                aheadSpeed = Math.max(0, phys.vForward);
-                if (aheadSpeed < 1.5) {
-                  blockedByStoppedBus = true;
+          if (car.ring) {
+            // --- Tour du rond-point : on suit la voiture de devant, on cède au taxibe ---
+            const ring = car.ring;
+            for (let j = 0; j < trafficCars.length; j++) {
+              if (i === j) continue;
+              const other = trafficCars[j];
+              let gap = Infinity;
+              if (other.ring) {
+                if (other.ring.t === ring.t && other.ring.s > ring.s) {
+                  gap = other.ring.s - ring.s - (car.length + other.length) * 0.5;
+                }
+              } else if (other.dir === -ring.t.arriveDir) {
+                // Voiture qui vient de ressortir sur la voie de retour
+                const away = ring.path.qJoin - toLocal(ring.t, 0, other.zPos).q;
+                if (away > -2 && away < 30 && Math.abs(other.laneX - other.baseLaneX) < 1.5) {
+                  gap = ring.path.length - ring.s + away - (car.length + other.length) * 0.5;
                 }
               }
+              if (gap < minAheadGap) {
+                minAheadGap = gap;
+                aheadSpeed = other.currentSpeed;
+              }
             }
-          }
-
-          // 3. Overtaking / squeezing past stopped bus if oncoming lane is clear, or yielding to honk
-          let desiredLane = car.baseLaneX;
-          if (honkScatterRef.current > 0 && Math.abs(car.zPos - phys.z) < 28 && car.dir === phys.routeDir) {
-            // Pull slightly closer to curb when player honks
-            desiredLane = car.baseLaneX - car.dir * 0.65;
-          } else if (blockedByStoppedBus && minAheadGap < 18 && minAheadGap > 2) {
-            // Check if oncoming lane is clear before squeezing past
-            let oncomingClear = true;
-            for (let k = 0; k < trafficCars.length; k++) {
-              const opp = trafficCars[k];
-              if (opp.dir === car.dir) continue;
-              const relZ = (opp.zPos - car.zPos) * car.dir;
-              if (relZ > -10 && relZ < 58) {
-                oncomingClear = false;
+            for (const ds of [2.5, 5.5, 8.5, 11.5, 14.5]) {
+              const p = ring.path.at(ring.s + ds);
+              if (Math.hypot(p.x - playerX, p.z - phys.z) < 3.6) {
+                const gap = ds - car.length * 0.5 - 1.2;
+                if (gap < minAheadGap) {
+                  minAheadGap = gap;
+                  aheadSpeed = 0;
+                }
                 break;
               }
             }
-            if (oncomingClear) {
-              desiredLane = -car.dir * 0.45; // Squeeze near center line
-            }
-          }
+            targetSpeed = Math.min(car.baseSpeed, 6.2);
+          } else {
+            const ti = car.dir === 1 ? 1 : 0;
+            const towards = termini[ti];
+            const toJoin = ringPaths[ti].qJoin - toLocal(towards, 0, car.zPos).q;
+            const nearStation = toJoin < 75;
 
-          car.targetLaneX = desiredLane;
-          car.laneX = THREE.MathUtils.lerp(car.laneX, car.targetLaneX, dt * 2.6);
+            // 1. Voitures devant dans le même sens (et celles déjà engagées au rond-point)
+            for (let j = 0; j < trafficCars.length; j++) {
+              if (i === j) continue;
+              const other = trafficCars[j];
+              if (other.ring) {
+                if (other.ring.t === towards && toJoin < 45) {
+                  const gap = toJoin + other.ring.s - (car.length + other.length) * 0.5;
+                  if (gap < minAheadGap) {
+                    minAheadGap = gap;
+                    aheadSpeed = other.currentSpeed;
+                  }
+                }
+                continue;
+              }
+              if (other.dir !== car.dir) continue;
+              if (Math.abs(other.laneX - car.laneX) > 1.85) continue;
+
+              const dzAhead = (other.zPos - car.zPos) * car.dir;
+              if (dzAhead > 0 && dzAhead < minAheadGap) {
+                minAheadGap = dzAhead - (car.length + other.length) * 0.5;
+                aheadSpeed = other.currentSpeed;
+              }
+            }
+
+            // 2. Taxibe du joueur devant dans la même voie (dans tous les sens aux abords des gares)
+            if (phys.routeDir === car.dir || nearStation) {
+              const dzPlayer = (phys.z - car.zPos) * car.dir;
+              if (dzPlayer > 0 && Math.abs(phys.laneOffset - car.laneX) < 2.15) {
+                const bumperGap = dzPlayer - (car.length * 0.5 + 3.4);
+                if (bumperGap < minAheadGap) {
+                  minAheadGap = bumperGap;
+                  aheadSpeed = phys.routeDir === car.dir ? Math.max(0, phys.vForward) : 0;
+                  if (aheadSpeed < 1.5) {
+                    blockedByStoppedBus = true;
+                  }
+                }
+              }
+            }
+
+            // 3. Overtaking / squeezing past stopped bus if oncoming lane is clear, or yielding to honk
+            //    (aux abords d'une gare, chacun reste dans sa voie)
+            let desiredLane = car.baseLaneX;
+            if (nearStation) {
+              desiredLane = car.baseLaneX;
+            } else if (honkScatterRef.current > 0 && Math.abs(car.zPos - phys.z) < 28 && car.dir === phys.routeDir) {
+              // Pull slightly closer to curb when player honks
+              desiredLane = car.baseLaneX - car.dir * 0.65;
+            } else if (blockedByStoppedBus && minAheadGap < 18 && minAheadGap > 2) {
+              // Check if oncoming lane is clear before squeezing past
+              let oncomingClear = true;
+              for (let k = 0; k < trafficCars.length; k++) {
+                const opp = trafficCars[k];
+                if (opp.ring || opp.dir === car.dir) continue;
+                const relZ = (opp.zPos - car.zPos) * car.dir;
+                if (relZ > -10 && relZ < 58) {
+                  oncomingClear = false;
+                  break;
+                }
+              }
+              if (oncomingClear) {
+                desiredLane = -car.dir * 0.45; // Squeeze near center line
+              }
+            }
+
+            car.targetLaneX = desiredLane;
+            car.laneX = THREE.MathUtils.lerp(car.laneX, car.targetLaneX, dt * 2.6);
+            // On ralentit en arrivant au rond-point
+            if (toJoin < 45) targetSpeed = Math.min(targetSpeed, 5.2 + Math.max(0, toJoin) * 0.1);
+          }
 
           // 4. Longitudinal speed controller (IDM-style safe braking to zero in traffic jams)
           const safeStopGap = 4.2;
           const cautionDist = 17.5;
-          let targetSpeed = car.baseSpeed;
-
           if (minAheadGap < cautionDist) {
             if (minAheadGap <= safeStopGap) {
               targetSpeed = 0;
             } else {
               const ratio = (minAheadGap - safeStopGap) / (cautionDist - safeStopGap);
-              targetSpeed = Math.min(car.baseSpeed, aheadSpeed * 0.9 + car.baseSpeed * ratio * 0.55);
+              targetSpeed = Math.min(targetSpeed, aheadSpeed * 0.9 + car.baseSpeed * ratio * 0.55);
             }
           }
 
@@ -1156,52 +1310,61 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
             car.currentSpeed = 0;
           }
 
-          car.zPos += car.dir * car.currentSpeed * dt;
-
-          // Recycle traffic seamlessly ONLY when well outside camera range (> 280m away)
-          if (car.zPos > routeLength - 18) {
-            if (Math.abs(phys.z - car.zPos) > 260 && phys.z > 300) {
-              car.zPos = 35 + ((i * 19) % 120);
-              car.currentSpeed = car.baseSpeed;
-            } else {
-              car.zPos = routeLength - 18;
-              car.currentSpeed = 0;
+          // 5. Avance : sur la ligne, puis autour du rond-point, puis retour dans l'autre sens
+          if (car.ring) {
+            const ring = car.ring;
+            ring.s += car.currentSpeed * dt;
+            if (ring.s >= ring.path.length) {
+              const over = ring.s - ring.path.length;
+              car.dir = car.dir === 1 ? -1 : 1;
+              car.baseLaneX = car.dir === 1 ? -3.05 : 3.05;
+              car.laneX = car.baseLaneX;
+              car.targetLaneX = car.baseLaneX;
+              car.zPos = ring.t.cz + ring.t.arriveDir * (ring.path.qJoin - over);
+              car.ring = null;
             }
-          } else if (car.zPos < 18) {
-            if (Math.abs(phys.z - car.zPos) > 260 && phys.z < routeLength - 300) {
-              car.zPos = routeLength - 35 - ((i * 19) % 120);
-              car.currentSpeed = car.baseSpeed;
-            } else {
-              car.zPos = 18;
-              car.currentSpeed = 0;
+          } else {
+            car.zPos += car.dir * car.currentSpeed * dt;
+            const ti = car.dir === 1 ? 1 : 0;
+            const q = toLocal(termini[ti], 0, car.zPos).q;
+            if (q >= ringPaths[ti].qJoin) {
+              car.ring = { t: termini[ti], path: ringPaths[ti], s: q - ringPaths[ti].qJoin };
             }
           }
 
-          const cX = road.getRoadX(car.zPos);
-          const cY = road.getRoadY(car.zPos);
-          const cYaw = Math.atan2(road.getRoadSlopeX(car.zPos), 1);
-          const cPitch = -Math.atan2(
-            (road.getRoadY(car.zPos + 1.5) - road.getRoadY(car.zPos - 1.5)) / 3,
-            1
-          );
+          if (car.ring) {
+            const p = car.ring.path.at(car.ring.s);
+            car.zPos = p.z;
+            car.laneX = p.x - road.getRoadX(p.z);
+            car.mesh.position.set(p.x, car.ring.t.y + 0.05, p.z);
+            car.mesh.rotation.order = 'YXZ';
+            car.mesh.rotation.y = p.yaw;
+            car.mesh.rotation.x = 0;
+          } else {
+            const cX = road.getRoadX(car.zPos);
+            const cY = road.getRoadY(car.zPos);
+            const cYaw = Math.atan2(road.getRoadSlopeX(car.zPos), 1);
+            const cPitch = -Math.atan2(
+              (road.getRoadY(car.zPos + 1.5) - road.getRoadY(car.zPos - 1.5)) / 3,
+              1
+            );
 
-          car.mesh.position.set(cX + car.laneX, cY + 0.05, car.zPos);
-          car.mesh.rotation.order = 'YXZ';
-          car.mesh.rotation.y = car.dir === 1 ? cYaw : cYaw + Math.PI;
-          car.mesh.rotation.x = car.dir === 1 ? cPitch : -cPitch;
+            car.mesh.position.set(cX + car.laneX, cY + 0.05, car.zPos);
+            car.mesh.rotation.order = 'YXZ';
+            car.mesh.rotation.y = car.dir === 1 ? cYaw : cYaw + Math.PI;
+            car.mesh.rotation.x = car.dir === 1 ? cPitch : -cPitch;
+          }
 
           // Impulse collision check
           const dz = phys.z - car.zPos;
           const dx = phys.laneOffset - car.laneX;
           const halfLenSum = car.type === 'brousse' ? 4.8 : 4.2;
           const halfWidthSum = car.type === 'brousse' ? 2.0 : 1.75;
+          const touching = car.ring
+            ? Math.hypot(dx, dz) < (car.type === 'brousse' ? 4.2 : 3.7)
+            : Math.abs(dz) < halfLenSum && Math.abs(dx) < halfWidthSum;
 
-          if (
-            !uTurnActive &&
-            Math.abs(dz) < halfLenSum &&
-            Math.abs(dx) < halfWidthSum &&
-            now - car.lastHitTime > 1400
-          ) {
+          if (touching && now - car.lastHitTime > 1400) {
             car.lastHitTime = now;
             const carVelSigned = car.dir * car.currentSpeed;
             const relV = (playerSpeedSigned - carVelSigned) * phys.routeDir;
@@ -1219,11 +1382,13 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
             phys.suspensionHealth = Math.max(0, phys.suspensionHealth - Math.min(28, 9 + impactKmh * 0.24));
             phys.fuelPercent = Math.max(0, phys.fuelPercent - Math.min(3, 0.8 + impactKmh * 0.025));
 
-            car.zPos = THREE.MathUtils.clamp(
-              car.zPos - Math.sign(dz || 1) * 5.2,
-              18,
-              routeLength - 18
-            );
+            if (!car.ring) {
+              car.zPos = THREE.MathUtils.clamp(
+                car.zPos - Math.sign(dz || 1) * 5.2,
+                -60,
+                routeLength + 60
+              );
+            }
             car.currentSpeed *= 0.3;
 
             soundEngine.playLavakaHit();
@@ -1233,10 +1398,10 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
               ariaryEarned = Math.max(0, ariaryEarned - repairCost);
               phys.vForward *= impactKmh > 25 ? 0.28 : 0.62;
               stress = Math.min(100, stress + 18);
-              worldEventMessage = `ACCIDENT — choc à ${Math.round(impactKmh)} km/h. Dégâts au taxibe, réparation : ${repairCost.toLocaleString('fr-FR')} Ar.`;
+              worldEventMessage = `LOZA — nifandona tamin'ny ${Math.round(impactKmh)} km/h. Simba ny taxibe, saran'ny fanamboarana: ${repairCost.toLocaleString('fr-FR')} Ar.`;
               worldEventType = 'accident';
               worldEventTimer = 6;
-              receveurMessage = 'Loza e! Accident ! Ralentis et garde tes distances !';
+              receveurMessage = 'Loza e! Nifandona isika! Miadana ary aza manakaiky loatra ny fiara eo aloha!';
             }
             receveurMood = 'warn';
           }
@@ -1255,20 +1420,21 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
           }
 
           // Directional distance ahead along current leg
+          // (au-delà d'un arrêt : distance via le rond-point du terminus)
           let distAhead = (sv.zPos - phys.z) * phys.routeDir;
           if (distAhead < -15) {
             distAhead =
               phys.routeDir === 1
-                ? routeLength - phys.z + (routeLength - sv.zPos)
-                : phys.z + sv.zPos;
+                ? Math.max(0, routeLength - phys.z) + (routeLength - sv.zPos)
+                : Math.max(0, phys.z) + sv.zPos;
           }
-          if (distAhead < minAheadDist) {
+          // Arrêt déjà desservi et dépassé : le HUD passe au suivant
+          if (distAhead < minAheadDist && !(sv.boardedThisLap && distAhead < 0)) {
             minAheadDist = distAhead;
             nextStop = sv;
           }
 
           if (
-            !uTurnActive &&
             distAhead > 20 &&
             distAhead < 65 &&
             !sv.boardedThisLap &&
@@ -1276,13 +1442,13 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
           ) {
             lastWhistleStopId = sv.stopId;
             soundEngine.playReceveurWhistle();
-            receveurMessage = `Arrêt proche : ${sv.name} — « ${sv.malagasyCall} »`;
+            receveurMessage = `Efa akaiky ny fiantsonana ${sv.name} — « ${sv.malagasyCall} »`;
             receveurMood = 'call';
           }
 
           const onRightCurbside =
             phys.routeDir === 1 ? phys.laneOffset < -0.4 : phys.laneOffset > 0.4;
-          if (!uTurnActive && Math.abs(phys.z - sv.zPos) < 12.0 && onRightCurbside) {
+          if (Math.abs(phys.z - sv.zPos) < 12.0 && onRightCurbside) {
             activeStop = sv;
           }
         }
@@ -1343,7 +1509,7 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
                 animatePersonWalk(rig, localP * 14 + i);
               }
             }
-            receveurMessage = `Descente (${stopAlightCount} passagers) à ${activeStop.name}... Miala eto ve !`;
+            receveurMessage = `Midina eto ${activeStop.name} ny mpandeha ${stopAlightCount}... Mialà tsara tompoko!`;
             receveurMood = 'board';
           } else {
             if (!activeStop.alightedThisLap) {
@@ -1376,7 +1542,7 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
                 animatePersonWalk(rig, localP * 14 + i);
               }
             }
-            receveurMessage = `Montée (${stopBoardCount} passagers) à ${activeStop.name}... (+${line.fareAriary} Ar/pers)`;
+            receveurMessage = `Miakatra eto ${activeStop.name} ny mpandeha ${stopBoardCount}... (+${line.fareAriary} Ar isan'olona)`;
             receveurMood = 'board';
           }
 
@@ -1402,9 +1568,9 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
               soundEngine.playKapokaRoa();
             }, 260);
 
-            receveurMessage = `Kapoka roa : ${stopAlightCount} descendus, ${stopBoardCount} montés (+${fareGain.toLocaleString(
+            receveurMessage = `Kapoka roa! ${stopAlightCount} nidina, ${stopBoardCount} niakatra (+${fareGain.toLocaleString(
               'fr-FR'
-            )} Ar) ! Mandeha Ra-Chauffeur !`;
+            )} Ar). Mandeha Ra-Chauffeur!`;
             receveurMood = 'go';
           }
         } else {
@@ -1419,7 +1585,21 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
         // --- DYNAMIC CAMERA TRACKING ---
         const mode = cameraModeRef.current;
         const pPos = taxibe.root.position;
-        const followYaw = uTurnActive ? totalYaw : activeRoadYaw + phys.headingRel * 0.85;
+        // Initialisation immédiate si la caméra vient de spawner à (0,0,0) ou change de mode
+        const camNeedSnap =
+          camera.position.lengthSq() < 1 || camera.userData.lastMode !== mode;
+        camera.userData.lastMode = mode;
+        // Cap suivi : celui de la route (+85 % du cap relatif) en ligne, celui du taxibe dans
+        // une gare routière. Lissé en angle : continu quand le sens de marche s'inverse.
+        const inStation = terminusZoneAt(termini, phys.z, 8) !== null;
+        const camTargetYaw = activeRoadYaw + phys.headingRel * (inStation ? 1 : 0.85);
+        if (!camYawReady || camNeedSnap) {
+          camYaw = camTargetYaw;
+          camYawReady = true;
+        } else {
+          camYaw += shortestAngle(camYaw, camTargetYaw) * (1 - Math.exp(-7 * dt));
+        }
+        const followYaw = camYaw;
 
         const targetNear = mode === 'cockpit' ? 0.05 : 0.35;
         const targetFov = mode === 'cockpit' ? 66 : 58 + Math.min(8, (currentKmh / 90) * 8);
@@ -1429,10 +1609,9 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
           camera.updateProjectionMatrix();
         }
 
-        // Initialisation immédiate si la caméra vient de spawner à (0,0,0) ou change de mode
-        const camNeedSnap =
-          camera.position.lengthSq() < 1 || camera.userData.lastMode !== mode;
-        camera.userData.lastMode = mode;
+        // Secousse (nids-de-poule) appliquée par-dessus la pose lissée de la caméra
+        camShake.update(dt);
+        const shakeGain = mode === 'cockpit' ? 1.5 : mode === 'drone' ? 0.35 : 1;
 
         if (mode === 'chase') {
           const camDist = 10.6;
@@ -1455,11 +1634,14 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
           );
 
           if (camNeedSnap) {
-            camera.position.copy(camTargetPos);
+            chaseCamBase.copy(camTargetPos);
           } else {
             const smoothFactor = 1 - Math.exp(-11 * dt);
-            camera.position.lerp(camTargetPos, smoothFactor);
+            chaseCamBase.lerp(camTargetPos, smoothFactor);
           }
+          camera.position.copy(chaseCamBase);
+          camera.position.x += camShake.rumbleOffset(0) * shakeGain;
+          camera.position.y += (camShake.y + camShake.rumbleOffset(1)) * shakeGain;
 
           camera.lookAt(
             pPos.x + Math.sin(followYaw) * 15,
@@ -1467,8 +1649,8 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
             pPos.z + Math.cos(followYaw) * 15
           );
           // Roulis léger en virage (tiré du steerAngle), pitch dynamique sur freinage/accel
-          camera.rotation.z += -phys.steerAngle * 0.08 * speedFactor;
-          camera.rotation.x += phys.chassisPitch * 0.35;
+          camera.rotation.z += -phys.steerAngle * 0.08 * speedFactor + camShake.roll * shakeGain;
+          camera.rotation.x += phys.chassisPitch * 0.35 + camShake.pitch * shakeGain;
         } else if (mode === 'cockpit') {
           // Positionnée au niveau des yeux du chauffeur (devant le mesh du conducteur)
           const driverEyeLocal = taxibe.driverEyeLocal.clone();
@@ -1490,26 +1672,43 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
           taxibe.chassis.localToWorld(lookTarget);
           camera.lookAt(lookTarget);
           // Roulis & tangage appliqués APRÈS le lookAt (sinon ils sont écrasés).
-          camera.rotation.z += Math.sin(now * 0.0011) * camDrunk * 0.17;
-          camera.rotation.x += Math.sin(now * 0.0007 + 0.6) * camDrunk * 0.05;
+          camera.rotation.z += Math.sin(now * 0.0011) * camDrunk * 0.17 + camShake.roll * shakeGain;
+          camera.rotation.x += Math.sin(now * 0.0007 + 0.6) * camDrunk * 0.05 + camShake.pitch * shakeGain;
+          camera.position.y += (camShake.y * 0.6 + camShake.rumbleOffset(1)) * shakeGain;
+          camera.position.x += camShake.rumbleOffset(0) * shakeGain;
         } else {
-          // Vue drone orientée selon la courbe de la route
+          // Vue drone orientée selon la courbe de la route ; sous le tunnel, pose basse
+          const wTunnel = Math.max(tunnelCover(pPos.z), tunnelCover(pPos.z - Math.cos(followYaw) * 19));
+          const droneDist = THREE.MathUtils.lerp(19, 11, wTunnel);
           const dronePos = new THREE.Vector3(
-            pPos.x - Math.sin(followYaw) * 19,
-            pPos.y + 21,
-            pPos.z - Math.cos(followYaw) * 19
+            pPos.x - Math.sin(followYaw) * droneDist,
+            pPos.y + THREE.MathUtils.lerp(21, 5.2, wTunnel),
+            pPos.z - Math.cos(followYaw) * droneDist
           );
           if (camNeedSnap) {
-            camera.position.copy(dronePos);
+            chaseCamBase.copy(dronePos);
           } else {
-            camera.position.lerp(dronePos, 1 - Math.exp(-6 * dt));
+            chaseCamBase.lerp(dronePos, 1 - Math.exp(-6 * dt));
           }
+          camera.position.copy(chaseCamBase);
+          camera.position.y += camShake.y * shakeGain;
           camera.lookAt(
             pPos.x + Math.sin(followYaw) * 14,
-            pPos.y + 1.4,
+            pPos.y + THREE.MathUtils.lerp(1.4, 2.15, wTunnel),
             pPos.z + Math.cos(followYaw) * 14
           );
         }
+
+        if (import.meta.env.DEV && debugCam.on) {
+          camera.position.set(debugCam.pos[0], debugCam.pos[1], debugCam.pos[2]);
+          camera.lookAt(debugCam.look[0], debugCam.look[1], debugCam.look[2]);
+        }
+
+        // Trous visibles : les plus proches d'un point situé devant le véhicule
+        potholeField.updateUniforms(
+          pPos.x + Math.sin(followYaw) * 30,
+          pPos.z + Math.cos(followYaw) * 30
+        );
 
         // Keep SkyDome, Sun & Shadow Frustum centered on player
         skyDome.position.copy(pPos);
@@ -1521,8 +1720,11 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
         hudAccumulator += dt;
         if (hudAccumulator >= 0.065) {
           hudAccumulator = 0;
-          const legDistance =
-            phys.routeDir === 1 ? Math.round(phys.z) : Math.round(routeLength - phys.z);
+          const legDistance = THREE.MathUtils.clamp(
+            phys.routeDir === 1 ? Math.round(phys.z) : Math.round(routeLength - phys.z),
+            0,
+            Math.round(routeLength)
+          );
           onTelemetryRef.current({
             speedKmh: Math.round(currentKmh),
             distanceMeters: Math.max(0, legDistance),
@@ -1564,6 +1766,9 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
       else renderer.render(scene, camera);
     };
 
+    // Premiers tronçons de ville construits avant l'affinage des matériaux
+    primeCityStreamer(cityStreamer, phys.z);
+
     // Normal maps, filtrage anisotrope et patine sur tout ce qui vient d'être construit
     enhanceSurfaces(scene, renderer, { tier: quality.tier });
 
@@ -1589,6 +1794,7 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
         rig.dispose();
       });
       ghostRigs.clear();
+      cityStreamer.dispose();
       post?.dispose();
       atmosphere.dispose();
       renderer.dispose();

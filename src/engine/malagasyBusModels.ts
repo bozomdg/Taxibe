@@ -778,8 +778,19 @@ export function buildMalagasyTaxibe(
   const winH = roofY - 0.17 - waistY;
   const tumbleAngle = Math.atan2(halfW - topW, winH);
 
+  // Faces tournées vers l'habitacle : garniture plastique sombre (vue chauffeur), carrosserie
+  // blanche dehors. Ordre des faces d'une BoxGeometry : +x, −x, +y, −y, +z, −z.
+  const cabTrimMat = new THREE.MeshStandardMaterial({ color: 0x35353a, roughness: 0.9 });
+  const pillarMats = (side: number) => [
+    side < 0 ? cabTrimMat : whiteBodyMat,
+    side > 0 ? cabTrimMat : whiteBodyMat,
+    whiteBodyMat,
+    whiteBodyMat,
+    whiteBodyMat,
+    cabTrimMat
+  ];
   [-1, 1].forEach((side) => {
-    const aPillar = new THREE.Mesh(new THREE.BoxGeometry(0.11, aPillarLen, 0.12), whiteBodyMat);
+    const aPillar = new THREE.Mesh(new THREE.BoxGeometry(0.11, aPillarLen, 0.12), pillarMats(side));
     aPillar.position.set(
       side * (topW + 0.005),
       (wsTopY + wsBotY) * 0.5,
@@ -800,7 +811,7 @@ export function buildMalagasyTaxibe(
       const pWidth = pIdx === 0 ? 0.24 : 0.11;
       const pillar = new THREE.Mesh(
         new THREE.BoxGeometry(0.1, winH + 0.06, pWidth),
-        whiteBodyMat
+        pIdx === pillarZs.length - 1 ? pillarMats(side) : whiteBodyMat
       );
       pillar.position.set(
         side * THREE.MathUtils.lerp(halfW, topW, 0.5),

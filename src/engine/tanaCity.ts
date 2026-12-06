@@ -1,12 +1,14 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
-import type { TaxibeLine } from '../data/madagascarData';
-import { type RouteFrame, TANA_LANDMARKS } from './tanaGeo';
+import { TAXIBE_LINES, type TaxibeLine } from '../data/madagascarData';
+import { type RouteFrame, TANA_LANDMARKS, LAKE_D, LAKE_W, lakePlacement, makeLakeBasin } from './tanaGeo';
+import { makeGroundHeight } from './roadOverhaul';
+import { WORLD_Z0, WORLD_Z_AFTER, inTerminusFootprint, roadTermini } from './terminus';
 import {
   createRovaPalace,
   createMahamasinaStadium
 } from './malagasyWorld';
-import { makeTerrainSampler } from './roadOverhaul';
+import type { Obstacle, SkylineHill } from './city/cityStreamer';
 
 /**
  * tanaCity — Couche architecturale d'Antananarivo :
@@ -44,6 +46,95 @@ function buildLandmarkPlacer(frame: RouteFrame) {
       cross: p.cross,
       yaw: Math.atan2(road.getRoadSlopeX(z), 1)
     };
+  };
+}
+
+/** Site du Rova Manjakamiadana : sommet de la colline d'Analamanga qui domine la vallée */
+export interface RovaSite {
+  x: number;
+  z: number;
+  /** Altitude monde du sommet (le palais s'y pose) */
+  top: number;
+  /** Colline d'Analamanga (rendue avec les collines-skyline, couverte de maisons) */
+  hill: SkylineHill;
+}
+
+const rovaSites = new WeakMap<RouteFrame, RovaSite>();
+
+/**
+ * Un seul site pour la colline, le palais, l'emprise des monuments et le tapis urbain.
+ * Le vrai Rova est à ~1 km de la 119 : rapproché (330 → 420 m) pour rester dans la distance
+ * de vue, repoussé tant que la colline touche la route (marge 50 m). Seul le dôme émerge du
+ * relief (vers 75 % du rayon : pentes douces, couvertes de maisons), 45 m au-dessus du sol
+ * moyen alentour.
+ */
+export function tanaRovaSite(frame: RouteFrame): RovaSite {
+  const cached = rovaSites.get(frame);
+  if (cached) return cached;
+  const road = frame.road;
+  const rv = buildLandmarkPlacer(frame)('rova', 135);
+  const z = Math.min(frame.totalLength - 120, Math.max(180, rv.z));
+  const side = frame.lineId === 'ligne-119' ? -1 : rv.side >= 0 ? 1 : -1;
+  const sx = 260;
+  const sz = 230;
+  const sy = 130;
+  const rot = 0.45;
+  const c = Math.cos(rot);
+  const s = Math.sin(rot);
+  const m = road.getRoadSlopeX(z);
+  const len = Math.hypot(m, 1);
+  const at = (lat: number) => ({ x: road.getRoadX(z) + (side * lat) / len, z: z - (m * side * lat) / len });
+  const clear = (p: { x: number; z: number }) => {
+    for (let q = p.z - 420; q <= p.z + 420; q += 12) {
+      const dx = road.getRoadX(q) - p.x;
+      const dz = q - p.z;
+      const lx = (c * dx - s * dz) / (sx * 0.85 + 50);
+      const lz = (s * dx + c * dz) / (sz * 0.85 + 50);
+      if (lx * lx + lz * lz < 1) return false;
+    }
+    return true;
+  };
+  let lat = Math.min(420, Math.max(330, rv.cross));
+  while (lat < 560 && !clear(at(lat))) lat += 20;
+  const off = side * lat;
+  const { x, z: wz } = at(lat);
+  const line = TAXIBE_LINES.find((l) => l.id === frame.lineId);
+  // Sol moyen sous le dôme émergé (ρ < 0,75)
+  let base = road.getRoadY(z);
+  if (line) {
+    const ground = makeGroundHeight(line, road, frame.sectors);
+    let sum = 0;
+    let n = 0;
+    for (let dz = -0.75 * sz; dz <= 0.75 * sz; dz += 25) {
+      for (let da = -0.75 * sx; da <= 0.75 * sx; da += 25) {
+        if ((da / sx) ** 2 + (dz / sz) ** 2 > 0.5625) continue;
+        sum += ground(z + dz, off + da);
+        n++;
+      }
+    }
+    if (n) base = sum / n;
+  }
+  const top = base + 45;
+  const site: RovaSite = { x, z: wz, top, hill: { x, y: top - sy, z: wz, sx, sy, sz, rot } };
+  rovaSites.set(frame, site);
+  return site;
+}
+
+/**
+ * Point au sol du parvis (9,9 → 11,7 → 13,5 m, même formule que cityStreamer.buildGrounds)
+ * au décalage latéral off du côté side : étals et arbres d'alignement y sont posés.
+ */
+function makeForecourtSpot(line: TaxibeLine, frame: RouteFrame) {
+  const road = frame.road;
+  const ground = makeGroundHeight(line, road, frame.sectors);
+  return (z: number, side: number, off = 11.6) => {
+    const m = road.getRoadSlopeX(z);
+    const len = Math.hypot(m, 1);
+    const yIn = Math.max(road.getRoadY(z) + 0.16, ground(z, side * 9.9) + 0.03);
+    const yOut = ground(z, side * 13.5) + 0.03;
+    const yMid = Math.max((yIn + yOut) / 2, ground(z, side * 11.7) + 0.03);
+    const y = off <= 11.7 ? yIn + ((yMid - yIn) * (off - 9.9)) / 1.8 : yMid + ((yOut - yMid) * (off - 11.7)) / 1.8;
+    return { x: road.getRoadX(z) + (side * off) / len, y, z: z - (m * side * off) / len };
   };
 }
 
@@ -159,7 +250,8 @@ function createTunnelAmbohijatovo(
     roughness: 0.95,
     side: THREE.DoubleSide
   });
-  const hillMat = new THREE.MeshStandardMaterial({ color: 0x4c6b3c, roughness: 0.94 });
+  const hillMat = new THREE.MeshStandardMaterial({ color: 0x655d54, roughness: 0.95 });
+  const capTopMat = new THREE.MeshStandardMaterial({ color: 0x6f7a45, roughness: 0.97 });
   const lampMat = new THREE.MeshBasicMaterial({ color: 0xffb74d });
 
   const step = 12;
@@ -189,8 +281,8 @@ function createTunnelAmbohijatovo(
     vault.rotation.y = Math.PI / 2;
     vault.position.set(0, 5.4, 0);
 
-    // Masse de la colline au-dessus du tunnel
-    const hillCap = new THREE.Mesh(new THREE.BoxGeometry(34, 6.5, segLen + 1), hillMat);
+    // Tête maçonnée au-dessus de la voûte (affleure le sommet de la colline, cf. tunnelHillHeight)
+    const hillCap = new THREE.Mesh(new THREE.BoxGeometry(34, 6.5, segLen + 1), [stoneMat, stoneMat, capTopMat, hillMat, hillMat, hillMat]);
     hillCap.position.set(0, 12.2, 0);
 
     // Éclairage tunnel tous les 24 m
@@ -213,6 +305,12 @@ function createTunnelAmbohijatovo(
     const lintel = new THREE.Mesh(new THREE.BoxGeometry(19.5, 2.8, 1.8), stoneMat);
     lintel.position.set(0, 8.8, 0);
     portal.add(lintel);
+    // Piliers : relient le piédroit au talus maçonné de la tranchée
+    [-1, 1].forEach((s) => {
+      const pier = new THREE.Mesh(new THREE.BoxGeometry(3.4, 10.4, 1.9), stoneMat);
+      pier.position.set(s * 10.6, 5.0, 0);
+      portal.add(pier);
+    });
     g.add(portal);
   });
 
@@ -461,10 +559,8 @@ function buildJacarandaTemplates(): {
 }
 
 /**
- * Construit le tissu urbain dense d'Antananarivo :
- * - Maisons traditionnelles en briques rouges avec toits à deux pans et varangues en bois
- * - Murs de soutènement en granit et escaliers de colline
- * - Immeubles collectifs des 67 Ha & échoppes/gargotes de bord de route
+ * Échoppes et gargotes de bord de trottoir. Les maisons (briques, varangues, boutiques,
+ * immeubles des 67 Ha) sont désormais générées en flux par city/cityStreamer.
  */
 function buildTanaUrbanFabric(
   group: THREE.Group,
@@ -475,229 +571,20 @@ function buildTanaUrbanFabric(
   const S = frame.sectors;
   const nearStop = (z: number) =>
     Object.values(frame.stopZ).some((sz) => Math.abs(sz - z) < 17);
-  const terrain = makeTerrainSampler(line, road, S);
-
-  // 1. Murs de soutènement en granit le long des rampes et collines
-  const wallTransforms: { x: number; y: number; z: number; yaw: number; h: number }[] = [];
-  const stairTransforms: { x: number; y: number; z: number; yaw: number; side: number }[] = [];
-  const houseTransforms: {
-    x: number;
-    y: number;
-    z: number;
-    yaw: number;
-    sx: number;
-    sy: number;
-    sz: number;
-    colorHex: number;
-    hasVarangue: boolean;
-  }[] = [];
-
-  const brickPalette = [0xb6492d, 0xc95b38, 0xa83e25, 0xd47a4c, 0x9e3b24, 0xd99b66];
-
-  for (let z = 30; z < frame.totalLength - 30; z += 14) {
-    if (nearStop(z)) continue;
-    if (
-      line.id === 'ligne-119' &&
-      z > S.tunnelStart - 10 &&
-      z < S.tunnelEnd + 10
-    ) {
-      continue;
-    }
-
-    const rx = road.getRoadX(z);
-    const ry = road.getRoadY(z);
-    const yaw = Math.atan2(road.getRoadSlopeX(z), 1);
-
-    for (const side of [-1, 1]) {
-      // Ne pas bloquer le Lac Anosy ni le Stade Mahamasina
-      if (
-        line.id === 'ligne-119' &&
-        z > S.lakeStart &&
-        z < S.lakeEnd &&
-        side === S.lakeSide
-      ) {
-        continue;
-      }
-      if (line.id === 'ligne-194' && Math.abs(z - S.stadiumZ) < 65 && side === 1) {
-        continue;
-      }
-
-      // Murs de soutènement en pierre de Tana (bordure immédiate x = ±10.2m)
-      // Ligne 119 désormais orientée 67 Ha → Ankatso : les 67 Ha sont au début
-      // (`z < blocksFrom`), la colline et le campus à la fin (`z > lakeEnd`).
-      const isHillSlope =
-        line.id === 'ligne-194' ||
-        (line.id === 'ligne-119'
-          ? (z > S.blocksFrom && z < S.lakeStart) || z > S.lakeEnd
-          : (z > S.avenueEnd && z < S.lakeStart) || z > S.blocksFrom);
-      if (isHillSlope) {
-        const wallH = line.id === 'ligne-194' ? 4.2 + ((z * 7) % 3) : 2.6;
-        wallTransforms.push({
-          x: rx + side * 10.4,
-          y: ry + wallH * 0.5 - 0.3,
-          z,
-          yaw,
-          h: wallH
-        });
-
-        // Escaliers en pierre grimpant entre les maisons toutes les 70m
-        if (Math.floor(z / 14) % 5 === 0) {
-          stairTransforms.push({
-            x: rx + side * 12.2,
-            y: ry + 1.8,
-            z: z + 7,
-            yaw,
-            side
-          });
-        }
-      }
-
-      // Maisons en briques rouges en 2 rangées étagées (collines habitées)
-      const inAnalakelyArcades = line.id === 'ligne-119' && z < S.avenueEnd;
-      if (!inAnalakelyArcades) {
-        const tiers = line.id === 'ligne-194' ? 3 : 2;
-        for (let tier = 0; tier < tiers; tier++) {
-          const lateralDist = 15.5 + tier * 11.5 + (((z + tier * 19) % 5) - 2);
-          const elevBoost =
-            line.id === 'ligne-194'
-              ? tier * 4.8 + ((z * 3 + tier) % 3) * 0.7
-              : tier * 2.2;
-          const is67Ha = line.id === 'ligne-119' && z < S.blocksFrom;
-          const floors = is67Ha ? 3 + ((z + tier) % 2) : 2 + ((z + tier) % 2);
-          const sy = floors * 3.1;
-          const sx = is67Ha ? 9.5 : 6.4 + (tier % 2) * 1.4;
-          const sz = is67Ha ? 11.2 : 7.8 + ((z + tier) % 3) * 1.1;
-
-          houseTransforms.push({
-            x: rx + side * lateralDist,
-            y: terrain(z, side * lateralDist).y + elevBoost * 0.15,
-            z: z + (tier % 2) * 5.5,
-            yaw,
-            sx,
-            sy,
-            sz,
-            colorHex: is67Ha
-              ? [0xe5d5c0, 0xd8c3a5, 0xcbd5e1, 0xe2c290][(z + tier) % 4]
-              : brickPalette[(Math.floor(z / 14) + tier + (side > 0 ? 2 : 0)) % brickPalette.length],
-            hasVarangue: !is67Ha
-          });
-        }
-      }
-    }
-  }
-
   const dummy = new THREE.Object3D();
   const color = new THREE.Color();
 
-  // Instanciation des murs de soutènement en granit
-  if (wallTransforms.length > 0) {
-    const wallMesh = new THREE.InstancedMesh(
-      new THREE.BoxGeometry(0.9, 1, 14.2),
-      new THREE.MeshStandardMaterial({ color: 0x6f6a63, roughness: 0.94 }),
-      wallTransforms.length
-    );
-    wallTransforms.forEach((w, i) => {
-      dummy.position.set(w.x, w.y, w.z);
-      dummy.rotation.set(0, w.yaw, 0);
-      dummy.scale.set(1, w.h, 1);
-      dummy.updateMatrix();
-      wallMesh.setMatrixAt(i, dummy.matrix);
-    });
-    wallMesh.instanceMatrix.needsUpdate = true;
-    group.add(wallMesh);
-  }
-
-  // Instanciation des escaliers en pierre des collines
-  if (stairTransforms.length > 0) {
-    const stairMesh = new THREE.InstancedMesh(
-      new THREE.BoxGeometry(5.5, 4.4, 2.4),
-      new THREE.MeshStandardMaterial({ color: 0x857f77, roughness: 0.9 }),
-      stairTransforms.length
-    );
-    stairTransforms.forEach((st, i) => {
-      dummy.position.set(st.x, st.y, st.z);
-      dummy.rotation.set(0, st.yaw, st.side * 0.55);
-      dummy.scale.set(1, 1, 1);
-      dummy.updateMatrix();
-      stairMesh.setMatrixAt(i, dummy.matrix);
-    });
-    stairMesh.instanceMatrix.needsUpdate = true;
-    group.add(stairMesh);
-  }
-
-  // Instanciation des maisons en briques rouges + toits pentus + varangues en bois
-  if (houseTransforms.length > 0) {
-    const bodyMesh = new THREE.InstancedMesh(
-      new THREE.BoxGeometry(1, 1, 1),
-      new THREE.MeshStandardMaterial({ roughness: 0.86 }),
-      houseTransforms.length
-    );
-    const roofGeo = new THREE.ConeGeometry(0.76, 1, 4);
-    roofGeo.rotateY(Math.PI / 4);
-    const roofMesh = new THREE.InstancedMesh(
-      roofGeo,
-      new THREE.MeshStandardMaterial({ roughness: 0.82 }),
-      houseTransforms.length
-    );
-    const varangueMesh = new THREE.InstancedMesh(
-      new THREE.BoxGeometry(1.14, 0.22, 1.14),
-      new THREE.MeshStandardMaterial({ color: 0x5c3a21, roughness: 0.85 }),
-      houseTransforms.length
-    );
-
-    const roofColors = [0x8b3a2b, 0x7c4a32, 0x9a4e36, 0x6b4432];
-
-    houseTransforms.forEach((h, i) => {
-      // Corps en briques rouges
-      dummy.position.set(h.x, h.y + h.sy * 0.5 - 0.2, h.z);
-      dummy.rotation.set(0, h.yaw, 0);
-      dummy.scale.set(h.sx, h.sy, h.sz);
-      dummy.updateMatrix();
-      bodyMesh.setMatrixAt(i, dummy.matrix);
-      bodyMesh.setColorAt(i, color.setHex(h.colorHex));
-
-      // Toit à deux pans
-      const roofH = h.hasVarangue ? 2.1 : 0.7;
-      dummy.position.set(h.x, h.y + h.sy + roofH * 0.5 - 0.2, h.z);
-      dummy.scale.set(h.sx * 1.06, roofH, h.sz * 1.06);
-      dummy.updateMatrix();
-      roofMesh.setMatrixAt(i, dummy.matrix);
-      roofMesh.setColorAt(i, color.setHex(roofColors[i % roofColors.length]));
-
-      // Varangue (balcon en bois caractéristique de Tana)
-      if (h.hasVarangue) {
-        dummy.position.set(h.x, h.y + h.sy * 0.56, h.z);
-        dummy.scale.set(h.sx, 1, h.sz);
-      } else {
-        dummy.position.set(h.x, h.y + h.sy * 0.65, h.z);
-        dummy.scale.set(h.sx * 1.04, 0.8, h.sz * 1.04);
-      }
-      dummy.updateMatrix();
-      varangueMesh.setMatrixAt(i, dummy.matrix);
-    });
-
-    bodyMesh.instanceMatrix.needsUpdate = true;
-    roofMesh.instanceMatrix.needsUpdate = true;
-    varangueMesh.instanceMatrix.needsUpdate = true;
-    if (bodyMesh.instanceColor) bodyMesh.instanceColor.needsUpdate = true;
-    if (roofMesh.instanceColor) roofMesh.instanceColor.needsUpdate = true;
-    bodyMesh.castShadow = true;
-    roofMesh.castShadow = true;
-    group.add(bodyMesh, roofMesh, varangueMesh);
-  }
-
-  // 2. Échoppes & gargotes colorées au bord des trottoirs (vie de rue de Tana)
+  // Échoppes & gargotes colorées au bord des trottoirs (vie de rue de Tana)
+  const spot = makeForecourtSpot(line, frame);
+  const crossings = tanaCrossStreets(line, frame);
   const stallSpots: { x: number; y: number; z: number; yaw: number }[] = [];
   for (let z = 75; z < frame.totalLength - 60; z += 42) {
     if (nearStop(z)) continue;
-    if (line.id === 'ligne-119' && z > S.tunnelStart - 15 && z < S.tunnelEnd + 15) continue;
+    if (line.id === 'ligne-119' && z > S.tunnelStart - 92 && z < S.tunnelEnd + 92) continue;
     const side = Math.floor(z / 42) % 2 === 0 ? 1 : -1;
-    stallSpots.push({
-      x: road.getRoadX(z) + side * 8.9,
-      y: road.getRoadY(z) + 0.05,
-      z,
-      yaw: Math.atan2(road.getRoadSlopeX(z), 1)
-    });
+    if (crossings.some((c) => c.side === side && Math.abs(c.z - z) < 6)) continue;
+    const p = spot(z, side);
+    stallSpots.push({ x: p.x, y: p.y - 0.04, z: p.z, yaw: Math.atan2(road.getRoadSlopeX(z), 1) });
   }
   if (stallSpots.length > 0) {
     const boothMesh = new THREE.InstancedMesh(
@@ -730,28 +617,116 @@ function buildTanaUrbanFabric(
     if (awningMesh.instanceColor) awningMesh.instanceColor.needsUpdate = true;
     group.add(boothMesh, awningMesh);
   }
+}
 
-  // 3. Rues transversales aux intersections pour casser la monotonie linéaire
-  const crossZList =
+/** Collines-skyline (ellipsoïdes) : partagées avec la ville en flux pour n'y enterrer aucune maison */
+export function tanaSkylineHills(frame: RouteFrame): SkylineHill[] {
+  const road = frame.road;
+  const lake = lakePlacement(frame.sectors, road);
+  const L = frame.totalLength;
+  const termini = roadTermini(road);
+  const hillClear = (x: number, z: number, sx: number, sz: number, rot: number) => {
+    const c = Math.cos(rot);
+    const s = Math.sin(rot);
+    for (let q = Math.max(WORLD_Z0, z - 480); q <= Math.min(L + WORLD_Z_AFTER, z + 480); q += 12) {
+      const wx = road.getRoadX(q) - x;
+      const wz = q - z;
+      const dx = (c * wx - s * wz) / (sx + 70);
+      const dz = (s * wx + c * wz) / (sz + 70);
+      if (dx * dx + dz * dz < 1) return false;
+    }
+    return true;
+  };
+  const out: SkylineHill[] = [];
+  for (let i = 0; i < 130; i++) {
+    const side = i % 2 === 0 ? 1 : -1;
+    const z = (((i * 977) % 1000) / 1000) * frame.totalLength;
+    const sx = 65 + ((i * 131) % 90);
+    const sy = 18 + ((i * 197) % 34);
+    const sz = 65 + ((i * 83) % 90);
+    // Collines qui encadrent la vallée d'Antananarivo, repoussées tant que leur emprise
+    // (élargie de 70 m) touche la route : elles restent un décor lointain
+    const rot = (i % 7) * 0.4;
+    let lat = 135 + ((i * 53) % 240);
+    let x = road.getRoadX(z) + side * lat;
+    let tries = 0;
+    while (tries < 14 && !hillClear(x, z, sx, sz, rot)) {
+      lat += 30;
+      x = road.getRoadX(z) + side * lat;
+      tries++;
+    }
+    if (tries >= 14) continue;
+    const y = road.getRoadY(z) - 3 - sy * 0.16 + sy * 0.5;
+    if (lake && Math.hypot(x - lake.x, z - lake.z) < 190 + Math.max(sx, sz) * 0.8) continue;
+    if (inTerminusFootprint(termini, x, z, Math.max(sx, sz) + 40)) continue;
+    out.push({ x, y, z, sx, sy, sz, rot });
+  }
+  out.push(tanaRovaSite(frame).hill);
+  return out;
+}
+
+/**
+ * Ruelles transversales (côté, z) : les carrefours historiques + des venelles régulières
+ * qui grimpent dans les quartiers, hors tunnel, lac et arrêts.
+ */
+export function tanaCrossStreets(line: TaxibeLine, frame: RouteFrame): { z: number; side: number }[] {
+  const S = frame.sectors;
+  const L = frame.totalLength;
+  const nearStop = (z: number) => Object.values(frame.stopZ).some((sz) => Math.abs(sz - z) < 26);
+  const basin = makeLakeBasin(S, frame.road);
+  // La ruelle monte jusqu'à 72 m : elle ne doit pas plonger dans la cuvette du lac
+  const inLake = (z: number, side: number) => {
+    if (!S.lakeOff || side !== S.lakeSide) return false;
+    const m = frame.road.getRoadSlopeX(z);
+    const len = Math.hypot(m, 1);
+    return [12, 30, 50, 72].some((o) => basin(frame.road.getRoadX(z) + (side * o) / len, z - (m * side * o) / len) > 0);
+  };
+  const bad = (z: number, side: number) =>
+    z <= 30 ||
+    z >= L - 30 ||
+    nearStop(z) ||
+    (line.id === 'ligne-119' && z > S.tunnelStart - 95 && z < S.tunnelEnd + 95) ||
+    inLake(z, side) ||
+    (line.id === 'ligne-194' && side === 1 && Math.abs(z - S.stadiumZ) < 85);
+  const base =
     line.id === 'ligne-119'
-      ? [
-        S.blocksFrom - 60,
-        S.blocksFrom + 160,
-        S.lakeStart - 140,
-        S.lakeEnd - 120,
-        S.lakeEnd + 120,
-        S.lakeEnd + 420
-      ]
+      ? [S.blocksFrom - 60, S.blocksFrom + 160, S.lakeStart - 140, S.lakeEnd - 120, S.lakeEnd + 120, S.lakeEnd + 420]
       : [S.stadiumZ + 95, S.climbStart + 180, S.housesUntil - 160, S.campusFrom + 120];
-  const crossRoadMat = new THREE.MeshStandardMaterial({ color: 0x3f3f46, roughness: 0.9 });
-  crossZList.forEach((cz, idx) => {
-    if (cz <= 25 || cz >= frame.totalLength - 25 || nearStop(cz)) return;
+  const out: { z: number; side: number }[] = [];
+  const free = (z: number, side: number) => !bad(z, side) && !out.some((c) => c.side === side && Math.abs(c.z - z) < 110);
+  base.forEach((cz, idx) => {
     const side = idx % 2 === 0 ? 1 : -1;
-    const crossRoad = new THREE.Mesh(new THREE.BoxGeometry(36, 0.12, 8.5), crossRoadMat);
-    crossRoad.position.set(road.getRoadX(cz) + side * 24, road.getRoadY(cz) + 0.02, cz);
-    crossRoad.rotation.y = Math.atan2(road.getRoadSlopeX(cz), 1);
-    group.add(crossRoad);
+    if (free(cz, side)) out.push({ z: cz, side });
   });
+  let k = 0;
+  for (let z = 140; z < L - 60; z += 170 + ((k * 7919) % 160)) {
+    const side = k % 2 === 0 ? -1 : 1;
+    k++;
+    if (free(z, side)) out.push({ z, side });
+  }
+  return out;
+}
+
+/** Emprises des monuments (monde) : aucune maison ne s'y pose */
+export function tanaLandmarkObstacles(line: TaxibeLine, frame: RouteFrame): Obstacle[] {
+  const place = buildLandmarkPlacer(frame);
+  const out: Obstacle[] = [];
+  const add = (key: string, minOffset: number, r: number) => {
+    const p = place(key, minOffset);
+    out.push({ x: p.x, z: p.z, r });
+  };
+  if (line.id === 'ligne-119') {
+    add('gareSoarano', 24, 24);
+    add('pavillonsAnalakely', 26, 34);
+    add('carlton', 30, 26);
+  }
+  if (line.id === 'ligne-194') {
+    add('stadeMahamasina', 46, 58);
+    add('cathedraleAndohalo', 26, 24);
+  }
+  const rova = tanaRovaSite(frame);
+  out.push({ x: rova.x, z: rova.z, r: 46 });
+  return out;
 }
 
 /**
@@ -771,135 +746,85 @@ export function buildTanaCity(
   const S = frame.sectors;
 
   // ---------- 1. Plaine de base ----------
+  let minRoadY = Infinity;
+  for (let z = 0; z <= frame.totalLength; z += 40) minRoadY = Math.min(minRoadY, road.getRoadY(z));
   const ground = new THREE.Mesh(
-    new THREE.PlaneGeometry(2600, frame.totalLength + 1800),
-    new THREE.MeshStandardMaterial({ color: line.groundHex, roughness: 0.96 })
+    new THREE.PlaneGeometry(3600, frame.totalLength + 1800),
+    new THREE.MeshStandardMaterial({ color: 0x5b6a3a, roughness: 0.97 })
   );
   ground.rotation.x = -Math.PI / 2;
-  ground.position.set(0, -1.35, frame.totalLength * 0.5);
+  ground.position.set(road.getRoadX(frame.totalLength * 0.5), minRoadY - 26, frame.totalLength * 0.5);
   group.add(ground);
 
   // ---------- 2. Tissu urbain tananarivien dense (briques rouges, murs en pierre, 67 Ha) ----------
   buildTanaUrbanFabric(group, line, frame);
 
   // ---------- 3. Collines-skyline (Tana la ville aux Mille Collines) ----------
+  // Leurs pentes sont couvertes de maisons par city/hillTown (posées sur la surface exacte)
   {
-    const hillCount = 130;
-    const hillGeo = new THREE.IcosahedronGeometry(1, 1);
+    const hillCenters = tanaSkylineHills(frame);
     const hillMesh = new THREE.InstancedMesh(
-      hillGeo,
+      new THREE.IcosahedronGeometry(1, 2),
       new THREE.MeshStandardMaterial({ roughness: 0.94 }),
-      hillCount
+      hillCenters.length
     );
-    const houseCount = 520;
-    const houseMesh = new THREE.InstancedMesh(
-      new THREE.BoxGeometry(3.6, 2.8, 4.0),
-      new THREE.MeshStandardMaterial({ roughness: 0.88 }),
-      houseCount
-    );
-    const treeCount = 240;
-    const treeMesh = new THREE.InstancedMesh(
-      new THREE.IcosahedronGeometry(1, 0),
-      new THREE.MeshStandardMaterial({ roughness: 0.85 }),
-      treeCount
-    );
-
     const dummy = new THREE.Object3D();
     const color = new THREE.Color();
-    const hillCenters: { x: number; y: number; z: number; sx: number; sy: number; sz: number }[] =
-      [];
-    const hillPalette = [0x9a3b26, 0x6b7a3c, 0x8c5a30, 0x7a6a42];
-    const housePalette = [0xe7dcc8, 0xb84a2c, 0xd9b89c, 0xcd6b3b];
-
-    for (let i = 0; i < hillCount; i++) {
-      const side = i % 2 === 0 ? 1 : -1;
-      const z = (((i * 977) % 1000) / 1000) * frame.totalLength;
-      const sx = 65 + ((i * 131) % 90);
-      const sy = 18 + ((i * 197) % 34);
-      const sz = 65 + ((i * 83) % 90);
-      // Collines rapprochées pour encadrer la vallée d'Antananarivo
-      const x = road.getRoadX(z) + side * (135 + ((i * 53) % 240));
-      const y = road.getRoadY(z) - 3 - sy * 0.16 + sy * 0.5;
-      dummy.position.set(x, y, z);
-      dummy.scale.set(sx, sy, sz);
-      dummy.rotation.set(0, (i % 7) * 0.4, 0);
+    // Collines des Hautes Terres : herbe rase et brousse, quelques flancs de latérite
+    const hillPalette = [0x5d7438, 0x6b7a3c, 0x55703a, 0x7d6a44];
+    hillCenters.forEach((h, i) => {
+      dummy.position.set(h.x, h.y, h.z);
+      dummy.scale.set(h.sx, h.sy, h.sz);
+      dummy.rotation.set(0, h.rot, 0);
       dummy.updateMatrix();
       hillMesh.setMatrixAt(i, dummy.matrix);
       hillMesh.setColorAt(i, color.setHex(hillPalette[i % hillPalette.length]));
-      hillCenters.push({ x, y, z, sx, sy, sz });
-    }
-
-    let hIdx = 0;
-    for (let i = 0; i < hillCenters.length && hIdx < houseCount; i++) {
-      const h = hillCenters[i];
-      const n = 3 + (i % 5);
-      for (let k = 0; k < n && hIdx < houseCount; k++) {
-        const dx = (((i * 31 + k * 71) % 100) / 100 - 0.5) * h.sx * 0.85;
-        const dz = (((i * 57 + k * 43) % 100) / 100 - 0.5) * h.sz * 0.85;
-        dummy.position.set(h.x + dx, h.y + h.sy * 0.42 + ((i + k) % 3) * 1.1, h.z + dz);
-        dummy.scale.setScalar(0.95 + ((i + k) % 4) * 0.18);
-        dummy.rotation.set(0, ((i * 3 + k) % 8) * 0.7, 0);
-        dummy.updateMatrix();
-        houseMesh.setMatrixAt(hIdx, dummy.matrix);
-        houseMesh.setColorAt(hIdx, color.setHex(housePalette[(i + k) % housePalette.length]));
-        hIdx++;
-      }
-    }
-    houseMesh.count = hIdx;
-
-    for (let t = 0; t < treeCount; t++) {
-      const h = hillCenters[t % hillCenters.length];
-      const dx = (((t * 41) % 100) / 100 - 0.5) * h.sx;
-      const dz = (((t * 67) % 100) / 100 - 0.5) * h.sz;
-      dummy.position.set(h.x + dx, h.y + h.sy * 0.52 + 2.2, h.z + dz);
-      dummy.scale.setScalar(3 + ((t * 13) % 5));
-      dummy.rotation.set(0, 0, 0);
-      dummy.updateMatrix();
-      treeMesh.setMatrixAt(t, dummy.matrix);
-      treeMesh.setColorAt(t, color.setHex(t % 3 === 0 ? 0x3f7a44 : 0x2f6136));
-    }
-
+    });
     hillMesh.instanceMatrix.needsUpdate = true;
-    houseMesh.instanceMatrix.needsUpdate = true;
-    treeMesh.instanceMatrix.needsUpdate = true;
     if (hillMesh.instanceColor) hillMesh.instanceColor.needsUpdate = true;
-    if (houseMesh.instanceColor) houseMesh.instanceColor.needsUpdate = true;
-    if (treeMesh.instanceColor) treeMesh.instanceColor.needsUpdate = true;
-    group.add(hillMesh, houseMesh, treeMesh);
+    hillMesh.computeBoundingSphere();
+    group.add(hillMesh);
   }
 
   // ---------- 4. Jacarandas instanciés ----------
   const treeSpots: { x: number; y: number; z: number; s: number }[] = [];
   const pushTree = (x: number, y: number, z: number, s = 1) => {
-    if (treeSpots.length < 185) treeSpots.push({ x, y, z, s });
+    if (treeSpots.length < 240) treeSpots.push({ x, y, z, s });
   };
   const nearStop = (z: number) =>
     Object.values(frame.stopZ).some((sz) => Math.abs(sz - z) < 20);
 
+  const curbSpot = makeForecourtSpot(line, frame);
+  const curbCross = tanaCrossStreets(line, frame);
+  const curbTree = (z: number, side: number, s: number) => {
+    if (nearStop(z)) return;
+    if (line.id === 'ligne-119' && z > S.tunnelStart - 92 && z < S.tunnelEnd + 92) return;
+    if (curbCross.some((c) => c.side === side && Math.abs(c.z - z) < 5)) return;
+    const p = curbSpot(z, side);
+    pushTree(p.x, p.y - 0.05, p.z, s);
+  };
   if (line.id === 'ligne-119') {
-    // Arbres sur les deux sections de colline : avant le lac (Ampefiloha →
-    // Anosy) et après le lac (Ambohijatovo → Ankatso).
-    for (let z = S.blocksFrom + 40; z < S.lakeStart - 80; z += 44) {
-      if (nearStop(z)) continue;
-      const side = Math.floor(z / 44) % 2 === 0 ? 1 : -1;
-      pushTree(road.getRoadX(z) + side * 8.2, road.getRoadY(z) + 0.05, z, 1.05);
-    }
-    for (let z = S.lakeEnd + 60; z < frame.totalLength - 60; z += 46) {
-      if (nearStop(z)) continue;
-      pushTree(road.getRoadX(z) - 8.6, road.getRoadY(z) + 0.05, z + 12, 0.95);
-    }
+    // Arbres d'alignement : avant le lac (Ampefiloha → Anosy) et après (Ambohijatovo → Ankatso)
+    for (let z = S.blocksFrom + 40; z < S.lakeZ - 150; z += 44) curbTree(z, Math.floor(z / 44) % 2 === 0 ? 1 : -1, 1.05);
+    for (let z = S.lakeZ + 170; z < frame.totalLength - 60; z += 46) curbTree(z + 12, -1, 0.95);
   } else if (line.id === 'ligne-194') {
-    for (let z = S.campusFrom; z < frame.totalLength - 60; z += 48) {
-      if (nearStop(z)) continue;
-      pushTree(road.getRoadX(z) - 9.4, road.getRoadY(z) + 0.05, z, 1.0);
-    }
+    for (let z = S.campusFrom; z < frame.totalLength - 60; z += 48) curbTree(z, -1, 1.0);
   }
 
-  // ---------- 5. LAC ANOSY EN FORME DE CŒUR ----------
-  if (line.hasLakeAnosy) {
-    const L = place('lacAnosy', 175);
-    const waterY = road.getRoadY(L.z) - 0.5;
-    const lakeRot = L.yaw;
+  // ---------- 5. LAC ANOSY EN FORME DE CŒUR (dans sa cuvette : tanaGeo.makeLakeBasin) ----------
+  const LK = line.hasLakeAnosy ? lakePlacement(S, road) : null;
+  if (LK) {
+    const floorY = LK.floorY;
+    const waterY = floorY + 0.12;
+    const lakeRot = LK.yaw;
+    const lakeW = LAKE_W;
+    const lakeD = LAKE_D;
+    const placeLocal = (m: THREE.Object3D, y: number) => {
+      m.scale.set(lakeW, 1, lakeD);
+      m.rotation.y = lakeRot;
+      m.position.set(LK.x, y, LK.z);
+      group.add(m);
+    };
 
     const heart = new THREE.Shape();
     heart.moveTo(0, -0.5);
@@ -920,36 +845,62 @@ export function buildTanaCity(
         metalness: 0.62
       })
     );
-    const lakeW = 205;
-    const lakeD = 175;
-    water.scale.set(lakeW, 1, lakeD);
-    water.rotation.y = lakeRot;
-    water.position.set(L.x, waterY, L.z);
-    group.add(water);
+    water.receiveShadow = true;
+    placeLocal(water, waterY);
 
-    const quayGeo = new THREE.ShapeGeometry(heart, 36);
+    // Margelle en pierre (anneau extrudé) et promenade pavée qui suivent le contour du cœur
+    const outline = heart.getPoints(20);
+    const ring = (k0: number, k1: number) => {
+      const s = new THREE.Shape(outline.map((p) => p.clone().multiplyScalar(k1)));
+      s.holes.push(new THREE.Path(outline.map((p) => p.clone().multiplyScalar(k0))));
+      return s;
+    };
+    const quayGeo = new THREE.ExtrudeGeometry(ring(1, 1.022), { depth: 0.85, bevelEnabled: false });
     quayGeo.rotateX(-Math.PI / 2);
-    const quay = new THREE.Mesh(
-      quayGeo,
-      new THREE.MeshStandardMaterial({ color: 0x78716c, roughness: 0.9 })
+    const quay = new THREE.Mesh(quayGeo, new THREE.MeshStandardMaterial({ color: 0x8b857b, roughness: 0.88 }));
+    quay.castShadow = true;
+    quay.receiveShadow = true;
+    placeLocal(quay, floorY - 0.35);
+
+    const walkGeo = new THREE.ShapeGeometry(ring(1.02, 1.085));
+    walkGeo.rotateX(-Math.PI / 2);
+    const walk = new THREE.Mesh(
+      walkGeo,
+      new THREE.MeshStandardMaterial({
+        color: 0xb3a895,
+        roughness: 0.93,
+        polygonOffset: true,
+        polygonOffsetFactor: -1,
+        polygonOffsetUnits: -1
+      })
     );
-    quay.scale.set(lakeW * 1.07, 1, lakeD * 1.07);
-    quay.rotation.y = lakeRot;
-    quay.position.set(L.x, waterY - 0.28, L.z);
-    group.add(quay);
+    walk.receiveShadow = true;
+    placeLocal(walk, floorY + 0.05);
 
     const island = new THREE.Mesh(
       new THREE.CylinderGeometry(11, 13.5, 1.4, 18),
       new THREE.MeshStandardMaterial({ color: 0x2e8b57, roughness: 0.85 })
     );
-    island.position.set(L.x, waterY + 0.55, L.z);
+    island.position.set(LK.x, waterY + 0.55, LK.z);
     group.add(island);
+
+    // Digue reliant l'île du monument à la rive côté route
+    const toRoad = -Math.sign(S.lakeOff);
+    const causeway = new THREE.Mesh(
+      new THREE.BoxGeometry(100, 0.5, 3.2),
+      new THREE.MeshStandardMaterial({ color: 0xa39a8b, roughness: 0.9 })
+    );
+    const cxl = toRoad * 63;
+    causeway.position.set(LK.x + cxl * Math.cos(lakeRot), waterY + 0.18, LK.z - cxl * Math.sin(lakeRot));
+    causeway.rotation.y = lakeRot;
+    causeway.receiveShadow = true;
+    group.add(causeway);
 
     const obelisk = new THREE.Mesh(
       new THREE.CylinderGeometry(0.9, 1.6, 17, 8),
       new THREE.MeshStandardMaterial({ color: 0xfaf6f0, roughness: 0.6 })
     );
-    obelisk.position.set(L.x, waterY + 9.3, L.z);
+    obelisk.position.set(LK.x, waterY + 9.3, LK.z);
     obelisk.castShadow = true;
     group.add(obelisk);
 
@@ -957,21 +908,24 @@ export function buildTanaCity(
       new THREE.OctahedronGeometry(1.7, 0),
       new THREE.MeshStandardMaterial({ color: 0xf4a236, metalness: 0.85, roughness: 0.2 })
     );
-    angel.position.set(L.x, waterY + 18.6, L.z);
+    angel.position.set(LK.x, waterY + 18.6, LK.z);
     group.add(angel);
 
+    // Jacarandas tout autour du lac, sur la pelouse au-delà de la promenade
     const cosY = Math.cos(lakeRot);
     const sinY = Math.sin(lakeRot);
-    for (let k = 0; k < 34; k++) {
-      const ang = (k / 34) * Math.PI * 2;
-      const lx = Math.cos(ang) * (lakeW * 0.62 + 9);
-      const lz = Math.sin(ang) * (lakeD * 0.62 + 9);
-      const wx = L.x + lx * cosY + lz * sinY;
-      const wz = L.z - lx * sinY + lz * cosY;
-      const zTree = Math.max(0, Math.min(frame.totalLength - 5, wz));
-      if (Math.abs(wx - road.getRoadX(zTree)) < 10.5) continue;
-      pushTree(wx, waterY + 0.1, wz, 1.15);
-    }
+    heart.getSpacedPoints(44).slice(0, 44).forEach((p) => {
+      const lx = p.x * lakeW * 1.15;
+      const lz = -p.y * lakeD * 1.15;
+      const wx = LK.x + lx * cosY + lz * sinY;
+      const wz = LK.z - lx * sinY + lz * cosY;
+      const zr = Math.max(0, Math.min(frame.totalLength - 5, wz));
+      const m = road.getRoadSlopeX(zr);
+      const len = Math.hypot(m, 1);
+      // Distance à l'axe de la route : rien sur le trottoir ni sur le parvis
+      if (Math.abs(((wx - road.getRoadX(zr)) - m * (wz - zr)) / len) < 15) return;
+      pushTree(wx, floorY - 0.05, wz, 1.15);
+    });
   }
 
   // ---------- 6. Instanciation des jacarandas ----------
@@ -982,6 +936,7 @@ export function buildTanaCity(
       new THREE.MeshStandardMaterial({ color: 0x4a3525, roughness: 0.92 }),
       treeSpots.length
     );
+    trunkMesh.name = 'jacarandaTrunk';
     const crownMesh = new THREE.InstancedMesh(
       crown,
       new THREE.MeshStandardMaterial({ roughness: 0.72 }),
@@ -1008,23 +963,10 @@ export function buildTanaCity(
 
   // ---------- 7. Rova Manjakamiadana sur la crête d'Analamanga (visible sur toutes les lignes) ----------
   {
-    const rv = place('rova', 135);
-    const rovaZ = Math.min(frame.totalLength - 120, Math.max(180, rv.z));
-    const rovaSide = line.id === 'ligne-119' ? -1 : rv.side;
-    const rovaX = road.getRoadX(rovaZ) + rovaSide * 165;
-    const rovaY = road.getRoadY(rovaZ);
-
-    const mound = new THREE.Mesh(
-      new THREE.ConeGeometry(92, 34, 22),
-      new THREE.MeshStandardMaterial({ color: 0x77684f, roughness: 0.93 })
-    );
-    mound.scale.set(1, 1, 0.85);
-    mound.position.set(rovaX, rovaY + 12, rovaZ);
-    group.add(mound);
-
+    const site = tanaRovaSite(frame);
     const rova = createRovaPalace();
     rova.scale.setScalar(1.65);
-    rova.position.set(rovaX, rovaY + 29, rovaZ);
+    rova.position.set(site.x, site.top - 1.2, site.z);
     rova.rotation.y = -Math.PI / 3;
     group.add(rova);
   }
