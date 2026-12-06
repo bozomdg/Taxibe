@@ -1760,14 +1760,20 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
             receveurMood = 'warn';
           }
 
-          if (stepRes.hitLavakaSeverity > 0) {
-            soundEngine.playLavakaHit();
-            camShakeAmp = Math.max(
-              camShakeAmp,
-              0.7 + stepRes.hitLavakaSeverity * 0.85
+          const lavakaHit = stepRes.lavakaImpact;
+          if (lavakaHit) {
+            // son proportionnel à la vitesse d'impact ; « clong » si la suspension talonne
+            soundEngine.playLavakaImpact(
+              lavakaHit.severity,
+              lavakaHit.bottomed,
+              lavakaHit.speedKmh,
+              passengersOnBoard
             );
-            receveurMessage =
-              'Tandremo ny Lavaka Ra-Chauffeur ! Doucement sur les amortisseurs !';
+            // la tête / caméra suivent l'inertie réelle (phys.head*) : ici seulement le coup sec
+            camShakeAmp = Math.max(camShakeAmp, 0.3 + lavakaHit.severity * 0.55);
+            receveurMessage = lavakaHit.bottomed
+              ? 'Ça a talonné ! Ralentis avant les lavaka, Ra-Chauffeur !'
+              : 'Tandremo ny Lavaka Ra-Chauffeur ! Doucement sur les amortisseurs !';
             receveurMood = 'warn';
           } else if (stepRes.hitCurb) {
             soundEngine.playLavakaHit();
@@ -1815,6 +1821,15 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
           phys.vForward = 3.4;
           phys.vLateral = 0;
           phys.steerAngle = 0.42;
+          // la physique n'est pas appelée pendant le demi-tour : on laisse retomber les réactions de choc
+          const settle = Math.exp(-dt * 9);
+          phys.steerKick *= settle;
+          phys.steerKickVel *= settle;
+          phys.headOffset *= settle;
+          phys.headVel *= settle;
+          phys.headPitch *= settle;
+          phys.headPitchVel *= settle;
+          phys.shake *= settle;
           // Le demi-tour automatique garde le moteur en marche, en première.
           phys.drivetrain.engineState = 'running';
           phys.drivetrain.gearIndex = 1;
@@ -2031,7 +2046,7 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
           phys.chassisRoll + Math.sin(now * 0.0012) * (intoxication / 100) * 0.055;
 
         // Rotate 3D Steering Wheel inside cockpit
-        taxibe.steeringWheel.rotation.z = -phys.steerAngle * 3.8;
+        taxibe.steeringWheel.rotation.z = -(phys.steerAngle + phys.steerKick) * 3.8;
 
         // Aiguilles du combiné & compteur kilométrique réel
         const needleAngle = (fraction: number) =>
@@ -2318,8 +2333,8 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
         taxibe.reverseLightMat.emissiveIntensity = phys.isReversing ? 1.5 : 0.0;
 
         // Ackermann Front Steering & 4-Wheel Rotation + Independent Wheel Travel
-        taxibe.frontSteerPivots[0].rotation.y = phys.steerAngle * 1.04;
-        taxibe.frontSteerPivots[1].rotation.y = phys.steerAngle * 0.96;
+        taxibe.frontSteerPivots[0].rotation.y = (phys.steerAngle + phys.steerKick) * 1.04;
+        taxibe.frontSteerPivots[1].rotation.y = (phys.steerAngle + phys.steerKick) * 0.96;
         for (let w = 0; w < 4; w++) {
           taxibe.wheelMeshes[w].rotation.x = phys.wheelSpin;
           taxibe.wheelMeshes[w].position.y = phys.wheelTravel[w];
@@ -3038,7 +3053,7 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
           const slopeOffsetY = Math.sin(activeRoadPitch) * 3.2;
           _camTargetPos.set(
             pPos.x - Math.sin(followYaw) * camDist,
-            pPos.y + 4.75 + slopeOffsetY + phys.chassisHeave * 0.3,
+            pPos.y + 4.75 + slopeOffsetY + phys.chassisHeave * 0.3 + phys.headOffset * 0.8,
             pPos.z - Math.cos(followYaw) * camDist
           );
 
@@ -3062,6 +3077,8 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
           // L'œil doit passer juste au-dessus de la jante du volant : on le
           // rehausse un peu pour dégager la route sans survoler le capot.
           _eyeLocal.y += 0.16;
+          // inertie de la tête : le châssis chute → la tête « flotte » ; choc → elle s'enfonce
+          _eyeLocal.y += phys.headOffset;
           taxibe.chassis.localToWorld(_eyeLocal);
           camera.position.copy(_eyeLocal);
           const camDrunk = intoxication / 100;
@@ -3089,6 +3106,8 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
           // Roulis & tangage appliqués APRÈS le lookAt (sinon ils sont écrasés).
           camera.rotation.z += Math.sin(now * 0.0011) * camDrunk * 0.15;
           camera.rotation.x += Math.sin(now * 0.0007 + 0.6) * camDrunk * 0.04;
+          // la tête plonge vers l'avant quand le véhicule « butte » contre le trou
+          camera.rotation.x -= phys.headPitch;
 
         } else {
           // Vue drone orientée selon la courbe de la route
@@ -3107,6 +3126,14 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
             pPos.y + 1.4,
             pPos.z + Math.cos(followYaw) * 14
           );
+        }
+
+        // --- VIBRATION SÈCHE DU PNEU (haute fréquence, issue de la physique) ---
+        if (phys.shake > 0.02) {
+          const hT = now * 0.12;
+          camera.position.y += Math.sin(hT * 1.9) * phys.shake * 0.028;
+          camera.position.x += Math.sin(hT * 1.3 + 1.7) * phys.shake * 0.013;
+          camera.rotation.z += Math.sin(hT * 2.4 + 0.5) * phys.shake * 0.006;
         }
 
         // --- SECOUSSE CAMÉRA (choc lavaka / trottoir / collision) ---

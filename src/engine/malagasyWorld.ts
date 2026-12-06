@@ -7,7 +7,7 @@ import {
   createRicePaddyTexture,
 } from './proceduralTextures';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
-import { RoadQuery } from './vehiclePhysics';
+import { lavakaBowl, RoadQuery } from './vehiclePhysics';
 import { ArticulatedPersonRig, createArticulatedPerson, type PersonRole } from './malagasyCharacters';
 import type { TanaSectors } from './tanaGeo';
 import {
@@ -135,20 +135,9 @@ export interface PotholeSpec {
   depth: number;
 }
 
-/** Profil en bol (0 = hors du trou, 1 = fond). Partagé route + décals. */
+/** Profil en bol (0 = hors du trou, 1 = fond). Partagé route + décals + PHYSIQUE (vehiclePhysics.lavakaBowl). */
 function potholeBowl(ph: PotholeSpec, x: number, z: number): number {
-  const dx = x - ph.worldX;
-  const dz = z - ph.zPos;
-  const dist = Math.hypot(dx, dz);
-  if (dist > ph.radius * 1.9) return 0;
-  const ang = Math.atan2(dz, dx);
-  const rimJitter =
-    1 +
-    0.16 * Math.sin(ang * 3 + ph.zPos * 0.37) +
-    0.09 * Math.sin(ang * 7 + ph.zPos * 0.11);
-  const t = dist / (ph.radius * 1.12 * rimJitter);
-  if (t >= 1) return 0;
-  return Math.pow(1 - t * t, 1.35);
+  return lavakaBowl(ph.radius, ph.zPos, x - ph.worldX, z - ph.zPos);
 }
 
 export interface ParticleSystem {

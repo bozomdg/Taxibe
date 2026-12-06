@@ -131,6 +131,111 @@ class TaxibeSoundEngine {
     osc.stop(now + 0.25);
   }
 
+  /**
+   * Choc de lavaka proportionnel à la sévérité de l'impact (vitesse de compression de la suspension).
+   *  - au pas / vitesse moyenne : « boum » grave et sourd de l'écrasement du pneu sur l'arête ;
+   *  - haute vitesse : « tac » plus aigu et bref (le pneu n'effleure que l'arête) ;
+   *  - talonnage : « clong » métallique de butée + cliquetis des objets sur la galerie ;
+   *  - passagers secoués : grognes « ouh ! ».
+   */
+  public playLavakaImpact(severity: number, bottomed: boolean, speedKmh: number, passengers: number) {
+    const ctx = this.getContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const sev = Math.min(1, Math.max(0.15, severity / 1.8));
+    const fast = Math.min(1, Math.max(0, (speedKmh - 45) / 40)); // 0 = grave, 1 = sec
+
+    // 1. Boum du pneu sur l'arête
+    const thump = ctx.createOscillator();
+    const thumpGain = ctx.createGain();
+    thump.type = 'sine';
+    thump.frequency.setValueAtTime(95 + 130 * fast, now);
+    thump.frequency.exponentialRampToValueAtTime(30 + 18 * fast, now + 0.26 - 0.12 * fast);
+    thumpGain.gain.setValueAtTime(0.2 + 0.4 * sev, now);
+    thumpGain.gain.exponentialRampToValueAtTime(0.001, now + 0.3 - 0.14 * fast);
+    thump.connect(thumpGain);
+    thumpGain.connect(ctx.destination);
+    thump.start(now);
+    thump.stop(now + 0.32);
+
+    // 2. Claquement du caoutchouc / bitume (bruit filtré, plus sec à haute vitesse)
+    const slap = ctx.createBufferSource();
+    slap.buffer = this.getNoiseBuffer(ctx);
+    const slapFilter = ctx.createBiquadFilter();
+    slapFilter.type = 'bandpass';
+    slapFilter.frequency.value = 280 + 1600 * fast;
+    slapFilter.Q.value = 1.1;
+    const slapGain = ctx.createGain();
+    slapGain.gain.setValueAtTime(0.28 * sev + 0.05, now);
+    slapGain.gain.exponentialRampToValueAtTime(0.001, now + 0.1 + 0.06 * (1 - fast));
+    slap.connect(slapFilter);
+    slapFilter.connect(slapGain);
+    slapGain.connect(ctx.destination);
+    slap.start(now, Math.random() * 0.8);
+    slap.stop(now + 0.2);
+
+    // 3. Talonnage : « clong » métallique (partiels inharmoniques) + cliquetis de la galerie de toit
+    if (bottomed) {
+      const base = 380 + Math.random() * 90;
+      [1, 2.76, 5.4].forEach((ratio, i) => {
+        const o = ctx.createOscillator();
+        const g = ctx.createGain();
+        o.type = i === 0 ? 'triangle' : 'sine';
+        o.frequency.value = base * ratio;
+        g.gain.setValueAtTime((0.2 - i * 0.05) * (0.6 + 0.4 * sev), now);
+        g.gain.exponentialRampToValueAtTime(0.001, now + 0.22 - i * 0.05);
+        o.connect(g);
+        g.connect(ctx.destination);
+        o.start(now);
+        o.stop(now + 0.24);
+      });
+      for (let i = 0; i < 5; i++) {
+        const t = now + 0.06 + i * 0.045 + Math.random() * 0.04;
+        const tick = ctx.createBufferSource();
+        tick.buffer = this.getNoiseBuffer(ctx);
+        const f = ctx.createBiquadFilter();
+        f.type = 'bandpass';
+        f.frequency.value = 2400 + Math.random() * 1800;
+        f.Q.value = 5;
+        const g = ctx.createGain();
+        g.gain.setValueAtTime(0.1 * (1 - i * 0.14), t);
+        g.gain.exponentialRampToValueAtTime(0.001, t + 0.035);
+        tick.connect(f);
+        f.connect(g);
+        g.connect(ctx.destination);
+        tick.start(t, Math.random() * 0.8);
+        tick.stop(t + 0.05);
+      }
+    }
+
+    // 4. Passagers secoués : « ouh ! » (voyelle grave, formant qui descend)
+    if (passengers > 0 && (bottomed || severity > 1.0)) {
+      const voices = Math.min(3, 1 + Math.floor(passengers / 5));
+      for (let v = 0; v < voices; v++) {
+        const t = now + 0.07 + v * (0.05 + Math.random() * 0.07);
+        const o = ctx.createOscillator();
+        o.type = 'sawtooth';
+        const pitch = 105 + Math.random() * 90;
+        o.frequency.setValueAtTime(pitch * 1.1, t);
+        o.frequency.exponentialRampToValueAtTime(pitch * 0.82, t + 0.28);
+        const formant = ctx.createBiquadFilter();
+        formant.type = 'bandpass';
+        formant.frequency.setValueAtTime(720, t);
+        formant.frequency.exponentialRampToValueAtTime(420, t + 0.28);
+        formant.Q.value = 4;
+        const g = ctx.createGain();
+        g.gain.setValueAtTime(0.001, t);
+        g.gain.linearRampToValueAtTime(0.1 + 0.05 * sev, t + 0.04);
+        g.gain.exponentialRampToValueAtTime(0.001, t + 0.3);
+        o.connect(formant);
+        formant.connect(g);
+        g.connect(ctx.destination);
+        o.start(t);
+        o.stop(t + 0.32);
+      }
+    }
+  }
+
   // Receveur whistle when arriving at a stop
   public playReceveurWhistle() {
     const ctx = this.getContext();

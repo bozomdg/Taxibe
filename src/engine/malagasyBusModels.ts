@@ -576,6 +576,7 @@ export function buildMalagasyTaxibe(
     roughness: 0.42,
     metalness: 0.08
   });
+
   const redStripeMat = new THREE.MeshStandardMaterial({
     color: 0xdc2626,
     roughness: 0.42
