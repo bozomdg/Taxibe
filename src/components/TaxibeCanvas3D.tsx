@@ -24,6 +24,7 @@ import { buildMalagasyWorld, StopVisual } from '../engine/malagasyWorld';
 import { getRouteFrame } from '../engine/tanaGeo';
 import { buildTanaCity } from '../engine/tanaCity';
 import { shapeRoad, clearRoadsideObjects, buildRoadOverhaul } from '../engine/roadOverhaul';
+import { WeatherSystem, type WeatherKind } from '../engine/weather';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
@@ -107,6 +108,8 @@ export interface TelemetryState {
   cockpitHint: string;
   worldEventMessage: string;
   worldEventType: 'accident' | 'pedestrian' | 'police' | null;
+  weatherKind: WeatherKind;
+  weatherRain: number;
 }
 
 interface TaxibeCanvas3DProps {
@@ -114,6 +117,8 @@ interface TaxibeCanvas3DProps {
   vehicle: TaxibeVehicleSpec;
   cameraMode: CameraMode;
   timeOfDay: 'golden' | 'midday';
+  weatherMode?: WeatherKind | 'auto';
+  onWeatherModeChange?: (mode: WeatherKind | 'auto') => void;
   isPaused: boolean;
   touchControls: {
     throttle: boolean;
@@ -213,6 +218,8 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
   vehicle,
   cameraMode,
   timeOfDay,
+  weatherMode = 'auto',
+  onWeatherModeChange,
   isPaused,
   touchControls,
   hornTrigger,
@@ -240,6 +247,23 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
 
   const onRequestCockpitRef = useRef(onRequestCockpitMode);
   onRequestCockpitRef.current = onRequestCockpitMode;
+
+  const weatherModeRef = useRef<WeatherKind | 'auto'>(weatherMode);
+  weatherModeRef.current = weatherMode;
+  const onWeatherModeChangeRef = useRef(onWeatherModeChange);
+  onWeatherModeChangeRef.current = onWeatherModeChange;
+  const weatherSystemRef = useRef<WeatherSystem | null>(null);
+
+  useEffect(() => {
+    const ws = weatherSystemRef.current;
+    if (!ws) return;
+    if (weatherMode === 'auto') {
+      ws.auto = true;
+    } else {
+      ws.auto = false;
+      ws.setWeather(weatherMode, 4.5);
+    }
+  }, [weatherMode]);
 
   const honkScatterRef = useRef<number>(0);
   const pendingCockpitActionRef = useRef<CockpitAction | null>(null);
@@ -501,6 +525,25 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
     const taxibe = buildMalagasyTaxibe(vehicle, line);
     scene.add(taxibe.root);
 
+    // --- 6b. SYSTÈME MÉTÉO (pluie 3D, éclairs, brouillard, sol mouillé, pare-brise) ---
+    const weather = new WeatherSystem({
+      scene,
+      sun: dirLight,
+      ambient: [ambientLight, hemiLight],
+      initial: weatherModeRef.current === 'auto' ? 'clear' : weatherModeRef.current,
+      auto: weatherModeRef.current === 'auto',
+      rainCount: 7500,
+      nearFade: cameraModeRef.current === 'cockpit' ? 1.05 : 2.5,
+      onThunder: (e) => {
+        if (!isPausedRef.current) {
+          soundEngine.playThunder(e.strength);
+        }
+      }
+    });
+    weather.registerMaterials(scene);
+    weatherSystemRef.current = weather;
+    const weatherSkyColor = new THREE.Color();
+
     // The custom GLB is Z-up; convert it to the game's Y-up, +Z-forward coordinates.
     // Keep the procedural model visible as a fallback until the file loads successfully.
     if (vehicle.id === 'mercedes-307d') {
@@ -541,12 +584,15 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
           const bounds = new THREE.Box3().setFromObject(modelRoot);
           modelRoot.position.y = -bounds.min.y;
           taxibe.chassis.add(modelRoot);
+          weather.registerMaterials(modelRoot);
 
           const animatedDriver = taxibe.driverRightArm.parent;
           const retainedParts = new Set<THREE.Object3D>([
             taxibe.steeringWheel,
             taxibe.cockpitGroup,
+            taxibe.windshieldRain.mesh,
             ...taxibe.cockpitControls,
+            ...taxibe.headlightBeams.flatMap((b) => [b, b.target]),
             taxibe.slidingDoor,
             taxibe.receveur.group,
             ...taxibe.seatedPassengers,
@@ -814,6 +860,9 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
       if (e.code === 'KeyK' && !e.repeat) {
         pendingToggleWipers = true;
       }
+      if (e.code === 'KeyM' && !e.repeat) {
+        pendingCycleWeather = true;
+      }
       // Espace = frein à main (comme dans My Summer Car).
       if (e.code === 'Space') e.preventDefault();
     };
@@ -865,6 +914,7 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
     let wiperPhase = 0;
     let pendingToggleHeadlights = false;
     let pendingToggleWipers = false;
+    let pendingCycleWeather = false;
     let prevGearState: GearLabel = phys.gear;
     let prevChokeState = false;
     let prevHandbrakeState = false;
@@ -1475,7 +1525,8 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
               starter: wantStarter,
               shiftUp: wantShiftUp,
               shiftDown: wantShiftDown,
-              assist: assistActive
+              assist: assistActive,
+              ...weather.getPhysicsInputs()
             },
             vehicle,
             line,
@@ -1838,6 +1889,13 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
                 ? 'Essuie-glaces : vitesse lente.'
                 : 'Essuie-glaces : vitesse rapide.';
         }
+        if (pendingCycleWeather) {
+          pendingCycleWeather = false;
+          weather.auto = false;
+          const nextWeather = weather.cycle(5);
+          onWeatherModeChangeRef.current?.(nextWeather);
+          cockpitMessage = `Météo : ${weather.label}`;
+        }
 
         // Animation phares (faisceaux 3D + optique avant + témoin bleu du combiné)
         const beamIntensity = headlightMode === 2 ? 12 : headlightMode === 1 ? 5.5 : 0;
@@ -1869,7 +1927,7 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
           wiperPhase = 0;
         }
         for (let wi = 0; wi < taxibe.wipers.length; wi++) {
-          const targetZ = -0.05 + wiperAngle * (wi === 0 ? 0.62 : 0.56);
+          const targetZ = -0.05 + wiperAngle * (wi === 0 ? 1.32 : 1.38);
           taxibe.wipers[wi].rotation.z = THREE.MathUtils.lerp(
             taxibe.wipers[wi].rotation.z,
             targetZ,
@@ -2672,6 +2730,32 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
           camShakeAmp = 0;
         }
 
+        // --- MÉTÉO (pluie 3D, ciel couvert, éclairs, ambiance sonore, gouttes pare-brise) ---
+        weather.setNearFade(mode === 'cockpit' ? 1.05 : 2.5);
+        weather.setWindBias(
+          Math.sin(totalYaw) * phys.vForward,
+          Math.cos(totalYaw) * phys.vForward
+        );
+        weather.update(dt, camera);
+
+        const skyUniforms = (skyDome.material as THREE.ShaderMaterial).uniforms;
+        if (skyUniforms.uOvercast) skyUniforms.uOvercast.value = weather.state.overcast;
+        if (skyUniforms.uFlash) skyUniforms.uFlash.value = weather.state.flash;
+        sunMesh.visible = weather.state.overcast < 0.72;
+        scene.environmentIntensity =
+          (isGolden ? 0.9 : 1.0) * (0.45 + 0.55 * weather.state.sunMul) +
+          weather.state.flash * 0.55;
+
+        taxibe.windshieldRain.update(
+          dt,
+          weather.state.rain,
+          phys.vForward,
+          Math.max(0, (taxibe.wipers[0]?.rotation.z ?? 0) + 0.05),
+          Math.max(0, (taxibe.wipers[1]?.rotation.z ?? 0) + 0.05),
+          weather.getSkyColor(weatherSkyColor)
+        );
+        soundEngine.updateRainAmbience(weather.state.rain, mode === 'cockpit', false);
+
         // Keep SkyDome, Sun & Shadow Frustum centered on player
         skyDome.position.copy(pPos);
         dirLight.position.set(pPos.x + 60, pPos.y + 90, pPos.z - 40);
@@ -2728,11 +2812,14 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
             cockpitMessage,
             cockpitHint,
             worldEventMessage,
-            worldEventType
+            worldEventType,
+            weatherKind: weather.state.kind,
+            weatherRain: weather.state.rain
           });
         }
       } else {
         soundEngine.stopEngineHum();
+        soundEngine.updateRainAmbience(0, false, true);
       }
 
       composer.render();
@@ -2781,6 +2868,9 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
       bloodPoolGeo.dispose();
       bloodPoolMat.dispose();
       bloodDropGeo.dispose();
+      weather.dispose();
+      weatherSystemRef.current = null;
+      taxibe.windshieldRain.dispose();
       envRT.dispose();
       scene.environment = null;
       composer.dispose();

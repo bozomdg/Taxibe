@@ -9,6 +9,9 @@ class TaxibeSoundEngine {
   private clatterGain: GainNode | null = null;
   private starterOsc: OscillatorNode | null = null;
   private starterGain: GainNode | null = null;
+  private rainSource: AudioBufferSourceNode | null = null;
+  private rainFilter: BiquadFilterNode | null = null;
+  private rainGain: GainNode | null = null;
   private noiseBuffer: AudioBuffer | null = null;
   public muted: boolean = false;
 
@@ -388,7 +391,70 @@ class TaxibeSoundEngine {
     if (this.clatterGain && this.ctx) {
       this.clatterGain.gain.setTargetAtTime(0, this.ctx.currentTime, 0.04);
     }
+    if (this.rainGain && this.ctx) {
+      this.rainGain.gain.setTargetAtTime(0, this.ctx.currentTime, 0.08);
+    }
     this.setCranking(false);
+  }
+
+  /** Tonnerre réaliste déclenché après un éclair */
+  public playThunder(strength = 0.7) {
+    const ctx = this.getContext();
+    if (!ctx || this.muted) return;
+
+    const now = ctx.currentTime;
+    const src = ctx.createBufferSource();
+    src.buffer = this.getNoiseBuffer(ctx);
+    src.loop = true;
+
+    const lp = ctx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.setValueAtTime(140 + strength * 160, now);
+    lp.frequency.exponentialRampToValueAtTime(48, now + 2.6);
+
+    const gain = ctx.createGain();
+    const peak = Math.min(0.42, 0.14 + strength * 0.26);
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.linearRampToValueAtTime(peak, now + 0.09);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 2.8);
+
+    src.connect(lp);
+    lp.connect(gain);
+    gain.connect(ctx.destination);
+    src.start(now);
+    src.stop(now + 2.9);
+  }
+
+  /** Ambiance continue de pluie (étouffée à l'intérieur de la cabine) */
+  public updateRainAmbience(rainIntensity: number, insideCabin: boolean, isPaused = false) {
+    if (this.muted || isPaused || rainIntensity < 0.03) {
+      if (this.rainGain && this.ctx) {
+        this.rainGain.gain.setTargetAtTime(0, this.ctx.currentTime, 0.12);
+      }
+      return;
+    }
+    if (!this.ctx || this.ctx.state !== 'running') return;
+
+    if (!this.rainSource) {
+      this.rainSource = this.ctx.createBufferSource();
+      this.rainSource.buffer = this.getNoiseBuffer(this.ctx);
+      this.rainSource.loop = true;
+      this.rainFilter = this.ctx.createBiquadFilter();
+      this.rainFilter.type = 'bandpass';
+      this.rainFilter.Q.value = 0.7;
+      this.rainGain = this.ctx.createGain();
+      this.rainGain.gain.value = 0;
+      this.rainSource.connect(this.rainFilter);
+      this.rainFilter.connect(this.rainGain);
+      this.rainGain.connect(this.ctx.destination);
+      this.rainSource.start();
+    }
+
+    const now = this.ctx.currentTime;
+    const cutoff = insideCabin ? 720 : 1550;
+    const vol = (insideCabin ? 0.032 : 0.048) * Math.min(1, rainIntensity);
+    this.rainFilter?.frequency.setTargetAtTime(cutoff, now, 0.15);
+    this.rainGain?.gain.setTargetAtTime(vol, now, 0.15);
   }
 }
 

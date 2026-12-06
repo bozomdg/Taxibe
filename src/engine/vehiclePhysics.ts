@@ -87,6 +87,9 @@ export interface PhysicsInputs {
   shiftDown?: boolean;
   /** Aides de conduite : embrayage auto, passages auto, anti-calage */
   assist?: boolean;
+  /** Météo : 0..1 humidité de la chaussée et flaques (aquaplanage) */
+  wetness?: number;
+  standingWater?: number;
 }
 
 export interface PotholeCollider {
@@ -385,10 +388,27 @@ export function stepVehiclePhysics(
     } else {
       state.surfaceType = 'asphalt';
     }
-    const surfaceGrip =
+    const wetness = THREE.MathUtils.clamp(inputs.wetness ?? 0, 0, 1);
+    const standingWater = THREE.MathUtils.clamp(inputs.standingWater ?? 0, 0, 1);
+    const absSpeedNow = Math.abs(state.vForward);
+    const hydroFactor =
+      standingWater > 0.1 && absSpeedNow > 11
+        ? THREE.MathUtils.clamp((absSpeedNow - 11) / 14, 0, 1) * standingWater
+        : 0;
+    const baseGrip =
       state.surfaceType === 'asphalt' ? 0.85 : state.surfaceType === 'cobble' ? 0.75 : 0.58;
-    const rollingDragCoeff =
+    const wetLoss =
+      state.surfaceType === 'asphalt' ? 0.24 : state.surfaceType === 'cobble' ? 0.34 : 0.38;
+    const surfaceGrip = Math.max(
+      0.24,
+      baseGrip * (1 - wetLoss * wetness) * (1 - 0.35 * hydroFactor)
+    );
+    const baseRolling =
       state.surfaceType === 'asphalt' ? 0.015 : state.surfaceType === 'cobble' ? 0.024 : 0.068;
+    const rollingDragCoeff =
+      baseRolling +
+      (state.surfaceType === 'laterite' ? 0.042 * wetness : 0.008 * standingWater) +
+      0.035 * hydroFactor;
 
     // 3. Effet de l'alcool : temps de réaction retardé + embardées involontaires
     const drunkRatio = THREE.MathUtils.clamp((inputs.intoxication ?? 0) / 100, 0, 1);

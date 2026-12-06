@@ -7,6 +7,7 @@ import {
 } from './proceduralTextures';
 import { ArticulatedPersonRig, createArticulatedPerson } from './malagasyCharacters';
 import { buildCockpitModel, buildWipers, type CockpitArms } from './cockpitModel';
+import { createWindshieldRain, type WindshieldRainSystem } from './windshieldRain';
 export type { CockpitArms } from './cockpitModel';
 
 export interface TaxibeModelRig {
@@ -50,6 +51,8 @@ export interface TaxibeModelRig {
   headlightLamp: THREE.Mesh;
   headlightMat: THREE.MeshStandardMaterial;
   headlightBeams: THREE.SpotLight[];
+  windshieldRain: WindshieldRainSystem;
+  windshieldMat: THREE.MeshStandardMaterial;
   updateOdometer: (totalKm: number) => void;
   heldBeer: THREE.Group;
   heldToka: THREE.Group;
@@ -985,6 +988,16 @@ export function buildMalagasyTaxibe(
   });
   chassis.add(cockpit.group);
 
+  // L'intérieur du cockpit reste sec quand il pleut dehors
+  cockpit.group.traverse((obj) => {
+    const mesh = obj as THREE.Mesh;
+    if (!mesh.isMesh) return;
+    const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+    mats.forEach((m) => {
+      if (m) m.userData.noWet = true;
+    });
+  });
+
   const steeringWheel = cockpit.steeringWheel;
   const wheelHands = cockpit.wheelHands;
   const ignitionKey = cockpit.ignitionKey;
@@ -1199,13 +1212,39 @@ export function buildMalagasyTaxibe(
 
   const wsMidZ = (wsTopZ + wsBotZ) * 0.5;
   const wsMidY = (wsTopY + wsBotY) * 0.5;
+  const wsWidth = topW * 1.9;
+  const wsHeight = aPillarLen * 0.94;
+  // Verre pare-brise sans transmission physique pour laisser voir la pluie 3D au travers en vue 1ère personne
+  const windshieldMat = new THREE.MeshStandardMaterial({
+    color: 0x0f172a,
+    roughness: 0.06,
+    metalness: 0.14,
+    transparent: true,
+    opacity: 0.16,
+    depthWrite: false,
+    side: THREE.DoubleSide
+  });
   const windshield = new THREE.Mesh(
-    new THREE.PlaneGeometry(topW * 1.9, aPillarLen * 0.94),
-    glassMat
+    new THREE.PlaneGeometry(wsWidth, wsHeight),
+    windshieldMat
   );
   windshield.position.set(0, wsMidY, wsMidZ);
   windshield.rotation.x = aPillarAngle;
+  windshield.renderOrder = 11;
   chassis.add(windshield);
+
+  const wiperWidthSpan = topW * 2.3;
+  const windshieldRain = createWindshieldRain(
+    wsWidth,
+    wsHeight,
+    -wiperWidthSpan * 0.28,
+    wiperWidthSpan * 0.03,
+    0.07,
+    0.58
+  );
+  windshieldRain.mesh.position.set(0, wsMidY, wsMidZ - 0.005);
+  windshieldRain.mesh.rotation.x = aPillarAngle;
+  chassis.add(windshieldRain.mesh);
 
   const wsTopRubber = new THREE.Mesh(new THREE.BoxGeometry(topW * 1.94, 0.045, 0.05), trimMat);
   wsTopRubber.position.set(0, wsTopY, wsTopZ + 0.01);
@@ -1426,6 +1465,8 @@ export function buildMalagasyTaxibe(
     headlightLamp: cockpit.headlightLamp,
     headlightMat,
     headlightBeams,
+    windshieldRain,
+    windshieldMat,
     updateOdometer: cockpit.updateOdometer,
     heldBeer,
     heldToka,

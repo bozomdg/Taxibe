@@ -19,7 +19,8 @@ import {
   ChevronLeft,
   ChevronRight,
   Thermometer,
-  Gauge
+  Gauge,
+  CloudRain
 } from 'lucide-react';
 import {
   TAXIBE_LINES,
@@ -39,6 +40,7 @@ import { getRouteFrame } from './engine/tanaGeo';
 import { TaxibeRadio } from './components/TaxibeRadio';
 import { GpsTracker } from './components/GpsTracker';
 import { DrivingControlsCard } from './components/DrivingControlsCard';
+import { WEATHER_LABELS, type WeatherKind } from './engine/weather';
 
 interface DriveWarning {
   text: string;
@@ -135,6 +137,7 @@ export function App() {
   );
   const [cameraMode, setCameraMode] = useState<CameraMode>('chase');
   const [timeOfDay, setTimeOfDay] = useState<'golden' | 'midday'>('golden');
+  const [weatherMode, setWeatherMode] = useState<WeatherKind | 'auto'>('auto');
   const [isMuted, setIsMuted] = useState<boolean>(false);
 
   // Modal garage
@@ -230,7 +233,9 @@ export function App() {
     cockpitHint:
       'Vue chauffeur : clique la clé, la tirette de starter, le levier de vitesses ou le frein à main.',
     worldEventMessage: '',
-    worldEventType: null
+    worldEventType: null,
+    weatherKind: 'clear',
+    weatherRain: 0
   });
 
   const handleTelemetryUpdate = useCallback((newState: TelemetryState) => {
@@ -247,6 +252,22 @@ export function App() {
     setCameraMode((prev) =>
       prev === 'chase' ? 'cockpit' : prev === 'cockpit' ? 'drone' : 'chase'
     );
+  };
+
+  const WEATHER_CYCLE: (WeatherKind | 'auto')[] = [
+    'auto',
+    'clear',
+    'cloudy',
+    'drizzle',
+    'rain',
+    'storm',
+    'fog'
+  ];
+  const cycleWeather = () => {
+    setWeatherMode((prev) => {
+      const idx = WEATHER_CYCLE.indexOf(prev);
+      return WEATHER_CYCLE[(idx + 1) % WEATHER_CYCLE.length];
+    });
   };
 
   const isAnyModalOpen = isGarageOpen;
@@ -278,6 +299,8 @@ export function App() {
         vehicle={selectedVehicle}
         cameraMode={cameraMode}
         timeOfDay={timeOfDay}
+        weatherMode={weatherMode}
+        onWeatherModeChange={setWeatherMode}
         isPaused={isAnyModalOpen}
         touchControls={touchControls}
         hornTrigger={hornTrigger}
@@ -518,6 +541,26 @@ export function App() {
                 <Sun className="w-3.5 h-3.5 text-[#F4A236]" />
                 <span className="hidden sm:inline">Zénith Tropical</span>
               </>
+            )}
+          </button>
+
+          <button
+            onClick={cycleWeather}
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl hud-glass hover:bg-white/15 text-xs font-medium text-[#FAF6F0] transition cursor-pointer"
+            title="Changer la météo (touche M)"
+          >
+            <CloudRain
+              className={`w-3.5 h-3.5 ${
+                telemetry.weatherRain > 0.1 ? 'text-[#38BDF8]' : 'text-[#F4A236]'
+              }`}
+            />
+            <span className="hidden sm:inline">
+              {WEATHER_LABELS[telemetry.weatherKind]}
+            </span>
+            {weatherMode === 'auto' && (
+              <span className="text-[10px] font-mono-num uppercase px-1.5 py-0.5 rounded bg-white/10 text-[#D6C7B8]">
+                Auto
+              </span>
             )}
           </button>
 

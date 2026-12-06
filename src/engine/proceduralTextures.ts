@@ -1102,7 +1102,9 @@ export function createSkyDome(topHex: string, horizonHex: string, isGolden: bool
     uniforms: {
       topColor: { value: topColor },
       midColor: { value: midColor },
-      bottomColor: { value: botColor }
+      bottomColor: { value: botColor },
+      uOvercast: { value: 0 },
+      uFlash: { value: 0 }
     },
     vertexShader: `
       varying vec3 vWorldPos;
@@ -1116,11 +1118,17 @@ export function createSkyDome(topHex: string, horizonHex: string, isGolden: bool
       uniform vec3 topColor;
       uniform vec3 midColor;
       uniform vec3 bottomColor;
+      uniform float uOvercast;
+      uniform float uFlash;
       varying vec3 vWorldPos;
       void main() {
         float h = normalize(vWorldPos).y;
         vec3 col = mix(bottomColor, midColor, smoothstep(-0.04, 0.22, h));
         col = mix(col, topColor, smoothstep(0.18, 0.72, h));
+        float lum = dot(col, vec3(0.299, 0.587, 0.114));
+        vec3 stormCol = mix(vec3(lum * 0.75), vec3(0.32, 0.37, 0.44), 0.55);
+        col = mix(col, stormCol, clamp(uOvercast, 0.0, 1.0));
+        col = mix(col, vec3(0.95, 0.97, 1.0), clamp(uFlash * 0.5, 0.0, 0.65));
         gl_FragColor = vec4(col, 1.0);
       }
     `

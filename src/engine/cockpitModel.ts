@@ -1392,20 +1392,23 @@ export function buildWipers(
 
   for (let i = 0; i < count; i++) {
     const pivot = new THREE.Group();
-    pivot.position.set((i === 0 ? -1 : 1) * width * 0.20, baseY, baseZ);
+    // Balai 0 (passager) à -0.28*W, balai 1 (conducteur) près du centre (+0.03*W)
+    // afin que sa course balaie juste devant les yeux du chauffeur (driverX ~ 0.46) !
+    const pivotX = count === 2 ? (i === 0 ? -width * 0.28 : width * 0.03) : 0;
+    pivot.position.set(pivotX, baseY, baseZ);
     pivot.rotation.x = tilt;
 
-    const arm = new THREE.Mesh(new THREE.BoxGeometry(0.38, 0.012, 0.015), armMat);
-    arm.position.x = 0.18;
+    const arm = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.012, 0.015), armMat);
+    arm.position.x = 0.20;
     pivot.add(arm);
 
-    const elbow = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.009, 0.012), armMat);
-    elbow.position.set(0.35, 0.004, -0.01);
+    const elbow = new THREE.Mesh(new THREE.BoxGeometry(0.15, 0.009, 0.012), armMat);
+    elbow.position.set(0.39, 0.004, -0.01);
     pivot.add(elbow);
 
-    const blade = new THREE.Mesh(new THREE.BoxGeometry(0.40, 0.014, 0.018), rubberMat);
-    blade.position.set(0.28, -0.003, 0.006);
-    blade.rotation.z = -0.05;
+    const blade = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.014, 0.018), rubberMat);
+    blade.position.set(0.32, -0.003, 0.006);
+    blade.rotation.z = -0.04;
     pivot.add(blade);
 
     const pin = new THREE.Mesh(new THREE.CylinderGeometry(0.012, 0.014, 0.025, 10), armMat);
