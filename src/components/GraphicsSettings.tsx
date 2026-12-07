@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Settings, X, Monitor, Zap, Gauge, Sparkles } from 'lucide-react';
 import {
   GraphicsTier,
@@ -65,20 +66,20 @@ export function GraphicsSettings({ onTierChange }: GraphicsSettingsProps) {
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
-        className="fixed top-28 right-4 z-30 flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl hud-glass hover:bg-white/15 border border-white/15 text-[11px] font-semibold text-[#FAF6F0] transition cursor-pointer"
+        className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl hud-glass hover:bg-white/15 text-xs font-medium text-[#FAF6F0] transition cursor-pointer"
         title="Paramètres graphiques"
       >
         <Settings className="w-3.5 h-3.5 text-[#F4A236]" />
-        <span className="hidden sm:inline">Graphismes · {TIER_INFO[tier].label}</span>
+        <span className="compact:hidden">{TIER_INFO[tier].label}</span>
       </button>
 
-      {open && (
+      {open && createPortal(
         <div
           className="fixed inset-0 z-40 flex items-center justify-center p-4 bg-black/55 backdrop-blur-sm"
           onClick={() => setOpen(false)}
         >
           <div
-            className="w-full max-w-md rounded-2xl bg-[#1C1613] border border-white/15 shadow-2xl p-5 text-[#FAF6F0]"
+            className="max-h-full w-full max-w-md overflow-y-auto rounded-2xl bg-[#1C1613] border border-white/15 shadow-2xl p-5 text-[#FAF6F0]"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between">
@@ -164,7 +165,8 @@ export function GraphicsSettings({ onTierChange }: GraphicsSettingsProps) {
               </p>
             </div>
           </div>
-        </div>
+        </div>,
+        document.body
       )}
     </>
   );

@@ -1,8 +1,10 @@
 import * as THREE from 'three';
 import type { TaxibeLine } from '../data/madagascarData';
 import type { RoadQuery } from './vehiclePhysics';
-import { type TanaSectors, lakePlacement, makeLakeBasin, tunnelHillHeight, tunnelHillWeight } from './tanaGeo';
-import { animatePersonWalk, createArticulatedPerson } from './malagasyCharacters';
+import { type TanaSectors, lakePlacement, makeLakeBasin, stadiumPlacement, tunnelHillHeight, tunnelHillWeight } from './tanaGeo';
+import { animatePersonChat, animatePersonDance, animatePersonWalk, createArticulatedPerson } from './malagasyCharacters';
+import { createLateriteTexture } from './proceduralTextures';
+import { addStalls, leafCrown, leafMaterial } from './streetProps';
 import { WORLD_Z0, WORLD_Z_AFTER, inApronOpening, inRingSpan, inTerminusFootprint, roadTermini, stationFlatWeight } from './terminus';
 
 const rnd = (n: number) => {
@@ -135,6 +137,11 @@ export interface RoadOverhaul {
     trees: { x: number; z: number }[];
 }
 
+/** Là où des piétons (RN7 : un berger et ses zébus) traversent à l'approche du taxibe */
+export const crossingZs = (routeLength: number) => [0.22, 0.49, 0.76].map((r) => routeLength * r);
+/** Contrôles de police, voiture garée sur le trottoir */
+export const policeZs = (routeLength: number) => [0.31, 0.64].map((r) => routeLength * r);
+
 /** Environnement malgache : trottoirs, marquages, eucalyptus des collines, drapeaux, poteaux, kiosques, piétons. */
 export function buildRoadOverhaul(
     scene: THREE.Scene,
@@ -144,7 +151,9 @@ export function buildRoadOverhaul(
     stopZs: number[],
     sectors?: TanaSectors,
     /** Vrai si un objet de rayon r posé au sol en (x, z) tomberait sur un nid-de-poule */
-    avoid?: (x: number, z: number, r: number) => boolean
+    avoid?: (x: number, z: number, r: number) => boolean,
+    /** Ruelles transversales, à ne pas boucher */
+    crossStreets: { z: number; side: number }[] = []
 ): RoadOverhaul {
     const g = new THREE.Group();
     scene.add(g);
@@ -197,7 +206,7 @@ export function buildRoadOverhaul(
         g.add(m);
     };
 
-    // 1. Trottoirs dallés des deux côtés
+    // 1. Trottoirs dallés en ville, accotements de latérite sur la route nationale
     const paveTex = canvasTex(128, 128, (c) => {
         c.fillStyle = '#b9b1a4';
         c.fillRect(0, 0, 128, 128);
@@ -212,7 +221,11 @@ export function buildRoadOverhaul(
             c.fillRect((i * 37) % 128, (i * 91) % 128, 3, 3);
         }
     });
-    const paveMat = new THREE.MeshStandardMaterial({ map: paveTex, roughness: 0.95, side: THREE.DoubleSide });
+    const paveMat = new THREE.MeshStandardMaterial({
+        map: line.id === 'kofmad-rn7' ? createLateriteTexture(line.groundHex) : paveTex,
+        roughness: 0.95,
+        side: THREE.DoubleSide
+    });
     for (const side of [1, -1]) {
         // Tronçons continus de trottoir (pas de 2 m) hors anneau et ouverture de l'aire
         let runA = NaN;
@@ -366,9 +379,12 @@ export function buildRoadOverhaul(
 
     // 6. Kiosques « hotely » & étals avec enseignes en malgache
     const kiosks: { z: number; side: number; k: number }[] = [];
-    for (let z = 40; z < L - 20; z += 34 + rnd(z) * 30) {
+    for (let z = 40; z < L - 20; z += 18 + rnd(z) * 18) {
+        const side = rnd(z * 2.3) < 0.5 ? -1 : 1;
         if (nearStop(z, 22) || inTunnelCut(z)) continue;
-        kiosks.push({ z, side: rnd(z * 2.3) < 0.5 ? -1 : 1, k: Math.floor(rnd(z * 4.1) * SIGNS.length) });
+        if (line.id === 'kofmad-rn7' && z > 170 && z < 330) continue;
+        if (crossStreets.some((c) => c.side === side && Math.abs(c.z - z) < 6)) continue;
+        kiosks.push({ z, side, k: Math.floor(rnd(z * 4.1) * SIGNS.length) });
     }
     for (let z = WORLD_Z0 + 60; z < L + WORLD_Z_AFTER - 60; z += 34 + rnd(z) * 30) {
         if (z > -30 && z < L + 20) continue;
@@ -376,19 +392,8 @@ export function buildRoadOverhaul(
         if (onPlaza(z, side * 11.2, 4)) continue;
         kiosks.push({ z, side: rnd(z * 2.3) < 0.5 ? -1 : 1, k: Math.floor(rnd(z * 4.1) * SIGNS.length) });
     }
-    const body = new THREE.InstancedMesh(new THREE.BoxGeometry(2.6, 3.2, 2.1), new THREE.MeshStandardMaterial({ roughness: 0.85 }), kiosks.length);
-    const awning = new THREE.InstancedMesh(new THREE.BoxGeometry(3, 0.12, 1.3), new THREE.MeshStandardMaterial({ roughness: 0.7 }), kiosks.length);
-    const pal = [0xe05a2b, 0xf4a236, 0x2563eb, 0x16a34a, 0xdc2626, 0xfacc15];
-    kiosks.forEach((ks, i) => {
-        const yaw = yawAt(ks.z) + (ks.side > 0 ? -Math.PI / 2 : Math.PI / 2);
-        const p = at(ks.z, ks.side * 11.2, 1.2);
-        put(body, i, at(ks.z, ks.side * 11.2, 0.8), yaw);
-        body.setColorAt(i, new THREE.Color(pal[(ks.k + i) % pal.length]));
-        const fwd = new THREE.Vector3(Math.sin(yaw), 0, Math.cos(yaw));
-        put(awning, i, p.clone().addScaledVector(fwd, 1.5).add(new THREE.Vector3(0, 1.4, 0)), yaw);
-        awning.setColorAt(i, new THREE.Color(pal[(ks.k + i + 2) % pal.length]));
-    });
-    g.add(body, awning);
+    const kioskYaw = (ks: { z: number; side: number }) => yawAt(ks.z) - (ks.side * Math.PI) / 2;
+    addStalls(g, kiosks.map((ks) => ({ pos: at(ks.z, ks.side * 11.2, 0.1), yaw: kioskYaw(ks) })));
     SIGNS.forEach(([txt, bg], k) => {
         const list = kiosks.map((ks, i) => ({ ks, i })).filter((o) => o.ks.k === k);
         if (!list.length) return;
@@ -399,14 +404,14 @@ export function buildRoadOverhaul(
             c.font = 'bold 38px sans-serif';
             c.textAlign = 'center';
             c.textBaseline = 'middle';
-            c.fillText(txt, 128, 42);
+            c.fillText(txt, 128, 42, 232);
             c.strokeStyle = '#fff7e0';
             c.lineWidth = 4;
             c.strokeRect(4, 4, 248, 72);
         });
         const im = new THREE.InstancedMesh(new THREE.PlaneGeometry(2.4, 0.75), new THREE.MeshBasicMaterial({ map: tex }), list.length);
         list.forEach(({ ks }, j) => {
-            const yaw = yawAt(ks.z) + (ks.side > 0 ? -Math.PI / 2 : Math.PI / 2);
+            const yaw = kioskYaw(ks);
             const fwd = new THREE.Vector3(Math.sin(yaw), 0, Math.cos(yaw));
             put(im, j, at(ks.z, ks.side * 11.2, 2.7).addScaledVector(fwd, 1.1), yaw);
         });
@@ -432,6 +437,7 @@ export function buildRoadOverhaul(
     // Sur la carte réelle, la colline du tunnel est un vrai relief : les eucalyptus y poussent
     const blocked = (z: number, off: number) =>
         inLake(z, off) ||
+        (!!sectors?.stadiumZ && off < 0 && off > -110 && Math.abs(z - sectors.stadiumZ) < 66) ||
         (line.id === 'ligne-119' && ((!sectors && z > tS - 60 && z < tE + 60) || (z > bS && z < bE && off > 0))) ||
         (line.id === 'kofmad-rn7' && ((z > 170 && z < 370) || (off < 0 && z > 420 && z < 1300)));
 
@@ -445,7 +451,7 @@ export function buildRoadOverhaul(
         });
     }
     const trunks = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.18, 0.3, 11, 5), new THREE.MeshStandardMaterial({ color: 0xcfc3b0 }), trees.length);
-    const crowns = new THREE.InstancedMesh(new THREE.IcosahedronGeometry(2.6, 0), new THREE.MeshStandardMaterial({ color: 0x4f7f58, roughness: 0.9 }), trees.length);
+    const crowns = new THREE.InstancedMesh(leafCrown([[0, 0, 0, 2.4]], 36, 2), leafMaterial(0x5d8f5a), trees.length);
     trees.forEach((t, i) => {
         const p = terrainPoint(t.z, t.off);
         const sc = 0.8 + t.r * 4;
@@ -458,27 +464,50 @@ export function buildRoadOverhaul(
         return { x: p.x, z: p.z };
     });
 
-    // 8. Piétons sur les trottoirs (affichés seulement près du bus)
-    const peds = Array.from({ length: 36 }, (_, i) => {
-        const rig = createArticulatedPerson(300 + i, false);
-        g.add(rig.group);
-        return { rig, z: 40 + rnd(i * 5.3) * (L - 80), v: (rnd(i * 2.1) < 0.5 ? -1 : 1) * (0.9 + rnd(i) * 0.7), off: (i % 2 ? 1 : -1) * (8.0 + rnd(i * 7) * 1.4), ph: rnd(i) * 6 };
-    });
+    // 8. Vie des trottoirs : la même troupe accompagne le bus, dans une fenêtre de ±CROWD m
+    const CROWD = 130;
+    const rural = line.id === 'kofmad-rn7';
+    const peds: { rig: ReturnType<typeof createArticulatedPerson>; act: 'walk' | 'chat' | 'dance'; z: number; off: number; v: number; shift: number; turn: number; ph: number }[] = [];
+    const group = (n: number, act: 'walk' | 'chat' | 'dance') => {
+        const i = peds.length;
+        const side = rnd(i * 2.9) < 0.5 ? -1 : 1;
+        // Suite du nombre d'or : groupes bien répartis, jamais superposés
+        const z = ((i * 0.618034) % 1) * 2 * CROWD;
+        const off = side * (act === 'walk' ? 7.5 + rnd(i * 7) * 1.6 : 9.3);
+        const v = act === 'walk' ? (rnd(i * 2.1) < 0.5 ? -1 : 1) * (0.9 + rnd(i) * 0.7) : 0;
+        for (let k = 0; k < n; k++) {
+            const rig = createArticulatedPerson(300 + i + k);
+            g.add(rig.group);
+            // On papote face à face, on danse tourné vers la rue
+            const turn = act === 'walk' ? (v > 0 ? 0 : Math.PI) : act === 'chat' ? k * Math.PI : (-side * Math.PI) / 2;
+            peds.push({ rig, act, z, off, v, shift: (k - (n - 1) / 2) * 0.95, turn, ph: rnd(i + k) * 6 });
+        }
+    };
+    for (let i = 0; i < (rural ? 12 : 24); i++) group(1, 'walk');
+    for (let i = 0; i < (rural ? 2 : 6); i++) group(2, 'chat');
+    if (!rural) group(4, 'dance');
+    const occupied = [...crossingZs(L), ...policeZs(L), ...stopZs];
 
     return {
         trees: treeFeet,
         update(dt, playerZ) {
             for (const p of peds) {
-                p.z += p.v * dt;
-                if (p.z < 30 || p.z > L - 30) p.v = -p.v;
-                const vis = Math.abs(p.z - playerZ) < 150;
-                p.rig.group.visible = vis;
-                if (!vis) continue;
-                p.ph += dt * 5.5;
-                const pos = at(p.z, p.off, 0.3);
-                p.rig.group.position.copy(pos);
-                p.rig.group.rotation.y = yawAt(p.z) + (p.v > 0 ? 0 : Math.PI);
-                animatePersonWalk(p.rig, p.ph);
+                // Demi-tour devant ceux qui attendent ou la voiture de police, plutôt que de passer au travers
+                if (occupied.some((c) => Math.abs(c - p.z) < 6 && (c - p.z) * p.v > 0)) {
+                    p.v = -p.v;
+                    p.turn += Math.PI;
+                }
+                // Qui sort de la fenêtre réapparaît à l'autre bout, trop loin pour qu'on le remarque
+                p.z = playerZ - CROWD + THREE.MathUtils.euclideanModulo(p.z + p.v * dt - playerZ + CROWD, 2 * CROWD);
+                p.ph += dt;
+                const z = p.z + p.shift;
+                p.rig.group.visible = !onPlaza(z, p.off, 2);
+                if (!p.rig.group.visible) continue;
+                p.rig.group.position.copy(at(z, p.off, 0.16));
+                p.rig.group.rotation.y = yawAt(z) + p.turn;
+                if (p.act === 'walk') animatePersonWalk(p.rig, p.ph * 5.5);
+                else if (p.act === 'chat') animatePersonChat(p.rig, p.ph);
+                else animatePersonDance(p.rig, p.ph);
             }
         }
     };
@@ -515,6 +544,9 @@ export function makeGroundHeight(line: TaxibeLine, road: RoadQuery, sectors?: Ta
     };
 }
 
+/** Niveau de l'eau de l'Ikopa, sur la RN7 */
+export const ikopaLevel = (road: RoadQuery) => road.getRoadY(260) - 3.6;
+
 /**
  * Relief du terrain en coordonnées route (z, décalage latéral) : formule unique partagée par le
  * maillage (malagasyWorld) et les échantillonneurs (maisons, arbres, étals). Sur la carte réelle :
@@ -536,6 +568,7 @@ export function terrainRelief(line: TaxibeLine, sectors?: TanaSectors, road?: Ro
     const paddyEnd = line.id === 'kofmad-rn7' ? 1300 : 12000;
     const lake = line.hasLakeAnosy ? lakePlacement(sectors, road) : null;
     const basin = lake ? makeLakeBasin(sectors, road) : null;
+    const stadium = stadiumPlacement(sectors, road);
     const hAt = (z: number, off: number) => {
         const v = hNatural(z, off);
         if (!termini || !road) return v;
@@ -554,18 +587,23 @@ export function terrainRelief(line: TaxibeLine, sectors?: TanaSectors, road?: Ro
             if (line.id === 'ligne-119' && z > tS && z < tE) return a > 12 ? 12 + (a - 12) * 0.35 + n * 0.3 : 0.2;
             if (line.hasLakeAnosy && (lakeSide > 0 ? off > 12 : off < -12) && z > lS && z < lE) return a > 85 ? Math.max(0, n + 10) : -0.9;
         }
-        let v: number;
-        if (line.id === 'kofmad-rn7' && z > 180 && z < 360) v = -4.2;
-        else if (line.hasRicePaddies && off < -12 && z > paddyStart && z < paddyEnd) v = -1.8 - Math.min(3.8, (a - 14) * 0.055);
-        else {
-            const df = Math.min(1, (a - 10) / 55);
-            // Crête des collines bornée au loin (55 m), relief plus ample au-delà de 300 m
-            const ridge = a > 45 ? Math.min(55, (a - 45) * 0.24) : 0;
-            const far = a > 300 ? Math.min(1, (a - 300) / 200) * (n * 1.6 + Math.sin(z * 0.0042 + off * 0.004) * 14) : 0;
-            v = (n * 0.72 + ridge + far) * df + (line.id === 'ligne-194' ? 5.2 * df : 0);
-            // Bande de rue (trottoir → façades) jamais au-dessus du trottoir : le relief
-            // commence derrière la première rangée de maisons
-            if (a <= 14.5) v = Math.min(v, 0.1);
+        const df = Math.min(1, (a - 10) / 55);
+        // Crête des collines bornée au loin (55 m), relief plus ample au-delà de 300 m
+        const ridge = a > 45 ? Math.min(55, (a - 45) * 0.24) : 0;
+        const far = a > 300 ? Math.min(1, (a - 300) / 200) * (n * 1.6 + Math.sin(z * 0.0042 + off * 0.004) * 14) : 0;
+        let v = (n * 0.72 + ridge + far) * df + (line.id === 'ligne-194' ? 5.2 * df : 0);
+        // Bande de rue (trottoir → façades) jamais au-dessus du trottoir : le relief
+        // commence derrière la première rangée de maisons
+        if (a <= 14.5) v = Math.min(v, 0.1);
+        // Fond de vallée à la hauteur h entre za et zb ; ses versants s'adoucissent en s'éloignant de la route
+        const valley = (za: number, zb: number, h: number) => {
+            v += (h - v) * (1 - THREE.MathUtils.smoothstep(Math.max(za - z, z - zb), 0, 8 + a * 0.5));
+        };
+        if (line.hasRicePaddies && off < -12) valley(paddyStart, paddyEnd, -1.8 - Math.min(3.8, (a - 14) * 0.055));
+        if (line.id === 'kofmad-rn7' && road) {
+            valley(186, 312, -4.2);
+            // Digue aval : ensuite, la route descend plus bas que la rivière
+            v = Math.max(v, ikopaLevel(road) + 0.5 - road.getRoadY(z) - Math.max(0, Math.abs(z - 327) - 3) * 0.45);
         }
         if (!sectors) return v;
         const wt = tunnelHillWeight(line.id, sectors, z, a);
@@ -575,6 +613,14 @@ export function terrainRelief(line: TaxibeLine, sectors?: TanaSectors, road?: Ro
             const len = Math.hypot(m, 1);
             const w = basin(road.getRoadX(z) + off / len, z - (m * off) / len);
             if (w > 0) v += (lake.floorY - road.getRoadY(z) - v) * w;
+        }
+        if (stadium && road && off < 0) {
+            const m = road.getRoadSlopeX(z);
+            const len = Math.hypot(m, 1);
+            const e = Math.hypot((road.getRoadX(z) + off / len - stadium.x) / 64, (z - (m * off) / len - stadium.z) / 60);
+            // Plaine de Mahamasina ; rien avant 12 m : le trottoir et les étals gardent la pente de la rue
+            const w = (1 - THREE.MathUtils.smoothstep(e, 1, 1.5)) * THREE.MathUtils.smoothstep(a, 12, 24);
+            v += (stadium.floorY - road.getRoadY(z) - v) * w;
         }
         return v;
     };

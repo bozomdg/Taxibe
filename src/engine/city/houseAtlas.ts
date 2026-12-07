@@ -597,10 +597,11 @@ function corrugated(p: Painter, palette: RGB[], rust: number, rough: number, met
   const period = 0.1;
   const step = 1 / PPM;
   for (let x = 0; x < 3; x += step) {
+    // Relief léger : plus marqué, le soleil rasant en fait des hachures à distance
     const s = Math.sin((x / period) * Math.PI * 2);
-    p.c.fillStyle = rgb(palette[0], 0.8 + 0.25 * s);
+    p.c.fillStyle = rgb(palette[0], 0.87 + 0.13 * s);
     p.c.fillRect(p.X(x), p.Y(3), 1.05, INNER);
-    p.h.fillStyle = grey(128 + 70 * s);
+    p.h.fillStyle = grey(128 + 22 * s);
     p.h.fillRect(p.X(x), p.Y(3), 1.05, INNER);
   }
   p.rect(0, 0, 3, 3, null, null, rough, metal);

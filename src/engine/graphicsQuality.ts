@@ -21,7 +21,7 @@ const DEFAULT_TIER: GraphicsTier = 'high';
 const STORAGE_KEY = 'taxibe:graphics:v1';
 
 const PROFILES: Record<GraphicsTier, GraphicsQuality> = {
-  low: { tier: 'low', trafficDensity: 0.45, drawDistance: 420, postExposureBoost: 0 },
+  low: { tier: 'low', trafficDensity: 0.45, drawDistance: 540, postExposureBoost: 0 },
   medium: { tier: 'medium', trafficDensity: 0.7, drawDistance: 540, postExposureBoost: 0 },
   high: { tier: 'high', trafficDensity: 1.0, drawDistance: 650, postExposureBoost: 0.02 },
   ultra: { tier: 'ultra', trafficDensity: 1.25, drawDistance: 800, postExposureBoost: 0.05 }

@@ -1,5 +1,15 @@
 import * as THREE from 'three';
 import { TaxibeLine, TaxibeVehicleSpec } from '../data/madagascarData';
+import {
+  BRAKE_DECEL,
+  GEAR_RATIOS,
+  IDLE_RPM,
+  REDLINE_RPM,
+  REVERSE_RATIO,
+  engineRpm,
+  nextGear,
+  wheelForce
+} from './drivetrain';
 import { HoleImpact, PotholeField, WheelHoleContact } from './road/potholes';
 import { type Terminus, clampToTerminus, terminusZoneAt } from './terminus';
 
@@ -45,6 +55,8 @@ export interface VehiclePhysicsState {
   suspensionHealth: number;
   fuelPercent: number;
   isReversing: boolean;
+  /** Frein relâché à l'arrêt : le prochain appui engage la marche arrière */
+  reverseReady: boolean;
   isDrifting: boolean;
 
   /** Delayed driver reaction state (alcohol effect) */
@@ -72,11 +84,6 @@ export interface RoadQuery {
   getRoadCurvature: (z: number) => number;
 }
 
-const GEAR_RATIOS = [0, 3.85, 2.35, 1.56, 1.12, 0.86];
-const FINAL_DRIVE = 4.15;
-const IDLE_RPM = 780;
-const REDLINE_RPM = 4200;
-
 export function createInitialPhysicsState(startZ = 40, startLane = -2.6): VehiclePhysicsState {
   return {
     z: startZ,
@@ -103,19 +110,13 @@ export function createInitialPhysicsState(startZ = 40, startLane = -2.6): Vehicl
     suspensionHealth: 100,
     fuelPercent: 96,
     isReversing: false,
+    reverseReady: false,
     isDrifting: false,
     delayedSteerInput: 0,
     delayedThrottle: 0,
     delayedBrake: 0,
     wheels: new WheelHoleContact()
   };
-}
-
-function dieselTorqueCurve(rpm: number): number {
-  if (rpm < 900) return 0.72;
-  if (rpm < 1800) return 0.72 + ((rpm - 900) / 900) * 0.34;
-  if (rpm <= 2900) return 1.06;
-  return Math.max(0.45, 1.06 - ((rpm - 2900) / 1400) * 0.55);
 }
 
 export interface StepResult {
@@ -134,6 +135,8 @@ export interface StepResult {
 const HEADING_LIMIT = 0.95;
 /** Au-delà de ce cap relatif, dans une gare, le taxibe roule dans l'autre sens */
 const FLIP_HEADING = 2.3;
+/** Vitesse perdue en raclant une bordure, par m/s d'appui contre elle */
+export const CURB_SCRAPE = 0.6;
 const wrapPi = (a: number) => a - Math.PI * 2 * Math.round(a / (Math.PI * 2));
 
 /** Part du choc de bord transmise directement à la caisse (silentblocs, pneu dur) */
@@ -190,8 +193,9 @@ export function stepVehiclePhysics(
     const vn = -(vx * nx + vz * nz);
     if (vn <= 0) return 0;
     const k = 1.15 * vn;
-    const vx2 = (vx + k * nx) * 0.97;
-    const vz2 = (vz + k * nz) * 0.97;
+    const keep = 1 - (CURB_SCRAPE * vn) / Math.hypot(vx, vz);
+    const vx2 = (vx + k * nx) * keep;
+    const vz2 = (vz + k * nz) * keep;
     state.vForward = vx2 * fx + vz2 * fz;
     state.vLateral = vx2 * lx + vz2 * lz;
     state.yawRate *= 0.6;
@@ -308,8 +312,20 @@ export function stepVehiclePhysics(
     const steerRate = steerInput !== 0 ? 4.8 : 8.5;
     state.steerAngle = THREE.MathUtils.lerp(state.steerAngle, targetSteer, subDt * steerRate);
 
+    const load = totalMass * 9.81 * surfaceGrip;
+    const fGravity = -totalMass * 9.81 * Math.sin(Math.atan(slopeDy)) * Math.cos(state.headingRel);
+    const fAero = -0.5 * 1.225 * 4.6 * 0.68 * state.vForward * Math.abs(state.vForward);
+    const fRolling =
+      -totalMass *
+      9.81 *
+      rollingDragCoeff *
+      Math.sign(state.vForward) *
+      (Math.abs(state.vForward) > 0.05 ? 1 : 0);
+
     // 4. Marche arrière & Boîte automatique 5 rapports
-    const wantsReverse = effectiveBrake && state.vForward <= 0.45;
+    // Frein tenu, le taxibe reste arrêté ; relâcher puis rappuyer engage la marche arrière
+    if (!effectiveBrake) state.reverseReady = state.vForward <= 0.45;
+    const wantsReverse = effectiveBrake && state.reverseReady && state.vForward <= 0.45;
     if (wantsReverse && state.fuelPercent > 0) {
       state.isReversing = true;
       state.gearIndex = -1;
@@ -323,65 +339,44 @@ export function stepVehiclePhysics(
         state.gearIndex = 0;
         state.gear = 'N';
       } else {
-        if (state.gearIndex <= 0) state.gearIndex = 1;
-        const wheelSpeedRpm = (Math.abs(state.vForward) / (2 * Math.PI * wheelRadius)) * 60;
-        const currentRpm = Math.max(
-          IDLE_RPM,
-          wheelSpeedRpm * GEAR_RATIOS[state.gearIndex] * FINAL_DRIVE
-        );
-        if (currentRpm > 3350 && state.gearIndex < 5) {
-          state.gearIndex += 1;
-        } else if (currentRpm < 1350 && state.gearIndex > 1) {
-          state.gearIndex -= 1;
-        }
+        const resist = -(fGravity + fAero + fRolling);
+        state.gearIndex = nextGear(Math.max(1, state.gearIndex), vehicle, state.vForward, wheelRadius, load, resist);
         state.gear = String(state.gearIndex) as GearLabel;
       }
     }
 
-    const wheelRpm = (Math.abs(state.vForward) / (2 * Math.PI * wheelRadius)) * 60;
-    const activeRatio =
-      state.gearIndex === -1 ? 3.6 : state.gearIndex === 0 ? 0 : GEAR_RATIOS[state.gearIndex];
+    const activeRatio = state.gearIndex === -1 ? REVERSE_RATIO : GEAR_RATIOS[state.gearIndex];
     const targetRpm =
       state.gearIndex === 0
         ? IDLE_RPM + (effectiveThrottle ? 1800 : 0)
-        : Math.min(REDLINE_RPM, Math.max(IDLE_RPM, wheelRpm * activeRatio * FINAL_DRIVE));
+        : THREE.MathUtils.clamp(engineRpm(state.vForward, activeRatio, wheelRadius), IDLE_RPM, REDLINE_RPM);
     state.rpm = THREE.MathUtils.lerp(state.rpm, targetRpm, subDt * 12);
 
     // 5. Forces longitudinales
     let fDrive = 0;
-    const baseEngineForce = 16500 * vehicle.acceleration;
+    const brakeForce = totalMass * BRAKE_DECEL * surfaceGrip;
+    const engineForce = wheelForce(vehicle, activeRatio, state.vForward, wheelRadius, load);
 
     if (state.isReversing && effectiveBrake && state.fuelPercent > 0) {
       const revLimit = -5.5;
       if (state.vForward > revLimit) {
-        fDrive = -baseEngineForce * 0.55;
+        fDrive = -engineForce;
       }
     } else if (effectiveThrottle && state.fuelPercent > 0) {
       if (state.vForward < 0) {
-        fDrive = 28000;
-      } else if (state.vForward < maxSpeedMs) {
-        const gearMult = activeRatio > 0 ? Math.min(1.45, activeRatio / 1.85) : 1.0;
-        const torqueMult = dieselTorqueCurve(state.rpm);
-        const speedLimiter = THREE.MathUtils.clamp((maxSpeedMs - state.vForward) / 2.8, 0, 1);
-        fDrive = baseEngineForce * gearMult * torqueMult * speedLimiter;
+        fDrive = brakeForce;
+      } else {
+        fDrive = engineForce * THREE.MathUtils.clamp(maxSpeedMs - state.vForward, 0, 1);
       }
     }
 
     let fBrake = 0;
-    if (!state.isReversing && effectiveBrake && state.vForward > 0.05) {
-      fBrake = -34000 * surfaceGrip;
-    } else if (inputs.handbrake) {
-      fBrake = -Math.sign(state.vForward || 1) * 26000 * surfaceGrip;
+    if (!state.isReversing && effectiveBrake && Math.abs(state.vForward) > 0.05) {
+      fBrake = -Math.sign(state.vForward) * brakeForce;
+    } else if (inputs.handbrake && Math.abs(state.vForward) > 0.05) {
+      fBrake = -Math.sign(state.vForward) * brakeForce * 0.6;
     }
 
-    const fGravity = -totalMass * 9.81 * Math.sin(Math.atan(slopeDy)) * Math.cos(state.headingRel);
-    const fAero = -0.5 * 1.225 * 4.6 * 0.68 * state.vForward * Math.abs(state.vForward);
-    const fRolling =
-      -totalMass *
-      9.81 *
-      rollingDragCoeff *
-      Math.sign(state.vForward) *
-      (Math.abs(state.vForward) > 0.05 ? 1 : 0);
     const fEngineBrake =
       !effectiveThrottle && !state.isReversing && Math.abs(state.vForward) > 0.2
         ? -1400 * Math.sign(state.vForward)
@@ -391,12 +386,8 @@ export function stepVehiclePhysics(
     const prevV = state.vForward;
     state.vForward += accelLong * subDt;
 
-    if (
-      !effectiveThrottle &&
-      !effectiveBrake &&
-      Math.abs(state.vForward) < 0.08 &&
-      Math.abs(slopeDy) < 0.03
-    ) {
+    // Frein de parc automatique : à l'arrêt sans gaz, le taxibe tient dans les pentes de Tana
+    if (!effectiveThrottle && !(state.isReversing && effectiveBrake) && Math.abs(state.vForward) < 0.3) {
       state.vForward = 0;
     }
     if (prevV > 0 && state.vForward < 0 && !state.isReversing) {
@@ -489,7 +480,8 @@ export function stepVehiclePhysics(
         // Taxibe encore en travers (sortie de gare) : simple appui sur la bordure
         wallBounce(-sideSign, 0);
       } else {
-        if (Math.abs(worldLaneSpeed) > 1.2) {
+        const push = Math.max(0, sideSign * dir * worldLaneSpeed);
+        if (push > 1.2) {
           hitCurb = true;
           const hitLeftSide = sideSign * dir > 0;
           if (hitLeftSide) {
@@ -502,7 +494,7 @@ export function stepVehiclePhysics(
         }
         state.vLateral *= -0.15;
         state.headingRel *= 0.45;
-        state.vForward *= 0.96;
+        state.vForward -= Math.sign(state.vForward) * Math.min(Math.abs(state.vForward), CURB_SCRAPE * push);
       }
     }
 
@@ -624,7 +616,7 @@ export function stepVehiclePhysics(
     // rotation.x > 0 = nez qui plonge ; rotation.z > 0 = côté gauche (+x local) qui monte.
     const targetPitch =
       Math.atan2(rearAvg - frontAvg, wheelBase) +
-      THREE.MathUtils.clamp(-accelLong * 0.0045, -0.045, 0.045);
+      THREE.MathUtils.clamp(-accelLong * 0.006, -0.045, 0.045);
     const targetRoll =
       Math.atan2(leftAvg - rightAvg, trackWidth) +
       THREE.MathUtils.clamp(-state.lateralG * 0.14 * (0.85 + loadRatio * 0.25), -0.11, 0.11);

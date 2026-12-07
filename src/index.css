@@ -1,5 +1,12 @@
 @import "tailwindcss";
 
+/* Téléphone ou petite fenêtre : panneaux réduits, commandes sous les pouces */
+@custom-variant compact {
+  @media (max-width: 1000px), (max-height: 520px) {
+    @slot;
+  }
+}
+
 @layer base {
   body {
     font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
@@ -46,6 +53,51 @@
     #1C1613 24px,
     #1C1613 32px
   );
+}
+
+/* Commande de conduite : dans la barre sur PC, gros bouton sous le pouce en compact */
+@utility pad {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: --spacing(1);
+  min-width: --spacing(9);
+  height: --spacing(9);
+  border-radius: var(--radius-xl);
+  color: white;
+  font-size: var(--text-xs);
+  font-weight: 700;
+  cursor: pointer;
+  touch-action: none;
+  @variant compact {
+    position: fixed;
+    bottom: --spacing(4);
+    z-index: 20;
+    width: --spacing(18);
+    height: --spacing(18);
+    flex-direction: column;
+    border: 1px solid rgb(255 255 255 / 0.3);
+  }
+}
+
+/* Nom du quartier à l'approche d'un arrêt */
+.place-banner {
+  text-shadow: 0 2px 10px rgba(0, 0, 0, 0.75);
+  animation: place-banner 5.5s ease both;
+}
+@keyframes place-banner {
+  0% { opacity: 0; transform: translateY(-10px); }
+  10%, 82% { opacity: 1; transform: none; }
+  100% { opacity: 0; }
+}
+
+/* La caisse tressaute à chaque recette */
+.cash-pop {
+  transform-origin: left center;
+  animation: cash-pop 0.45s ease-out;
+}
+@keyframes cash-pop {
+  35% { transform: scale(1.18); }
 }
 
 /* Custom subtle scrollbars for modal/drawer */

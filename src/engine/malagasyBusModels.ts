@@ -2,9 +2,11 @@ import * as THREE from 'three';
 import { TaxibeLine, TaxibeVehicleSpec } from '../data/madagascarData';
 import {
   createLicensePlateTexture,
-  createLineSignTexture
+  createLineSignTexture,
+  createPuffTexture
 } from './proceduralTextures';
 import { ArticulatedPersonRig, createArticulatedPerson } from './malagasyCharacters';
+import { mergeRigid } from './mergeRigid';
 
 export interface TaxibeModelRig {
   root: THREE.Group;
@@ -14,11 +16,15 @@ export interface TaxibeModelRig {
   frontSteerPivots: THREE.Group[];
   slidingDoor: THREE.Group;
   steeringWheel: THREE.Group;
+  /** Aiguilles du tableau de bord : [vitesse, régime] */
+  needles: THREE.Mesh[];
+  /** Fanion du pare-brise (pivot au plafond) */
+  pennant: THREE.Group;
   heldBeer: THREE.Group;
   heldToka: THREE.Group;
   heldCigarette: THREE.Group;
   cigaretteEmber: THREE.Mesh;
-  smokePuffs: THREE.Mesh[];
+  smokePuffs: THREE.Sprite[];
   driverMouthLocal: THREE.Vector3;
   driverEyeLocal: THREE.Vector3;
   driverRigPosLocal: THREE.Vector3;
@@ -72,10 +78,11 @@ function createBlueSunstripTexture(motto: string): THREE.CanvasTexture {
 }
 
 /**
- * Texture latérale authentique : haut blanc cassé, bas bleu ciel, liseré jaune remontant à l'arrière,
+ * Texture latérale authentique : haut clair, bandeau de couleur, liseré jaune remontant à l'arrière,
  * inscription "TAXI-BROUSSE" et itinéraire.
  */
 function createTaxiBrousseSideTexture(
+  vehicle: TaxibeVehicleSpec,
   line: TaxibeLine,
   mirrorRearSweep: boolean
 ): THREE.CanvasTexture {
@@ -84,12 +91,11 @@ function createTaxiBrousseSideTexture(
   canvas.height = 256;
   const ctx = canvas.getContext('2d')!;
 
-  // Fond haut blanc cassé
-  ctx.fillStyle = '#f4f2ec';
+  ctx.fillStyle = vehicle.bodyHex;
   ctx.fillRect(0, 0, 1024, 256);
 
-  // Bas bleu ciel avec remontée diagonale à l'arrière
-  ctx.fillStyle = '#1d7ec2';
+  // Bandeau avec remontée diagonale à l'arrière
+  ctx.fillStyle = vehicle.stripeHex;
   ctx.beginPath();
   if (!mirrorRearSweep) {
     ctx.moveTo(0, 32);
@@ -149,27 +155,64 @@ function createTaxiBrousseSideTexture(
   return tex;
 }
 
+/** Balayage des aiguilles : de −135° (zéro) à +135° (maximum), sens horaire. */
+const GAUGE_SWEEP = Math.PI * 1.5;
+const GAUGE_MAX = { kmh: 120, rpm: 5000 };
+
+export function setGauges(rig: TaxibeModelRig, kmh: number, rpm: number): void {
+  rig.needles[0].rotation.z = GAUGE_SWEEP * (0.5 - Math.min(1, kmh / GAUGE_MAX.kmh));
+  rig.needles[1].rotation.z = GAUGE_SWEEP * (0.5 - Math.min(1, rpm / GAUGE_MAX.rpm));
+}
+
+/** Cadrans km/h (à gauche) et tr/min × 1000 (à droite) */
+function createGaugeTexture(): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 840;
+  canvas.height = 400;
+  const ctx = canvas.getContext('2d')!;
+  ctx.fillStyle = '#101114';
+  ctx.fillRect(0, 0, 840, 400);
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ([
+    [210, GAUGE_MAX.kmh, 20, 'km/h'],
+    [630, GAUGE_MAX.rpm / 1000, 1, 'tr/min ×1000']
+  ] as const).forEach(([cx, max, step, unit]) => {
+    ctx.strokeStyle = '#8d949e';
+    ctx.lineWidth = 6;
+    ctx.beginPath();
+    ctx.arc(cx, 200, 178, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.fillStyle = ctx.strokeStyle = '#f5f5f4';
+    for (let v = 0; v <= max; v += step / 2) {
+      const a = GAUGE_SWEEP * (v / max - 0.5) - Math.PI / 2;
+      const major = v % step === 0;
+      ctx.lineWidth = major ? 9 : 4;
+      ctx.beginPath();
+      ctx.moveTo(cx + Math.cos(a) * 168, 200 + Math.sin(a) * 168);
+      ctx.lineTo(cx + Math.cos(a) * (major ? 138 : 150), 200 + Math.sin(a) * (major ? 138 : 150));
+      ctx.stroke();
+      ctx.font = 'bold 40px sans-serif';
+      if (major) ctx.fillText(String(v), cx + Math.cos(a) * 104, 200 + Math.sin(a) * 104);
+    }
+    ctx.font = '26px sans-serif';
+    ctx.fillText(unit, cx, 318);
+  });
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 4;
+  return tex;
+}
+
 /**
  * Roue utilitaire Mercedes T1 sculptée (pneu à flancs arrondis, jante acier gris clair, moyeu et écrous).
  */
+const tireMat = new THREE.MeshStandardMaterial({ color: 0x1b1c20, roughness: 0.9, metalness: 0.05 });
+const rimMat = new THREE.MeshStandardMaterial({ color: 0xcbd5e1, roughness: 0.36, metalness: 0.78 });
+const hubMat = new THREE.MeshStandardMaterial({ color: 0x27272a, roughness: 0.45, metalness: 0.7 });
+
 function createSculptedWheel(radius: number, width: number, isDualRear = false): THREE.Group {
   const wheelGroup = new THREE.Group();
-
-  const tireMat = new THREE.MeshStandardMaterial({
-    color: 0x1b1c20,
-    roughness: 0.9,
-    metalness: 0.05
-  });
-  const rimMat = new THREE.MeshStandardMaterial({
-    color: 0xcbd5e1,
-    roughness: 0.36,
-    metalness: 0.78
-  });
-  const hubMat = new THREE.MeshStandardMaterial({
-    color: 0x27272a,
-    roughness: 0.45,
-    metalness: 0.7
-  });
 
   const buildSingleTire = (xOffset: number, flipDish: boolean) => {
     const unit = new THREE.Group();
@@ -396,6 +439,7 @@ function createRoofBicycle(): THREE.Group {
  * Galerie de toit surchargée façon Taxi-Brousse malgache.
  */
 function createMalagasyRoofRack(
+  color: string,
   width: number,
   length: number,
   yBase: number,
@@ -404,8 +448,8 @@ function createMalagasyRoofRack(
   const rack = new THREE.Group();
   rack.position.set(0, yBase, zCenter);
 
-  const rackBlueMat = new THREE.MeshStandardMaterial({
-    color: 0x1d7ec2,
+  const railMat = new THREE.MeshStandardMaterial({
+    color,
     metalness: 0.65,
     roughness: 0.38
   });
@@ -414,7 +458,7 @@ function createMalagasyRoofRack(
   [-width / 2, width / 2].forEach((rx) => {
     const railTop = new THREE.Mesh(
       new THREE.CylinderGeometry(0.024, 0.024, length, 8),
-      rackBlueMat
+      railMat
     );
     railTop.rotation.x = Math.PI / 2;
     railTop.position.set(rx, 0.24, 0);
@@ -422,7 +466,7 @@ function createMalagasyRoofRack(
 
     const railBot = new THREE.Mesh(
       new THREE.CylinderGeometry(0.024, 0.024, length, 8),
-      rackBlueMat
+      railMat
     );
     railBot.rotation.x = Math.PI / 2;
     railBot.position.set(rx, 0.07, 0);
@@ -430,7 +474,7 @@ function createMalagasyRoofRack(
   });
 
   [-length / 2, length / 2].forEach((rz) => {
-    const rail = new THREE.Mesh(new THREE.CylinderGeometry(0.024, 0.024, width, 8), rackBlueMat);
+    const rail = new THREE.Mesh(new THREE.CylinderGeometry(0.024, 0.024, width, 8), railMat);
     rail.rotation.z = Math.PI / 2;
     rail.position.set(0, 0.24, rz);
     rack.add(rail);
@@ -439,13 +483,13 @@ function createMalagasyRoofRack(
   const bars = 9;
   for (let i = 0; i < bars; i++) {
     const bz = -length / 2 + (i / (bars - 1)) * length;
-    const bar = new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.018, width, 6), rackBlueMat);
+    const bar = new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.018, width, 6), railMat);
     bar.rotation.z = Math.PI / 2;
     bar.position.set(0, 0.06, bz);
     rack.add(bar);
 
     [-width / 2, width / 2].forEach((lx) => {
-      const leg = new THREE.Mesh(new THREE.BoxGeometry(0.045, 0.28, 0.045), rackBlueMat);
+      const leg = new THREE.Mesh(new THREE.BoxGeometry(0.045, 0.28, 0.045), railMat);
       leg.position.set(lx, 0.11, bz);
       rack.add(leg);
     });
@@ -537,15 +581,15 @@ export function buildMalagasyTaxibe(
   // Peinture auto avec clearcoat : donne l'aspect vernis humide typique d'une carrosserie
   // laquée. Le clearcoat capture les reflets anisotropes de l'env map PMREM.
   const whiteBodyMat = new THREE.MeshPhysicalMaterial({
-    color: 0xf4f2ec,
+    color: vehicle.bodyHex,
     roughness: 0.48,
     metalness: 0.0,
     clearcoat: 1.0,
     clearcoatRoughness: 0.08,
     envMapIntensity: 1.1
   });
-  const skyBlueMat = new THREE.MeshPhysicalMaterial({
-    color: 0x1d7ec2,
+  const bandMat = new THREE.MeshPhysicalMaterial({
+    color: vehicle.stripeHex,
     roughness: 0.42,
     metalness: 0.0,
     clearcoat: 1.0,
@@ -580,16 +624,13 @@ export function buildMalagasyTaxibe(
     metalness: 1.0,
     envMapIntensity: 1.3
   });
-  // Verre réaliste : transmission + IOR + rugosité très faible → vitres croustillantes
-  const glassMat = new THREE.MeshPhysicalMaterial({
+  // Pas de `transmission` ici : Three.js redessinerait toute la scène une 2e fois par image
+  const glassMat = new THREE.MeshStandardMaterial({
     color: 0x0f172a,
     roughness: 0.05,
-    metalness: 0.0,
-    transmission: 0.78,
     transparent: true,
-    opacity: 0.6,
-    ior: 1.45,
-    thickness: 0.3,
+    opacity: 0.3,
+    depthWrite: false,
     envMapIntensity: 1.2
   });
   const interiorMat = new THREE.MeshStandardMaterial({ color: 0x1f1a17, roughness: 0.92 });
@@ -676,7 +717,7 @@ export function buildMalagasyTaxibe(
       yRoofCrown: hoodTipY + 0.02
     }
   ];
-  const lowerHull = new THREE.Mesh(createLoftedBodyGeometry(lowerStations), skyBlueMat);
+  const lowerHull = new THREE.Mesh(createLoftedBodyGeometry(lowerStations), bandMat);
   lowerHull.castShadow = true;
   lowerHull.receiveShadow = true;
   chassis.add(lowerHull);
@@ -696,7 +737,7 @@ export function buildMalagasyTaxibe(
     [
       { mat: redStripeMat, offZ: -0.07 },
       { mat: yellowStripeMat, offZ: 0.0 },
-      { mat: skyBlueMat, offZ: 0.07 }
+      { mat: bandMat, offZ: 0.07 }
     ].forEach(({ mat, offZ }) => {
       const wingStripe = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.03, 0.055), mat);
       wingStripe.position.set(
@@ -761,7 +802,7 @@ export function buildMalagasyTaxibe(
   const sidePanelH = waistY - (floorY + 0.06);
 
   [-1, 1].forEach((side) => {
-    const tex = createTaxiBrousseSideTexture(line, side > 0);
+    const tex = createTaxiBrousseSideTexture(vehicle, line, side > 0);
     const sideMat = new THREE.MeshStandardMaterial({ map: tex, roughness: 0.38 });
     const panel = new THREE.Mesh(new THREE.PlaneGeometry(sideLen, sidePanelH), sideMat);
     panel.rotation.y = side > 0 ? Math.PI / 2 : -Math.PI / 2;
@@ -780,7 +821,7 @@ export function buildMalagasyTaxibe(
 
   // Faces tournées vers l'habitacle : garniture plastique sombre (vue chauffeur), carrosserie
   // blanche dehors. Ordre des faces d'une BoxGeometry : +x, −x, +y, −y, +z, −z.
-  const cabTrimMat = new THREE.MeshStandardMaterial({ color: 0x35353a, roughness: 0.9 });
+  const cabTrimMat = new THREE.MeshStandardMaterial({ color: 0x57565a, roughness: 0.85 });
   const pillarMats = (side: number) => [
     side < 0 ? cabTrimMat : whiteBodyMat,
     side > 0 ? cabTrimMat : whiteBodyMat,
@@ -790,7 +831,7 @@ export function buildMalagasyTaxibe(
     cabTrimMat
   ];
   [-1, 1].forEach((side) => {
-    const aPillar = new THREE.Mesh(new THREE.BoxGeometry(0.11, aPillarLen, 0.12), pillarMats(side));
+    const aPillar = new THREE.Mesh(new THREE.BoxGeometry(0.07, aPillarLen, 0.07), pillarMats(side));
     aPillar.position.set(
       side * (topW + 0.005),
       (wsTopY + wsBotY) * 0.5,
@@ -808,10 +849,11 @@ export function buildMalagasyTaxibe(
       cabFrontZ + 0.08
     ];
     pillarZs.forEach((pz, pIdx) => {
-      const pWidth = pIdx === 0 ? 0.24 : 0.11;
+      const isFront = pIdx === pillarZs.length - 1;
+      const pWidth = pIdx === 0 ? 0.24 : isFront ? 0.06 : 0.11;
       const pillar = new THREE.Mesh(
-        new THREE.BoxGeometry(0.1, winH + 0.06, pWidth),
-        pIdx === pillarZs.length - 1 ? pillarMats(side) : whiteBodyMat
+        new THREE.BoxGeometry(isFront ? 0.06 : 0.1, winH + 0.06, pWidth),
+        isFront ? pillarMats(side) : whiteBodyMat
       );
       pillar.position.set(
         side * THREE.MathUtils.lerp(halfW, topW, 0.5),
@@ -940,24 +982,23 @@ export function buildMalagasyTaxibe(
   dashTop.position.set(0, waistY + 0.065, dashZ - 0.015);
   chassis.add(dashTop);
 
-  const gaugePanel = new THREE.Mesh(
-    new THREE.BoxGeometry(0.48, 0.17, 0.035),
-    new THREE.MeshStandardMaterial({ color: 0x44403c, roughness: 0.72 })
+  // Combiné d'instruments face au chauffeur : compteur de vitesse et compte-tours
+  const cluster = new THREE.Group();
+  cluster.position.set(0.46, waistY + 0.115, dashZ - 0.25);
+  cluster.rotation.set(0.5, Math.PI, 0);
+  cluster.scale.setScalar(0.88);
+  cluster.add(new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.22, 0.04).translate(0, 0, -0.022), trimMat));
+  cluster.add(
+    new THREE.Mesh(new THREE.PlaneGeometry(0.42, 0.2), new THREE.MeshBasicMaterial({ map: createGaugeTexture() }))
   );
-  gaugePanel.position.set(0.46, waistY + 0.085, dashZ - 0.235);
-  chassis.add(gaugePanel);
-
-  const gaugeFaceMat = new THREE.MeshBasicMaterial({ color: 0xe7e5e4 });
-  const gaugeNeedleMat = new THREE.MeshBasicMaterial({ color: 0xdc2626 });
-  [-0.105, 0.105].forEach((offset, index) => {
-    const gauge = new THREE.Mesh(new THREE.CircleGeometry(0.061, 18), gaugeFaceMat);
-    gauge.position.set(0.46 + offset, waistY + 0.09, dashZ - 0.258);
-    chassis.add(gauge);
-    const needle = new THREE.Mesh(new THREE.BoxGeometry(0.006, 0.045, 0.008), gaugeNeedleMat);
-    needle.position.set(0.46 + offset, waistY + 0.092, dashZ - 0.266);
-    needle.rotation.z = index ? -0.42 : 0.28;
-    chassis.add(needle);
+  const needleMat = new THREE.MeshBasicMaterial({ color: 0xff3b1f });
+  const needles = [-0.105, 0.105].map((x) => {
+    const needle = new THREE.Mesh(new THREE.PlaneGeometry(0.007, 0.075).translate(0, 0.028, 0), needleMat);
+    needle.position.set(x, 0, 0.004);
+    cluster.add(needle);
+    return needle;
   });
+  chassis.add(cluster);
 
   [-0.34, 0.0].forEach((offset) => {
     const vent = new THREE.Mesh(
@@ -986,30 +1027,23 @@ export function buildMalagasyTaxibe(
   gloveHandle.position.set(-0.42, waistY - 0.13, dashZ - 0.253);
   chassis.add(gloveHandle);
 
-  const gaugeScreen = new THREE.Mesh(
-    new THREE.PlaneGeometry(0.32, 0.12),
-    new THREE.MeshBasicMaterial({ color: 0x38bdf8 })
-  );
-  gaugeScreen.rotation.y = Math.PI;
-  gaugeScreen.rotation.x = 0.35;
-  gaugeScreen.position.set(0.46, waistY + 0.06, dashZ - 0.225);
-  chassis.add(gaugeScreen);
-
   // Volant inclinable côté conducteur (+X)
   const steeringWheel = new THREE.Group();
-  steeringWheel.position.set(0.46, waistY + 0.12, dashZ - 0.32);
-  steeringWheel.rotation.x = -0.62;
-  steeringWheel.add(new THREE.Mesh(new THREE.TorusGeometry(0.19, 0.024, 8, 20), trimMat));
-  for (let sp = 0; sp < 3; sp++) {
-    const spoke = new THREE.Mesh(new THREE.BoxGeometry(0.03, 0.18, 0.02), trimMat);
-    const a = (sp * Math.PI * 2) / 3 + Math.PI;
-    spoke.position.set(Math.sin(a) * 0.09, Math.cos(a) * 0.09, 0);
+  steeringWheel.position.set(0.46, waistY + 0.1, dashZ - 0.42);
+  steeringWheel.rotation.x = 0.62;
+  steeringWheel.add(new THREE.Mesh(new THREE.TorusGeometry(0.22, 0.017, 10, 32), cabTrimMat));
+  steeringWheel.add(new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.06, 0.035, 16).rotateX(Math.PI / 2), cabTrimMat));
+  // Branches vers le bas : le haut du volant laisse voir les compteurs
+  for (let sp = -1; sp <= 1; sp++) {
+    const spoke = new THREE.Mesh(new THREE.BoxGeometry(0.03, 0.2, 0.016), cabTrimMat);
+    const a = Math.PI + sp * 1.4;
+    spoke.position.set(Math.sin(a) * 0.12, Math.cos(a) * 0.12, 0);
     spoke.rotation.z = -a;
     steeringWheel.add(spoke);
   }
   chassis.add(steeringWheel);
 
-  const driverRigPosLocal = new THREE.Vector3(0.46, floorY + 0.22, dashZ - 0.65);
+  const driverRigPosLocal = new THREE.Vector3(0.46, floorY + 0.22, dashZ - 0.87);
   const driverRig = createArticulatedPerson(12, true);
   driverRig.group.position.copy(driverRigPosLocal);
   chassis.add(driverRig.group);
@@ -1017,7 +1051,7 @@ export function buildMalagasyTaxibe(
   // Place the camera at the driver's head, behind the dashboard, so the wheel and hands are visible.
   const driverEyeLocal = new THREE.Vector3(
     driverRigPosLocal.x,
-    driverRigPosLocal.y + 1.2,
+    driverRigPosLocal.y + 1.1,
     driverRigPosLocal.z + 0.02
   );
 
@@ -1033,34 +1067,32 @@ export function buildMalagasyTaxibe(
   // Accessoires placés au niveau de la main droite du chauffeur (y = -0.32, z = 0.21)
   const heldBeer = new THREE.Group();
   heldBeer.position.set(0, -0.31, 0.22);
+  // Goulot ramené vers la bouche du chauffeur (le bras, lui, vient de la droite)
+  heldBeer.rotation.z = -0.55;
   const beerBottle = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.036, 0.044, 0.17, 10),
+    new THREE.CylinderGeometry(0.036, 0.044, 0.17, 20),
     new THREE.MeshStandardMaterial({ color: 0x9a5b16, roughness: 0.28, metalness: 0.12 })
   );
   beerBottle.position.y = 0.02;
   const beerLabel = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.0445, 0.0445, 0.065, 10),
+    new THREE.CylinderGeometry(0.0445, 0.0445, 0.065, 20),
     new THREE.MeshStandardMaterial({ color: 0xfacc15, roughness: 0.5 })
   );
   beerLabel.position.y = 0.015;
   const beerNeck = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.016, 0.028, 0.075, 8),
+    new THREE.CylinderGeometry(0.016, 0.028, 0.075, 14),
     new THREE.MeshStandardMaterial({ color: 0x9a5b16, roughness: 0.28 })
   );
   beerNeck.position.y = 0.14;
-  const beerCap = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.018, 0.018, 0.018, 8),
-    chromeMat
-  );
-  beerCap.position.y = 0.182;
-  heldBeer.add(beerBottle, beerLabel, beerNeck, beerCap);
+  heldBeer.add(beerBottle, beerLabel, beerNeck);
   heldBeer.visible = false;
   driverRig.rightArm.add(heldBeer);
 
   const heldToka = new THREE.Group();
   heldToka.position.set(0, -0.31, 0.22);
+  heldToka.rotation.z = -0.55;
   const tokaBottle = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.046, 0.056, 0.16, 9),
+    new THREE.CylinderGeometry(0.046, 0.056, 0.16, 20),
     new THREE.MeshStandardMaterial({
       color: 0xd97706,
       roughness: 0.22,
@@ -1070,16 +1102,11 @@ export function buildMalagasyTaxibe(
   );
   tokaBottle.position.y = 0.015;
   const tokaNeck = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.017, 0.03, 0.08, 8),
+    new THREE.CylinderGeometry(0.017, 0.03, 0.08, 14),
     new THREE.MeshStandardMaterial({ color: 0xd97706, roughness: 0.25 })
   );
   tokaNeck.position.y = 0.13;
-  const tokaStopper = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.016, 0.016, 0.03, 8),
-    seatMat
-  );
-  tokaStopper.position.y = 0.18;
-  heldToka.add(tokaBottle, tokaNeck, tokaStopper);
+  heldToka.add(tokaBottle, tokaNeck);
   heldToka.visible = false;
   driverRig.rightArm.add(heldToka);
 
@@ -1109,16 +1136,9 @@ export function buildMalagasyTaxibe(
   heldCigarette.visible = false;
   driverRig.rightArm.add(heldCigarette);
 
+  const puffTex = createPuffTexture();
   const smokePuffs = Array.from({ length: 5 }, () => {
-    const puff = new THREE.Mesh(
-      new THREE.SphereGeometry(0.048, 8, 6),
-      new THREE.MeshBasicMaterial({
-        color: 0xe7e5e4,
-        transparent: true,
-        opacity: 0,
-        depthWrite: false
-      })
-    );
+    const puff = new THREE.Sprite(new THREE.SpriteMaterial({ map: puffTex, color: 0xe7e5e4, opacity: 0, depthWrite: false }));
     puff.visible = false;
     chassis.add(puff);
     return puff;
@@ -1208,6 +1228,23 @@ export function buildMalagasyTaxibe(
   const wsBotRubber = new THREE.Mesh(new THREE.BoxGeometry(halfW * 1.9, 0.045, 0.05), trimMat);
   wsBotRubber.position.set(0, wsBotY + 0.01, wsBotZ + 0.01);
   chassis.add(wsTopRubber, wsBotRubber);
+
+  // Fanion malgache suspendu au pare-brise : il se balance avec le bus
+  const pennant = new THREE.Group();
+  pennant.position.set(0, wsTopY - 0.2, wsTopZ - 0.06);
+  // Cordon réglé pour que le drapeau pende à hauteur des yeux, quel que soit le pavillon
+  const cord = pennant.position.y - driverEyeLocal.y;
+  ([
+    [0xffffff, -0.035, 0, 0.035, 0.12],
+    [0xd6202a, 0.0175, 0.03, 0.07, 0.06],
+    [0x0f7a3d, 0.0175, -0.03, 0.07, 0.06]
+  ] as const).forEach(([color, x, y, w, h]) => {
+    const cloth = new THREE.Mesh(new THREE.BoxGeometry(w, h, 0.004), new THREE.MeshStandardMaterial({ color, roughness: 0.9 }));
+    cloth.position.set(-x, y - cord - 0.06, 0);
+    pennant.add(cloth);
+  });
+  pennant.add(new THREE.Mesh(new THREE.BoxGeometry(0.003, cord, 0.003).translate(0, -cord / 2, 0), trimMat));
+  chassis.add(pennant);
 
   const blueSunTex = createBlueSunstripTexture(vehicle.windshieldMotto);
   const topBanner = new THREE.Mesh(
@@ -1336,7 +1373,7 @@ export function buildMalagasyTaxibe(
 
   const slidingDoor = new THREE.Group();
   slidingDoor.position.set(-halfW - 0.02, floorY + 0.88, 0.45);
-  const doorLower = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.86, 1.12), skyBlueMat);
+  const doorLower = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.86, 1.12), bandMat);
   doorLower.position.y = -0.44;
   slidingDoor.add(doorLower);
   const doorStripe = new THREE.Mesh(new THREE.BoxGeometry(0.07, 0.06, 1.12), yellowStripeMat);
@@ -1361,6 +1398,7 @@ export function buildMalagasyTaxibe(
   // --- F. GALERIE DE TOIT SURCHARGÉE ---
   const rackLength = isBongo ? 2.85 : 3.55;
   const roofRack = createMalagasyRoofRack(
+    vehicle.stripeHex,
     bodyW * 0.8,
     rackLength,
     roofY + 0.03,
@@ -1393,6 +1431,18 @@ export function buildMalagasyTaxibe(
     }
   });
 
+  [...wheelMeshes, steeringWheel, slidingDoor, ...seatedPassengers].forEach((part) => mergeRigid(part));
+  mergeRigid(chassis, [
+    cluster,
+    pennant,
+    steeringWheel,
+    slidingDoor,
+    driverRig.group,
+    receveur.group,
+    ...seatedPassengers,
+    ...smokePuffs
+  ]);
+
   return {
     root,
     chassis,
@@ -1400,6 +1450,8 @@ export function buildMalagasyTaxibe(
     frontSteerPivots,
     slidingDoor,
     steeringWheel,
+    needles,
+    pennant,
     heldBeer,
     heldToka,
     heldCigarette,
@@ -1422,17 +1474,24 @@ export function buildMalagasyTaxibe(
 }
 
 /**
- * Véhicules du trafic malgache : Taxi 2CV crème, Renault 4L crème et Taxi-Brousse IA.
+ * Véhicules du trafic malgache : Taxi 2CV crème, Renault 4L crème ou de police (gyrophare à part) et Taxi-Brousse IA.
  */
-export function buildMalagasyTrafficVehicle(
-  type: '2cv' | '4l' | 'brousse',
-  seed: number
-): THREE.Group {
+export function buildMalagasyTrafficVehicle(type: '2cv' | '4l' | 'brousse' | 'police', seed: number): THREE.Group {
+  // 6 variantes : 3 crèmes × 2 couleurs de bas de caisse
+  const key = `${type}${seed % 6}`;
+  let model = trafficModels.get(key);
+  if (!model) trafficModels.set(key, (model = createTrafficModel(type, seed % 6)));
+  return model.clone();
+}
+
+const trafficModels = new Map<string, THREE.Group>();
+
+function createTrafficModel(type: '2cv' | '4l' | 'brousse' | 'police', seed: number): THREE.Group {
   const car = new THREE.Group();
 
   const creamColors = [0xf3ead8, 0xfaf0dc, 0xede2cb];
   const creamMat = new THREE.MeshStandardMaterial({
-    color: creamColors[seed % creamColors.length],
+    color: type === 'police' ? 0xf8fafc : creamColors[seed % creamColors.length],
     roughness: 0.42,
     metalness: 0.08
   });
@@ -1445,8 +1504,26 @@ export function buildMalagasyTrafficVehicle(
   const glassMat = new THREE.MeshStandardMaterial({
     color: 0x0f172a,
     roughness: 0.15,
-    metalness: 0.72
+    metalness: 0.72,
+    side: THREE.DoubleSide
   });
+  // Pare-brise / lunette posés juste devant la tôle (le chanfrein l'épaissit de 4 à 5 cm)
+  const endGlass = (w: number, h: number, y: number, z: number, tilt: number) => {
+    const pane = new THREE.Mesh(new THREE.PlaneGeometry(w, h), glassMat);
+    pane.position.set(0, y, z);
+    pane.rotation.x = tilt;
+    car.add(pane);
+  };
+  // Vitre latérale découpée dans le profil (z, y), des deux côtés
+  const sideGlass = (halfW: number, profile: [number, number][]) => {
+    const geo = new THREE.ShapeGeometry(new THREE.Shape(profile.map(([z, y]) => new THREE.Vector2(z, y))));
+    geo.rotateY(-Math.PI / 2);
+    [-halfW, halfW].forEach((x) => {
+      const pane = new THREE.Mesh(geo, glassMat);
+      pane.position.x = x;
+      car.add(pane);
+    });
+  };
   const taxiSignMat = new THREE.MeshBasicMaterial({ color: 0xe05a2b });
   const headMat = new THREE.MeshBasicMaterial({ color: 0xfef08a });
   const tailMat = new THREE.MeshBasicMaterial({ color: 0xdc2626 });
@@ -1482,7 +1559,6 @@ export function buildMalagasyTrafficVehicle(
           creamMat
         );
         fender.rotation.z = Math.PI / 2;
-        fender.rotation.x = Math.PI / 2;
         fender.position.set(fx, 0.42, fz);
         car.add(fender);
       });
@@ -1507,15 +1583,15 @@ export function buildMalagasyTrafficVehicle(
       car.add(lamp);
     });
 
-    const ws = new THREE.Mesh(new THREE.PlaneGeometry(1.18, 0.44), glassMat);
-    ws.position.set(0, 1.2, 0.66);
-    ws.rotation.x = -0.62;
-    car.add(ws);
+    endGlass(1.18, 0.44, 1.24, 0.67, -0.64);
+    endGlass(0.8, 0.3, 1.19, -1.37, 0.86);
+    sideGlass(0.766, [[0.62, 1.02], [0.36, 1.36], [-0.15, 1.42], [-0.15, 1.02]]);
+    sideGlass(0.766, [[-0.22, 1.02], [-0.22, 1.42], [-0.85, 1.32], [-1.2, 1.1], [-1.2, 1.02]]);
 
     const sign = new THREE.Mesh(new THREE.BoxGeometry(0.52, 0.16, 0.2), taxiSignMat);
     sign.position.set(0, 1.6, 0.35);
     car.add(sign);
-  } else if (type === '4l') {
+  } else if (type !== 'brousse') {
     const shape = new THREE.Shape();
     shape.moveTo(-1.72, 0.35);
     shape.lineTo(1.74, 0.35);
@@ -1539,10 +1615,11 @@ export function buildMalagasyTrafficVehicle(
     body.castShadow = true;
     car.add(body);
 
-    const ws = new THREE.Mesh(new THREE.PlaneGeometry(1.24, 0.48), glassMat);
-    ws.position.set(0, 1.18, 0.62);
-    ws.rotation.x = -0.56;
-    car.add(ws);
+    endGlass(1.24, 0.48, 1.21, 0.64, -0.58);
+    endGlass(1.14, 0.38, 1.2, -1.585, 0.44);
+    sideGlass(0.766, [[0.62, 0.98], [0.36, 1.37], [-0.12, 1.37], [-0.12, 0.98]]);
+    sideGlass(0.766, [[-0.2, 0.98], [-0.2, 1.37], [-0.85, 1.37], [-0.85, 0.98]]);
+    sideGlass(0.766, [[-0.93, 0.98], [-0.93, 1.37], [-1.36, 1.36], [-1.55, 0.98]]);
 
     const grille = new THREE.Mesh(new THREE.BoxGeometry(1.18, 0.24, 0.06), trimMat);
     grille.position.set(0, 0.62, 1.79);
@@ -1555,9 +1632,15 @@ export function buildMalagasyTrafficVehicle(
       car.add(hl);
     });
 
-    const sign = new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.16, 0.18), taxiSignMat);
-    sign.position.set(0, 1.54, 0.2);
-    car.add(sign);
+    if (type === 'police') {
+      const band = new THREE.Mesh(new THREE.BoxGeometry(1.55, 0.24, 3.2), new THREE.MeshStandardMaterial({ color: 0x1d4ed8, roughness: 0.45 }));
+      band.position.set(0, 0.72, 0);
+      car.add(band);
+    } else {
+      const sign = new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.16, 0.18), taxiSignMat);
+      sign.position.set(0, 1.54, 0.2);
+      car.add(sign);
+    }
   } else {
     const blueMat = new THREE.MeshStandardMaterial({
       color: seed % 2 === 0 ? 0x1d7ec2 : 0x2e8b57,
@@ -1594,10 +1677,11 @@ export function buildMalagasyTrafficVehicle(
     bumper.position.set(0, 0.48, -0.02);
     car.add(bumper);
 
-    const ws = new THREE.Mesh(new THREE.PlaneGeometry(1.76, 0.72), glassMat);
-    ws.position.set(0, 1.88, 1.56);
-    ws.rotation.x = -0.45;
-    car.add(ws);
+    endGlass(1.76, 0.76, 1.9, 1.59, -0.406);
+
+    const grille = new THREE.Mesh(new THREE.BoxGeometry(1.0, 0.2, 0.06), trimMat);
+    grille.position.set(0, 0.94, 2.36);
+    car.add(grille);
 
     [-1.03, 1.03].forEach((sx) => {
       const sideWin = new THREE.Mesh(new THREE.PlaneGeometry(3.2, 0.68), glassMat);
@@ -1648,5 +1732,6 @@ export function buildMalagasyTrafficVehicle(
     car.add(w);
   });
 
+  mergeRigid(car);
   return car;
 }

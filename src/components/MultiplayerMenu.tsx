@@ -123,8 +123,13 @@ export const MultiplayerMenu: React.FC<MultiplayerMenuProps> = ({
   const inLobby = session.phase === 'lobby' && session.lobby;
 
   return (
-    <div className="fixed inset-0 z-40 flex items-center justify-center bg-[#0b0806]/85 backdrop-blur-md p-4 overflow-y-auto">
-      <div className="w-full max-w-2xl rounded-3xl border border-white/10 bg-gradient-to-br from-[#1C1613] to-[#2A1E18] shadow-2xl">
+    <div className="fixed inset-0 z-40 flex items-start justify-center bg-gradient-to-l from-[#0b0806]/85 via-[#0b0806]/20 to-transparent p-4 overflow-y-auto lg:justify-end lg:pr-12">
+      <div className="absolute left-12 top-10 hidden drop-shadow-[0_3px_10px_rgba(0,0,0,0.7)] lg:block">
+        <div className="font-display text-7xl font-extrabold text-white">Taxibe</div>
+        <div className="mt-3 h-1.5 guardakor-stripe" />
+        <div className="mt-3 text-lg font-semibold text-white">Eto Madagasikara</div>
+      </div>
+      <div className="my-auto w-full max-w-2xl lg:max-w-xl rounded-3xl border border-white/10 bg-gradient-to-br from-[#1C1613] to-[#2A1E18] shadow-2xl">
         <Header />
 
         {inLobby ? (
@@ -210,7 +215,7 @@ const Header: React.FC = () => (
     </div>
     <div className="flex items-center gap-1.5 text-[11px] font-mono-num text-[#D6C7B8]">
       <Wifi className="w-3.5 h-3.5 text-[#34A853]" />
-      <span>WebRTC · PeerJS</span>
+      <span className="compact:hidden">WebRTC · PeerJS</span>
     </div>
   </div>
 );
@@ -247,7 +252,7 @@ const RootView: React.FC<{
       >
         <div className="text-2xl mb-2">🚍</div>
         <div className="text-sm font-display font-bold text-white">Jouer en solo</div>
-        <div className="text-xs text-[#D6C7B8] mt-1 leading-snug">La carrière du chauffeur, comme avant.</div>
+        <div className="text-xs text-[#D6C7B8] mt-1 leading-snug">Prends des passagers, remplis la caisse, améliore ton taxibe.</div>
       </button>
 
       <button
@@ -342,7 +347,7 @@ const VehiclePicker: React.FC<{ vehicleId: string; setVehicleId: (id: string) =>
               : 'bg-white/5 border-white/10 hover:border-white/30'
               }`}
           >
-            <div className="w-full h-2 rounded-full mb-1.5" style={{ backgroundColor: v.bodyHex }} />
+            <div className="w-full h-2 rounded-full mb-1.5" style={{ background: `linear-gradient(90deg, ${v.bodyHex} 50%, ${v.stripeHex} 50%)` }} />
             <div className="text-xs font-bold text-white truncate">{v.name}</div>
             <div className="text-[10px] text-[#D6C7B8] truncate">{v.capacity} places</div>
           </button>
@@ -616,7 +621,7 @@ export const MultiplayerInGamePanel: React.FC<{ onReturnToMenu: () => void }> = 
     <>
       <button
         onClick={() => setOpen((s) => !s)}
-        className="fixed top-24 right-4 z-30 flex items-center gap-2 px-3 py-2 rounded-xl hud-glass hover:bg-white/15 text-xs font-bold text-white cursor-pointer"
+        className="flex items-center gap-2 px-3 py-2 rounded-xl hud-glass hover:bg-white/15 text-xs font-bold text-white cursor-pointer"
         title="Panel multijoueur"
       >
         <Users className="w-4 h-4 text-[#34A853]" />
@@ -624,7 +629,7 @@ export const MultiplayerInGamePanel: React.FC<{ onReturnToMenu: () => void }> = 
       </button>
 
       {open && (
-        <div className="fixed top-36 right-4 z-30 w-[320px] rounded-2xl hud-glass p-3.5 text-white shadow-2xl">
+        <div className="w-[320px] rounded-2xl hud-glass p-3.5 text-white shadow-2xl">
           <div className="flex items-center justify-between mb-2">
             <div>
               <div className="text-[10px] font-mono-num uppercase text-[#D6C7B8]">Session</div>

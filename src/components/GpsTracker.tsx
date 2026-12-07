@@ -73,7 +73,7 @@ export function GpsTracker({ fallbackCoordinates }: GpsTrackerProps) {
   };
 
   return (
-    <div className="fixed left-4 top-[122px] z-30 pointer-events-auto">
+    <div>
       <button
         type="button"
         onClick={() => setIsOpen((open) => !open)}

@@ -1,13 +1,23 @@
 import * as THREE from 'three';
 import type { TaxibeVehicleSpec } from '../../data/madagascarData';
-import type { GearLabel } from '../vehiclePhysics';
+import {
+  BRAKE_DECEL,
+  GEAR_RATIOS,
+  IDLE_RPM,
+  REDLINE_RPM,
+  REVERSE_RATIO,
+  engineRpm,
+  nextGear,
+  wheelForce
+} from '../drivetrain';
+import { CURB_SCRAPE, type GearLabel } from '../vehiclePhysics';
 import type { CollisionResult } from './geometryUtils';
 import type { DriveSurface } from './buildSectorWorld';
 
 /**
  * Physique « conduite libre » en repère monde pour la carte réelle.
  * Cap : avant = (sin h, cos h) dans le plan (x, z) ; h croissant = virage à gauche.
- * Même boîte auto 5 rapports et même couple diesel que le mode ligne.
+ * Même moteur, même boîte et mêmes freins que le mode ligne.
  */
 export interface FreeRoamState {
   x: number;
@@ -31,6 +41,8 @@ export interface FreeRoamState {
   gear: GearLabel;
   rpm: number;
   isReversing: boolean;
+  /** Frein relâché à l'arrêt : le prochain appui engage la marche arrière */
+  reverseReady: boolean;
   isDrifting: boolean;
   surface: DriveSurface;
   gradePercent: number;
@@ -64,10 +76,6 @@ export interface VehicleDims {
   halfWidth: number;
 }
 
-const GEAR_RATIOS = [0, 3.85, 2.35, 1.56, 1.12, 0.86];
-const FINAL_DRIVE = 4.15;
-const IDLE_RPM = 780;
-const REDLINE_RPM = 4200;
 const GRIP: Record<DriveSurface, number> = { asphalt: 1, cobble: 0.88, laterite: 0.7 };
 const ROLLING: Record<DriveSurface, number> = { asphalt: 0.015, cobble: 0.024, laterite: 0.05 };
 
@@ -91,19 +99,13 @@ export function createFreeRoamState(x: number, z: number, heading: number): Free
     gear: 'N',
     rpm: IDLE_RPM,
     isReversing: false,
+    reverseReady: false,
     isDrifting: false,
     surface: 'asphalt',
     gradePercent: 0,
     impact: 0,
     hitBoundary: false
   };
-}
-
-function torqueCurve(rpm: number): number {
-  if (rpm < 900) return 0.72;
-  if (rpm < 1800) return 0.72 + ((rpm - 900) / 900) * 0.34;
-  if (rpm <= 2900) return 1.06;
-  return Math.max(0.45, 1.06 - ((rpm - 2900) / 1400) * 0.55);
 }
 
 /** Pose le véhicule sur le relief (altitude, tangage, roulis) */
@@ -156,6 +158,10 @@ export function stepFreeRoam(
     const hRear = env.heightAt(s.x - fx * halfWB, s.z - fz * halfWB);
     const grade = (hFront - hRear) / dims.wheelBase;
     s.gradePercent = Math.round(grade * 100);
+    const load = mass * 9.81 * grip;
+    const fGravity = (-mass * 9.81 * grade) / Math.sqrt(1 + grade * grade);
+    const fAero = -0.5 * 1.225 * 4.6 * 0.68 * vF * Math.abs(vF);
+    const fRoll = Math.abs(vF) > 0.05 ? -mass * 9.81 * ROLLING[s.surface] * Math.sign(vF) : 0;
 
     // 3. Direction (moins de braquage à haute vitesse)
     const steerInput = (inputs.left ? 1 : 0) - (inputs.right ? 1 : 0);
@@ -164,7 +170,8 @@ export function stepFreeRoam(
     s.steer = THREE.MathUtils.lerp(s.steer, steerInput * maxSteer, Math.min(1, h * (steerInput !== 0 ? 5 : 8.5)));
 
     // 4. Boîte automatique & marche arrière
-    if (inputs.brake && vF <= 0.45) {
+    if (!inputs.brake) s.reverseReady = vF <= 0.45;
+    if (inputs.brake && s.reverseReady && vF <= 0.45) {
       s.isReversing = true;
       s.gearIndex = -1;
       s.gear = 'R';
@@ -176,40 +183,30 @@ export function stepFreeRoam(
         s.gearIndex = 0;
         s.gear = 'N';
       } else {
-        if (s.gearIndex <= 0) s.gearIndex = 1;
-        const wheelRpm = (Math.abs(vF) / (2 * Math.PI * dims.wheelRadius)) * 60;
-        const rpmNow = wheelRpm * GEAR_RATIOS[s.gearIndex] * FINAL_DRIVE;
-        if (rpmNow > 3350 && s.gearIndex < 5) s.gearIndex++;
-        else if (rpmNow < 1350 && s.gearIndex > 1) s.gearIndex--;
+        const resist = -(fGravity + fAero + fRoll);
+        s.gearIndex = nextGear(Math.max(1, s.gearIndex), vehicle, vF, dims.wheelRadius, load, resist);
         s.gear = String(s.gearIndex) as GearLabel;
       }
     }
-    const ratio = s.gearIndex === -1 ? 3.6 : s.gearIndex === 0 ? 0 : GEAR_RATIOS[s.gearIndex];
-    const wheelRpm = (Math.abs(vF) / (2 * Math.PI * dims.wheelRadius)) * 60;
+    const ratio = s.gearIndex === -1 ? REVERSE_RATIO : GEAR_RATIOS[s.gearIndex];
     const targetRpm =
       s.gearIndex === 0
         ? IDLE_RPM + (inputs.throttle ? 1800 : 0)
-        : Math.min(REDLINE_RPM, Math.max(IDLE_RPM, wheelRpm * ratio * FINAL_DRIVE));
+        : THREE.MathUtils.clamp(engineRpm(vF, ratio, dims.wheelRadius), IDLE_RPM, REDLINE_RPM);
     s.rpm = THREE.MathUtils.lerp(s.rpm, targetRpm, h * 12);
 
     // 5. Forces longitudinales
-    const engine = 16500 * vehicle.acceleration;
+    const engine = wheelForce(vehicle, ratio, vF, dims.wheelRadius, load);
+    const brake = mass * BRAKE_DECEL * grip;
     let fDrive = 0;
     if (s.isReversing && inputs.brake) {
-      if (vF > -5.5) fDrive = -engine * 0.55;
+      if (vF > -5.5) fDrive = -engine;
     } else if (inputs.throttle) {
-      if (vF < 0) fDrive = 28000;
-      else if (vF < maxSpeed) {
-        const gearMult = ratio > 0 ? Math.min(1.45, ratio / 1.85) : 1;
-        fDrive = engine * gearMult * torqueCurve(s.rpm) * THREE.MathUtils.clamp((maxSpeed - vF) / 2.8, 0, 1);
-      }
+      fDrive = vF < 0 ? brake : engine * THREE.MathUtils.clamp(maxSpeed - vF, 0, 1);
     }
     let fBrake = 0;
-    if (!s.isReversing && inputs.brake && vF > 0.05) fBrake = -34000 * grip;
-    else if (inputs.handbrake && Math.abs(vF) > 0.05) fBrake = -Math.sign(vF) * 14000 * grip;
-    const fGravity = (-mass * 9.81 * grade) / Math.sqrt(1 + grade * grade);
-    const fAero = -0.5 * 1.225 * 4.6 * 0.68 * vF * Math.abs(vF);
-    const fRoll = Math.abs(vF) > 0.05 ? -mass * 9.81 * ROLLING[s.surface] * Math.sign(vF) : 0;
+    if (!s.isReversing && inputs.brake && Math.abs(vF) > 0.05) fBrake = -Math.sign(vF) * brake;
+    else if (inputs.handbrake && Math.abs(vF) > 0.05) fBrake = -Math.sign(vF) * brake * 0.6;
     const fEngineBrake = !inputs.throttle && !s.isReversing && Math.abs(vF) > 0.2 ? -1400 * Math.sign(vF) : 0;
     const aLong = (fDrive + fBrake + fGravity + fAero + fRoll + fEngineBrake) / mass;
     const prevVF = vF;
@@ -276,10 +273,9 @@ function resolveCollisions(s: FreeRoamState, env: FreeRoamEnv, dims: VehicleDims
       const vn = s.vx * res.nx + s.vz * res.nz;
       if (vn < 0) {
         s.impact = Math.max(s.impact, -vn);
-        s.vx -= vn * res.nx * 1.25;
-        s.vz -= vn * res.nz * 1.25;
-        s.vx *= 0.85;
-        s.vz *= 0.85;
+        const keep = 1 + (CURB_SCRAPE * vn) / Math.hypot(s.vx, s.vz);
+        s.vx = (s.vx - vn * res.nx * 1.25) * keep;
+        s.vz = (s.vz - vn * res.nz * 1.25) * keep;
         s.yawRate *= 0.5;
       }
     }

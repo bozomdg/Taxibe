@@ -53,19 +53,27 @@ async function sha256Base64Url(plain: string): Promise<string> {
         .replace(/\//g, '_');
 }
 
+/** Stockage bloqué (navigation privée, page intégrée) : comme s'il était vide, le jeu démarre quand même */
+function stored(store: 'localStorage' | 'sessionStorage', key: string): string | null {
+    try {
+        return window[store].getItem(key);
+    } catch {
+        return null;
+    }
+}
+
 export const TaxibeRadio: React.FC = () => {
     const [clientId, setClientId] = useState<string>(
-        () => localStorage.getItem('spotify_client_id') || DEFAULT_CLIENT_ID
+        () => stored('localStorage', 'spotify_client_id') || DEFAULT_CLIENT_ID
     );
-    const [token, setToken] = useState<string | null>(
-        () => sessionStorage.getItem('spotify_access_token')
-    );
+    const [token, setToken] = useState<string | null>(() => stored('sessionStorage', 'spotify_access_token'));
     const [deviceId, setDeviceId] = useState<string | null>(null);
     const [playlists, setPlaylists] = useState<SpotifyPlaylist[]>([]);
     const [selectedPlaylistUri, setSelectedPlaylistUri] = useState<string>('');
     const [track, setTrack] = useState<TrackInfo | null>(null);
     const [errorMsg, setErrorMsg] = useState<string | null>(null);
-    const [isMinimized, setIsMinimized] = useState(false);
+    // Repliée, sauf au retour de la connexion Spotify (résultat ou erreur à lire)
+    const [isMinimized, setIsMinimized] = useState(() => !/[?&](code|error)=/.test(window.location.search));
 
     const playerRef = useRef<any>(null);
     const redirectUri = 'http://127.0.0.1:5173/';
@@ -263,7 +271,7 @@ export const TaxibeRadio: React.FC = () => {
     return (
         <div
             onMouseLeave={restoreGameFocus}
-            className="fixed bottom-4 right-4 z-40 w-80 rounded-xl border border-amber-500/40 bg-zinc-950/90 text-zinc-100 shadow-2xl backdrop-blur-md"
+            className="rounded-xl border border-amber-500/40 bg-zinc-950/90 text-zinc-100 shadow-2xl backdrop-blur-md"
         >
             {/* En-tête autoradio */}
             <div className="flex items-center justify-between border-b border-zinc-800 px-3 py-2">

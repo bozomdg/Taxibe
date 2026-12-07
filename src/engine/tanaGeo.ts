@@ -66,6 +66,17 @@ export function lakePlacement(sectors: TanaSectors | undefined, road: RoadQuery 
   };
 }
 
+/** Demi-axes de l'ovale du stade Barea (m) */
+export const STADIUM_RX = 38;
+export const STADIUM_RZ = 56;
+
+/** Stade Barea, à droite en partant (même repère pour la façade, le terrain et la ville) */
+export function stadiumPlacement(sectors: TanaSectors | undefined, road: RoadQuery | undefined) {
+  if (!sectors?.stadiumZ || !road) return null;
+  const z = sectors.stadiumZ;
+  return { x: road.getRoadX(z) - 58, z, floorY: road.getRoadY(z) };
+}
+
 const smooth01 = (e0: number, e1: number, x: number) => {
   const t = Math.min(1, Math.max(0, (x - e0) / (e1 - e0)));
   return t * t * (3 - 2 * t);
@@ -134,9 +145,7 @@ export const TANA_LANDMARKS: Record<string, Gps> = {
   pavillonsAnalakely: { lat: -18.9083, lon: 47.5251 },
   lacAnosy: { lat: -18.9154, lon: 47.5195 },
   carlton: { lat: -18.9147, lon: 47.5207 },
-  rova: { lat: -18.9235, lon: 47.5265 },
   cathedraleAndohalo: { lat: -18.9211, lon: 47.5318 },
-  stadeMahamasina: { lat: -18.9195, lon: 47.5252 },
   ambondrona: { lat: -18.9095, lon: 47.5295 },
   ikopaOuest: { lat: -18.905, lon: 47.5 }
 };

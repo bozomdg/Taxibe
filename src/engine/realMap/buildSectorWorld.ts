@@ -1,5 +1,6 @@
 import * as THREE from 'three';
-import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
+import { createWaterMaterial } from '../proceduralTextures';
+import { leafCrown, leafMaterial } from '../streetProps';
 import type { RoadKind, SectorArea, SectorData, SectorRoad } from './sectors';
 import { Terrain } from './terrain';
 import {
@@ -258,6 +259,7 @@ export function buildSectorWorld(data: SectorData, quality: QualityTier): Sector
     // Petits plans d'eau (les grands ont leur propre surface)
     ctx.fillStyle = '#2c5577';
     for (const w of data.water) {
+      if (bigWater.includes(w)) continue;
       areaPath(ctx, w, tx, tz);
       ctx.fill('evenodd');
     }
@@ -387,16 +389,7 @@ export function buildSectorWorld(data: SectorData, quality: QualityTier): Sector
   roadAcc.build(roadMaterials, group, { receiveShadow: true, computeNormals: true });
 
   // ------------------------------------------------------- Plans d'eau
-  const waterMat = track(
-    new THREE.MeshStandardMaterial({
-      color: 0x24597d,
-      roughness: 0.18,
-      metalness: 0.05,
-      envMapIntensity: 0.45,
-      transparent: true,
-      opacity: 0.95
-    })
-  );
+  const waterMat = track(createWaterMaterial(0x1b4560, 1 / 20, 1 / 20));
   bigWater.forEach((w, idx) => {
     const shape = new THREE.Shape();
     for (let k = 0; k < w.p.length; k += 2) {
@@ -643,39 +636,39 @@ export function buildSectorWorld(data: SectorData, quality: QualityTier): Sector
   if (treeSpots.length) {
     const trunkGeo = track(new THREE.CylinderGeometry(0.18, 0.3, 3.4, 6));
     trunkGeo.translate(0, 1.7, 0);
-    const puffs = [
-      [0, 4.6, 0, 2.3],
-      [1.2, 4.1, 0.7, 1.7],
-      [-1.15, 4.3, -0.7, 1.8],
-      [0.4, 5.3, -0.75, 1.5]
-    ].map(([px, py, pz, r]) => {
-      const g = new THREE.IcosahedronGeometry(r, 1);
-      g.scale(1.15, 0.8, 1.15);
-      g.translate(px, py, pz);
-      return g;
-    });
-    const crownGeo = track(mergeGeometries(puffs) ?? puffs[0]);
-    puffs.forEach((g) => g !== crownGeo && g.dispose());
-    const trunkMesh = new THREE.InstancedMesh(trunkGeo, track(new THREE.MeshStandardMaterial({ color: 0x4a3525, roughness: 0.92 })), treeSpots.length);
-    const crownMesh = new THREE.InstancedMesh(crownGeo, track(new THREE.MeshStandardMaterial({ roughness: 0.75 })), treeSpots.length);
+    const crownGeo = track(
+      leafCrown([[0, 4.6, 0, 2.3], [1.2, 4.1, 0.7, 1.7], [-1.15, 4.3, -0.7, 1.8], [0.4, 5.3, -0.75, 1.5]], 18, 1.7, [1.15, 0.8])
+    );
+    const trunkMat = track(new THREE.MeshStandardMaterial({ color: 0x4a3525, roughness: 0.92 }));
+    const crownMat = track(leafMaterial());
     const dummy = new THREE.Object3D();
     const col = new THREE.Color();
     const greens = [0x4f7a3a, 0x3f6b30, 0x5d8a44, 0x6b8f3f];
     const violets = [0x8b6fd6, 0x7c5cc4, 0x9a7be0];
-    treeSpots.forEach((t, i) => {
-      dummy.position.set(t.x, heightAt(t.x, t.z) - 0.1, t.z);
-      dummy.rotation.set(0, i * 1.37, 0);
-      dummy.scale.setScalar(t.s);
-      dummy.updateMatrix();
-      trunkMesh.setMatrixAt(i, dummy.matrix);
-      crownMesh.setMatrixAt(i, dummy.matrix);
-      crownMesh.setColorAt(i, col.setHex(t.violet ? violets[i % violets.length] : greens[i % greens.length]));
-    });
-    trunkMesh.castShadow = true;
-    crownMesh.castShadow = true;
-    trunkMesh.receiveShadow = true;
-    crownMesh.receiveShadow = true;
-    group.add(trunkMesh, crownMesh);
+    // Un lot par carré de 300 m : les arbres hors écran ne sont pas dessinés
+    const lots = new Map<string, typeof treeSpots>();
+    for (const t of treeSpots) {
+      const key = `${Math.floor(t.x / 300)},${Math.floor(t.z / 300)}`;
+      lots.set(key, [...(lots.get(key) ?? []), t]);
+    }
+    for (const spots of lots.values()) {
+      const trunkMesh = new THREE.InstancedMesh(trunkGeo, trunkMat, spots.length);
+      const crownMesh = new THREE.InstancedMesh(crownGeo, crownMat, spots.length);
+      spots.forEach((t, i) => {
+        dummy.position.set(t.x, heightAt(t.x, t.z) - 0.1, t.z);
+        dummy.rotation.set(0, i * 1.37, 0);
+        dummy.scale.setScalar(t.s);
+        dummy.updateMatrix();
+        trunkMesh.setMatrixAt(i, dummy.matrix);
+        crownMesh.setMatrixAt(i, dummy.matrix);
+        crownMesh.setColorAt(i, col.setHex(t.violet ? violets[i % violets.length] : greens[i % greens.length]));
+      });
+      trunkMesh.castShadow = true;
+      crownMesh.castShadow = true;
+      trunkMesh.receiveShadow = true;
+      crownMesh.receiveShadow = true;
+      group.add(trunkMesh, crownMesh);
+    }
   }
 
   // ------------------------------------- Quartiers voisins (hors secteur)

@@ -71,6 +71,21 @@ export interface AtmosphereOptions {
 
 const lin = (r: number, g: number, b: number) => new THREE.Color().setRGB(r, g, b);
 
+/** Vitre ou lampe à deux teintes, jour et couchant (voir setGlow) */
+export function glowMaterial(day: number, dusk: number): THREE.MeshBasicMaterial {
+  const mat = new THREE.MeshBasicMaterial({ color: day });
+  mat.userData.glow = [day, dusk];
+  return mat;
+}
+
+/** Allume ou éteint les vitres et lampes créées par glowMaterial */
+export function setGlow(scene: THREE.Scene, golden: boolean): void {
+  scene.traverse((obj) => {
+    const mat = (obj as THREE.Mesh).material as THREE.MeshBasicMaterial | undefined;
+    if (mat?.userData?.glow) mat.color.setHex(mat.userData.glow[golden ? 1 : 0]);
+  });
+}
+
 /** Direction du soleil depuis un azimut (0 = +z, 90° = +x) et une hauteur en degrés */
 export function sunDirection(azimuthDeg: number, elevationDeg: number): THREE.Vector3 {
   const az = THREE.MathUtils.degToRad(azimuthDeg);
@@ -107,10 +122,10 @@ export function createAtmosphereSettings(
       sunDisc: 30,
       hemiSky: lin(0.4, 0.38, 0.52),
       hemiGround: albedo.clone(),
-      hemiIntensity: 0.22,
+      hemiIntensity: 0.75,
       ambientIntensity: 0,
-      envIntensity: 0.8,
-      exposure: 1.0,
+      envIntensity: 1.45,
+      exposure: 1.18,
       fogColor: lin(0.58, 0.36, 0.22),
       fogDensity: opts.fogDensity ?? 0.0026,
       fogFalloff: opts.fogFalloff ?? 0.012,
@@ -140,7 +155,7 @@ export function createAtmosphereSettings(
     ground,
     cloudLit: lin(1.15, 1.13, 1.1),
     cloudShade: lin(0.34, 0.38, 0.46),
-    cloudCover: 0.42,
+    cloudCover: 0.34,
     halo: 0.5,
     sunDisc: 34,
     hemiSky: lin(0.5, 0.6, 0.78),

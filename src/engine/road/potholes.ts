@@ -443,16 +443,17 @@ function gravelTexture(): THREE.CanvasTexture {
   return t;
 }
 
-/** Rides d'eau : normal map douce, raccordable (sommes de sinus) */
-function rippleNormalTexture(): THREE.DataTexture {
+const PUDDLE_WAVES = [
+  [3, 1, 0.0, 1.0],
+  [-2, 3, 1.7, 0.7],
+  [5, -4, 0.6, 0.35],
+  [-7, -2, 2.9, 0.25]
+];
+
+/** Rides d'eau : normal map douce, raccordable (somme d'ondes [kx, ky, phase, amplitude]) */
+export function rippleNormalTexture(waves = PUDDLE_WAVES): THREE.DataTexture {
   const S = 128;
   const data = new Uint8Array(S * S * 4);
-  const waves = [
-    [3, 1, 0.0, 1.0],
-    [-2, 3, 1.7, 0.7],
-    [5, -4, 0.6, 0.35],
-    [-7, -2, 2.9, 0.25]
-  ];
   for (let y = 0; y < S; y++) {
     for (let x = 0; x < S; x++) {
       let dx = 0;
@@ -1168,6 +1169,9 @@ export class PotholeFx {
     this.dropMesh = new THREE.InstancedMesh(new THREE.IcosahedronGeometry(1, 0), dropMat, maxDrops);
     this.dropMesh.count = 0;
     this.dropMesh.frustumCulled = false;
+    // Positions renvoyées à chaque image : en tampon statique, la puce graphique attend 9 ms par image
+    this.chunkMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    this.dropMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
     for (let i = 0; i < maxChunks; i++) this.chunks.push(this.newChunk());
     for (let i = 0; i < maxDrops; i++) this.drops.push(this.newChunk());
     const tex = softDotTexture();

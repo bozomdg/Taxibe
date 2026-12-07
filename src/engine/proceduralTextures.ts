@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { rippleNormalTexture } from './road/potholes';
 
 /**
  * Procedural Canvas Textures for authentic Madagascar surfaces, signage, and sky.
@@ -396,9 +397,10 @@ function grain(ctx: CanvasRenderingContext2D, S: number, rnd: () => number, amp:
 
 /**
  * Terracotta brick facade texture for Trano Gasy & Analakely Arcades.
+ * `contrast` < 1 : teintes plus unies (pierre de taille des monuments).
  */
-export function createBrickTexture(baseHex: string): THREE.CanvasTexture {
-  const key = `brick:${baseHex}`;
+export function createBrickTexture(baseHex: string, contrast = 1): THREE.CanvasTexture {
+  const key = `brick:${baseHex}:${contrast}`;
   const cached = textureCache.get(key);
   if (cached) return cached;
 
@@ -414,7 +416,7 @@ export function createBrickTexture(baseHex: string): THREE.CanvasTexture {
   for (let r = 0; r < rows; r++) {
     const off = (r % 2) * (bw * 0.5);
     for (let c = -1; c <= cols; c++) {
-      const alpha = ((r * 13 + c * 29) % 10) * 0.025;
+      const alpha = ((r * 13 + c * 29) % 10) * 0.025 * contrast;
       ctx.fillStyle = (r + c) % 2 === 0 ? `rgba(0,0,0,${alpha})` : `rgba(255,210,170,${alpha})`;
       ctx.fillRect(c * bw + off + 1, r * bh + 1, bw - 2, bh - 2);
     }
@@ -455,6 +457,29 @@ export function createRoofTileTexture(): THREE.CanvasTexture {
 }
 
 /**
+ * Eau calme dont les rides dérivent ; `repeatX` × `repeatY` = répétitions de la tuile dans les UV.
+ * Reflet réduit : au ras de l'eau, on voit en vrai les collines, pas le ciel clair.
+ */
+export function createWaterMaterial(color: number, repeatX: number, repeatY: number): THREE.MeshPhysicalMaterial {
+  // Rides de brise : seize longueurs d'onde, en éventail autour du vent, pour que la tuile ne se voie pas
+  const normalMap = rippleNormalTexture(
+    Array.from({ length: 16 }, (_, i) => {
+      const k = 6 + i;
+      const a = 0.9 + 1.1 * Math.sin(i * 2.4);
+      return [Math.round(k * Math.cos(a)), Math.round(k * Math.sin(a)), i * i, 1.3 / k];
+    })
+  );
+  normalMap.repeat.set(repeatX, repeatY);
+  const mat = new THREE.MeshPhysicalMaterial({ color, normalMap, normalScale: new THREE.Vector2(0.5, 0.5), roughness: 0.2, specularIntensity: 0.65 });
+  mat.userData.noWeathering = true;
+  mat.onBeforeRender = () => {
+    const t = performance.now() / 1000;
+    normalMap.offset.set((t * 0.012) % 1, (t * 0.007) % 1);
+  };
+  return mat;
+}
+
+/**
  * Emerald terraced rice paddy texture ("Tanimbary").
  */
 export function createRicePaddyTexture(): THREE.CanvasTexture {
@@ -462,22 +487,24 @@ export function createRicePaddyTexture(): THREE.CanvasTexture {
   const cached = textureCache.get(key);
   if (cached) return cached;
 
+  // Rangs de riz repiqués sur une eau boueuse ; la teinte vient de la couleur de la parcelle
   const [canvas, ctx] = createCanvas(256, 256);
-  ctx.fillStyle = '#2d8a47';
+  ctx.fillStyle = '#75806a';
   ctx.fillRect(0, 0, 256, 256);
-
-  for (let i = 0; i < 650; i++) {
-    const x = (i * 53) % 256;
-    const y = (i * 89) % 256;
-    ctx.fillStyle = i % 3 === 0 ? 'rgba(134, 239, 172, 0.32)' : 'rgba(22, 101, 52, 0.35)';
-    ctx.fillRect(x, y, 4, 10);
+  const rnd = seededRandom(0x51ce);
+  for (let x = 8; x < 256; x += 16) {
+    for (let y = 0; y < 256; y += 5) {
+      const l = 150 + rnd() * 90;
+      ctx.strokeStyle = `rgb(${l * 0.78},${l},${l * 0.5})`;
+      ctx.lineWidth = 1.6 + rnd();
+      ctx.beginPath();
+      ctx.moveTo(x + (rnd() - 0.5) * 3, y);
+      ctx.lineTo(x + (rnd() - 0.5) * 13, y - 4 - rnd() * 7);
+      ctx.stroke();
+    }
   }
-  ctx.fillStyle = 'rgba(147, 197, 253, 0.14)';
-  for (let y = 12; y < 256; y += 42) {
-    ctx.fillRect(0, y, 256, 6);
-  }
 
-  const tex = finalizeTexture(canvas, 3, 3);
+  const tex = finalizeTexture(canvas, 3, 6);
   tex.userData.relief = 0.4;
   textureCache.set(key, tex);
   return tex;
@@ -677,4 +704,30 @@ export function createSkyDome(topHex: string, horizonHex: string, isGolden: bool
   });
 
   return new THREE.Mesh(geo, mat);
+}
+
+/** Bouffée de fumée : disque doux irrégulier (alpha), teinté par le SpriteMaterial */
+export function createPuffTexture(): THREE.CanvasTexture {
+  const size = 128;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d')!;
+  const blob = (x: number, y: number, r: number, a: number) => {
+    const g = ctx.createRadialGradient(x, y, 0, x, y, r);
+    g.addColorStop(0, `rgba(255,255,255,${a})`);
+    g.addColorStop(0.55, `rgba(255,255,255,${a * 0.45})`);
+    g.addColorStop(1, 'rgba(255,255,255,0)');
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, size, size);
+  };
+  blob(64, 64, 60, 0.75);
+  for (let i = 0; i < 9; i++) {
+    const ang = (i / 9) * Math.PI * 2 + (i % 3) * 0.4;
+    const d = 14 + (i % 4) * 5;
+    blob(64 + Math.cos(ang) * d, 64 + Math.sin(ang) * d, 26 + (i % 3) * 6, 0.32);
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
 }

@@ -16,7 +16,7 @@ import {
   Sunset
 } from 'lucide-react';
 import type { TaxibeLine, TaxibeVehicleSpec } from '../data/madagascarData';
-import { buildMalagasyTaxibe } from '../engine/malagasyBusModels';
+import { buildMalagasyTaxibe, setGauges } from '../engine/malagasyBusModels';
 import { readGraphicsQuality } from '../engine/graphicsQuality';
 import { Atmosphere, createAtmosphereSettings, sunDirection } from '../engine/render/atmosphere';
 import { PostPipeline } from '../engine/render/postPipeline';
@@ -355,7 +355,7 @@ export const RealMapView: React.FC<RealMapViewProps> = ({ vehicle, line, timeOfD
       taxibe.frontSteerPivots[0].rotation.y = s.steer * 1.04;
       taxibe.frontSteerPivots[1].rotation.y = s.steer * 0.96;
       taxibe.wheelMeshes.forEach((w) => (w.rotation.x = s.wheelSpin));
-      const braking = inputs.brake && !s.isReversing && s.speed > 0.3;
+      const braking = inputs.brake && !s.isReversing;
       taxibe.brakeLightMat.emissive.setHex(braking ? 0xff1e1e : 0x450a0a);
       taxibe.brakeLightMat.emissiveIntensity = braking ? 1.8 : 0.35;
       taxibe.reverseLightMat.emissive.setHex(s.isReversing ? 0xffffff : 0x000000);
@@ -368,11 +368,13 @@ export const RealMapView: React.FC<RealMapViewProps> = ({ vehicle, line, timeOfD
       camera.userData.lastMode = mode;
       camYaw = snap ? s.heading : lerpAngle(camYaw, s.heading, 1 - Math.exp(-4.5 * dt));
       const p = taxibe.root.position;
+      taxibe.driverHead.visible = mode !== 'cockpit';
+      setGauges(taxibe, Math.abs(s.speed) * 3.6, s.rpm);
       if (mode === 'cockpit') {
         eye.copy(taxibe.driverEyeLocal);
         taxibe.chassis.localToWorld(eye);
         camera.position.copy(eye);
-        lookTarget.set(0.42 + s.steer * 6, 1.82, 28);
+        lookTarget.set(0.42 + s.steer * 6, -1, 28);
         taxibe.chassis.localToWorld(lookTarget);
         camera.lookAt(lookTarget);
         if (camera.near !== 0.05) {
@@ -505,22 +507,23 @@ export const RealMapView: React.FC<RealMapViewProps> = ({ vehicle, line, timeOfD
     setBigMapOpen(false);
   };
 
-  const press = (k: keyof typeof touchRef.current, v: boolean) => {
-    touchRef.current = { ...touchRef.current, [k]: v };
+  const padButton = (k: keyof typeof touchRef.current, child: React.ReactNode, cls: string, title: string) => {
+    const press = (on: boolean) => () => {
+      touchRef.current = { ...touchRef.current, [k]: on };
+    };
+    return (
+      <button
+        onPointerDown={press(true)}
+        onPointerUp={press(false)}
+        onPointerLeave={press(false)}
+        onPointerCancel={press(false)}
+        className={`pad ${cls}`}
+        title={title}
+      >
+        {child}
+      </button>
+    );
   };
-  const padButton = (k: keyof typeof touchRef.current, child: React.ReactNode, cls: string, title: string) => (
-    <button
-      onMouseDown={() => press(k, true)}
-      onMouseUp={() => press(k, false)}
-      onMouseLeave={() => press(k, false)}
-      onTouchStart={() => press(k, true)}
-      onTouchEnd={() => press(k, false)}
-      className={cls}
-      title={title}
-    >
-      {child}
-    </button>
-  );
 
   const gmapsUrl = hud
     ? `https://www.google.com/maps/@?api=1&map_action=map&center=${hud.lat.toFixed(6)},${hud.lon.toFixed(6)}&zoom=19&basemap=satellite`
@@ -551,9 +554,9 @@ export const RealMapView: React.FC<RealMapViewProps> = ({ vehicle, line, timeOfD
       )}
 
       {/* Haut gauche : rue, quartier, GPS */}
-      <div className="fixed top-4 left-4 z-20 w-[330px] sm:w-[380px] rounded-2xl hud-glass p-3.5 text-[#FAF6F0]">
+      <div className="fixed top-4 left-4 z-20 w-[380px] compact:w-[270px] rounded-2xl hud-glass p-3.5 compact:p-2.5 text-[#FAF6F0]">
         <div className="flex items-center justify-between gap-2">
-          <span className="px-2 py-0.5 rounded-md bg-[#2E8B57] text-[10px] font-extrabold uppercase tracking-wider text-white">
+          <span className="shrink-0 px-2 py-0.5 rounded-md bg-[#2E8B57] text-[10px] font-extrabold uppercase tracking-wider text-white">
             Carte réelle · bêta
           </span>
           <span className="truncate text-[11px] text-[#D6C7B8]">{sectorName}</span>
@@ -568,7 +571,7 @@ export const RealMapView: React.FC<RealMapViewProps> = ({ vehicle, line, timeOfD
             {hud?.landmark && <div className="mt-0.5 truncate text-[11px] text-emerald-300">À proximité : {hud.landmark}</div>}
           </div>
         </div>
-        <div className="mt-2 flex items-center justify-between gap-2 border-t border-white/10 pt-2 text-[11px] font-mono-num text-[#D6C7B8]">
+        <div className="mt-2 flex compact:hidden items-center justify-between gap-2 border-t border-white/10 pt-2 text-[11px] font-mono-num text-[#D6C7B8]">
           <span className="flex items-center gap-1">
             <MapPin className="h-3 w-3 text-[#E05A2B]" />
             {hud ? `${hud.lat.toFixed(5)}, ${hud.lon.toFixed(5)}` : '—'}
@@ -578,7 +581,7 @@ export const RealMapView: React.FC<RealMapViewProps> = ({ vehicle, line, timeOfD
             {hud ? `${CARDINALS[Math.round(hud.bearing / 45) % 8]} · ${hud.altitude} m` : '—'}
           </span>
         </div>
-        <div className="mt-2 flex gap-1.5">
+        <div className="mt-2 flex compact:hidden gap-1.5">
           <a
             href={gmapsUrl}
             target="_blank"
@@ -601,14 +604,16 @@ export const RealMapView: React.FC<RealMapViewProps> = ({ vehicle, line, timeOfD
       </div>
 
       {/* Haut droite : actions */}
-      <div className="fixed top-4 right-4 z-20 flex items-center gap-2">
+      <div className="fixed top-4 right-4 z-20 flex items-center gap-2 compact:portrait:top-[124px]">
         <button
           onClick={() => setCamMode((m) => (m === 'chase' ? 'cockpit' : m === 'cockpit' ? 'drone' : 'chase'))}
           className="flex items-center gap-1.5 rounded-xl hud-glass px-3 py-1.5 text-xs font-medium text-[#FAF6F0] hover:bg-white/15 cursor-pointer"
           title="Changer de caméra (C)"
         >
           <Camera className="h-3.5 w-3.5 text-[#F4A236]" />
-          {camMode === 'chase' ? 'Vue 3e personne' : camMode === 'cockpit' ? 'Vue chauffeur' : 'Vue drone'}
+          <span className="compact:hidden">
+            {camMode === 'chase' ? 'Vue 3e personne' : camMode === 'cockpit' ? 'Vue chauffeur' : 'Vue drone'}
+          </span>
         </button>
         <button
           onClick={() => setTod((t) => (t === 'golden' ? 'midday' : 'golden'))}
@@ -616,7 +621,7 @@ export const RealMapView: React.FC<RealMapViewProps> = ({ vehicle, line, timeOfD
           title="Changer l'heure"
         >
           {tod === 'golden' ? <Sunset className="h-3.5 w-3.5 text-[#E05A2B]" /> : <Sun className="h-3.5 w-3.5 text-[#F4A236]" />}
-          {tod === 'golden' ? 'Coucher de soleil' : 'Plein jour'}
+          <span className="compact:hidden">{tod === 'golden' ? 'Coucher de soleil' : 'Plein jour'}</span>
         </button>
         <button
           onClick={() => setBigMapOpen(true)}
@@ -641,23 +646,23 @@ export const RealMapView: React.FC<RealMapViewProps> = ({ vehicle, line, timeOfD
       )}
 
       {/* Bas gauche : mini-carte + commandes */}
-      <div className="fixed bottom-4 left-4 z-20 flex flex-col items-start gap-2.5">
+      <div className="fixed bottom-4 left-4 z-20 flex compact:contents flex-col items-start gap-2.5">
         <canvas
           ref={minimapRef}
           width={360}
           height={360}
           onClick={() => setBigMapOpen(true)}
-          className="h-[180px] w-[180px] cursor-pointer rounded-full border-2 border-white/30 shadow-2xl"
+          className="h-[180px] w-[180px] cursor-pointer rounded-full border-2 border-white/30 shadow-2xl compact:fixed compact:bottom-24 compact:left-4 compact:z-20 compact:h-28 compact:w-28"
           title="Ouvrir la carte (M)"
         />
-        <div className="flex items-center gap-1 rounded-2xl hud-glass p-1.5">
-          {padButton('left', <ChevronLeft className="h-5 w-5" />, 'w-9 h-9 rounded-xl bg-white/10 active:bg-[#E05A2B] flex items-center justify-center text-white cursor-pointer', 'Gauche (← / Q / A)')}
+        <div className="flex compact:contents items-center gap-1 rounded-2xl hud-glass p-1.5">
+          {padButton('left', <ChevronLeft className="h-5 w-5" />, 'left-4 bg-white/10 compact:bg-[#1C1613]/60 active:bg-[#E05A2B]', 'Gauche (← / Q / A)')}
           {padButton(
             'throttle',
             <>
               <ChevronUp className="h-4 w-4" /> Gaz
             </>,
-            'px-3 h-9 rounded-xl bg-[#2E8B57] active:bg-[#34A853] flex items-center gap-1 text-xs font-bold text-white cursor-pointer',
+            'right-4 px-3 bg-[#2E8B57] active:bg-[#34A853]',
             'Accélérer (↑ / Z / W)'
           )}
           {padButton(
@@ -665,22 +670,22 @@ export const RealMapView: React.FC<RealMapViewProps> = ({ vehicle, line, timeOfD
             <>
               <ChevronDown className="h-4 w-4" /> Frein
             </>,
-            'px-2.5 h-9 rounded-xl bg-[#DC2626]/80 active:bg-[#DC2626] flex items-center gap-1 text-xs font-bold text-white cursor-pointer',
-            'Freiner / reculer (↓ / S)'
+            'right-24 px-2.5 bg-[#DC2626]/80 active:bg-[#DC2626]',
+            'Freiner ; rappuyer à l’arrêt pour reculer (↓ / S)'
           )}
-          {padButton('right', <ChevronRight className="h-5 w-5" />, 'w-9 h-9 rounded-xl bg-white/10 active:bg-[#E05A2B] flex items-center justify-center text-white cursor-pointer', 'Droite (→ / D)')}
+          {padButton('right', <ChevronRight className="h-5 w-5" />, 'left-24 bg-white/10 compact:bg-[#1C1613]/60 active:bg-[#E05A2B]', 'Droite (→ / D)')}
         </div>
-        <div className="rounded-xl hud-glass px-3 py-1.5 text-[10px] leading-relaxed text-[#D6C7B8]">
+        <div className="rounded-xl hud-glass px-3 py-1.5 text-[10px] leading-relaxed text-[#D6C7B8] compact:hidden">
           <b className="text-[#F4A236]">Maj / X</b> frein à main · <b className="text-[#F4A236]">R</b> remettre sur la route ·{' '}
           <b className="text-[#F4A236]">M</b> carte (clic = s’y rendre) · <b className="text-[#F4A236]">C</b> caméra · <b className="text-[#F4A236]">H</b> klaxon
         </div>
       </div>
 
       {/* Bas droite : compteur */}
-      <div className="fixed bottom-4 right-4 z-20 w-[250px] rounded-2xl hud-glass p-4 text-[#FAF6F0]">
-        <div className="flex items-baseline justify-between">
+      <div className="fixed bottom-4 right-4 z-20 w-[250px] rounded-2xl hud-glass p-4 text-[#FAF6F0] compact:bottom-24 compact:w-auto compact:px-3 compact:py-1.5">
+        <div className="flex items-baseline justify-between gap-2">
           <div className="flex items-baseline gap-1.5">
-            <span className="text-4xl font-mono-num font-extrabold text-white">{hud?.speedKmh ?? 0}</span>
+            <span className="text-4xl compact:text-2xl font-mono-num font-extrabold text-white">{hud?.speedKmh ?? 0}</span>
             <span className="text-xs font-mono-num font-bold text-[#F4A236]">KM/H</span>
           </div>
           <span
@@ -691,13 +696,13 @@ export const RealMapView: React.FC<RealMapViewProps> = ({ vehicle, line, timeOfD
             {hud?.gear ?? 'N'}
           </span>
         </div>
-        <div className="mt-1.5 h-2 overflow-hidden rounded-full bg-black/50">
+        <div className="mt-1.5 h-2 overflow-hidden rounded-full bg-black/50 compact:hidden">
           <div
             className="h-full rounded-full transition-all duration-100"
             style={{ width: `${Math.min(100, ((hud?.rpm ?? 0) / 4200) * 100)}%`, backgroundColor: (hud?.rpm ?? 0) > 3400 ? '#E05A2B' : '#34A853' }}
           />
         </div>
-        <div className="mt-2 flex items-center justify-between text-[10px] font-mono-num text-[#D6C7B8]">
+        <div className="mt-2 flex compact:hidden items-center justify-between text-[10px] font-mono-num text-[#D6C7B8]">
           <span>{hud?.rpm ?? 0} RPM</span>
           <span>Pente {hud && hud.grade > 0 ? `+${hud.grade}` : hud?.grade ?? 0}%</span>
           <span
@@ -714,7 +719,7 @@ export const RealMapView: React.FC<RealMapViewProps> = ({ vehicle, line, timeOfD
         </div>
       </div>
 
-      <div className="pointer-events-none fixed bottom-1 left-1/2 z-20 -translate-x-1/2 text-[10px] text-white/70 drop-shadow">
+      <div className="pointer-events-none fixed inset-x-0 bottom-1 z-20 text-center text-[10px] text-white/70 drop-shadow compact:portrait:top-[164px] compact:portrait:bottom-auto">
         {attribution}
       </div>
 

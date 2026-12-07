@@ -154,7 +154,7 @@ export function createCityStreamer(
     const FRONT = [13.2, 26.6, 40.2];
     const zoneBlocked = (z0: number, z1: number, side: number) => {
       if (tunnelCut(z0) || tunnelCut(z1)) return true;
-      if (is194 && side === 1 && Math.abs((z0 + z1) / 2 - S.stadiumZ) < 75) return true;
+      if (is194 && side === -1 && Math.abs((z0 + z1) / 2 - S.stadiumZ) < 75) return true;
       if (is119 && z0 < S.avenueEnd) return true;
       for (const c of cross) if (c.side === side && z1 > c.z - 4.5 && z0 < c.z + 4.5) return true;
       return false;

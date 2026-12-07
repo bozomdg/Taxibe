@@ -1,11 +1,25 @@
-import React from 'react';
-import { X, Bus, Map, Gauge, Shield, Users, Check } from 'lucide-react';
+import React, { useState } from 'react';
+import { Bus, Check, Map, Paintbrush, Wrench } from 'lucide-react';
 import {
   TAXIBE_LINES,
   TAXIBE_VEHICLES,
   TaxibeLine,
   TaxibeVehicleSpec
 } from '../data/madagascarData';
+import {
+  MAX_LEVEL,
+  PAINT_PRICE,
+  PARTS,
+  Save,
+  buyPart,
+  levelOf,
+  partPrice,
+  pay,
+  repaint,
+  repairPrice,
+  tune
+} from '../engine/wallet';
+import { soundEngine } from '../utils/soundEffects';
 
 interface GarageModalProps {
   isOpen: boolean;
@@ -14,7 +28,40 @@ interface GarageModalProps {
   onSelectLine: (line: TaxibeLine) => void;
   selectedVehicle: TaxibeVehicleSpec;
   onSelectVehicle: (vehicle: TaxibeVehicleSpec) => void;
+  save: Save;
+  onSave: (save: Save) => void;
+  suspensionHealth: number;
+  onRepair: () => void;
 }
+
+const TABS = [
+  { id: 'bus', label: 'Taxibe', icon: Bus },
+  { id: 'workshop', label: 'Atelier', icon: Wrench },
+  { id: 'paint', label: 'Peinture', icon: Paintbrush },
+  { id: 'line', label: 'Ligne', icon: Map }
+] as const;
+
+/** Uniquement des valeurs que lit la physique ; `full` = barre pleine */
+const STATS = [
+  { key: 'maxSpeedKmh', label: 'Vitesse', full: 110, unit: ' km/h' },
+  { key: 'acceleration', label: 'Reprise', full: 1.55 },
+  { key: 'handling', label: 'Tenue de route', full: 1.4 },
+  { key: 'suspension', label: 'Amortisseurs', full: 1.75 },
+  { key: 'capacity', label: 'Capacité', full: 24, unit: ' places' }
+] as const;
+
+const PAINTS = [
+  ['#1D7EC2', 'Manga'],
+  ['#2E8B57', 'Maitso'],
+  ['#F4A236', 'Mavo'],
+  ['#C2412D', 'Mena'],
+  ['#8A63C9', 'Jakarandà'],
+  ['#D6457F', 'Mavokely'],
+  ['#0F9D94', 'Ranomasina'],
+  ['#2B2B30', 'Mainty']
+];
+
+const ar = (n: number) => `${n.toLocaleString('fr-FR')} Ar`;
 
 export const GarageModal: React.FC<GarageModalProps> = ({
   isOpen,
@@ -22,198 +69,219 @@ export const GarageModal: React.FC<GarageModalProps> = ({
   selectedLine,
   onSelectLine,
   selectedVehicle,
-  onSelectVehicle
+  onSelectVehicle,
+  save,
+  onSave,
+  suspensionHealth,
+  onRepair
 }) => {
+  const [tab, setTab] = useState<(typeof TABS)[number]['id']>('bus');
   if (!isOpen) return null;
 
-  return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-6 bg-black/75 backdrop-blur-md">
-      <div className="relative w-full max-w-5xl max-h-[90vh] flex flex-col rounded-2xl hud-glass-warm text-[#FAF6F0] overflow-hidden border border-[#F4A236]/40">
-        <div className="h-2 w-full guardakor-stripe" />
+  const tuned = tune(selectedVehicle, save);
+  const repairCost = repairPrice(suspensionHealth);
+  const buy = (next: Save) => {
+    if (next === save) return;
+    soundEngine.playAriaryCollect();
+    onSave(next);
+  };
+  const priceTag = (price: number, label: string, onClick: () => void) => (
+    <button
+      onClick={onClick}
+      disabled={save.ariary < price}
+      className="shrink-0 rounded-xl bg-[#E05A2B] px-3 py-2 text-xs font-bold text-white transition enabled:cursor-pointer enabled:hover:bg-[#c94a1e] disabled:bg-white/10 disabled:text-[#D6C7B8]/70"
+    >
+      {label} · {ar(price)}
+    </button>
+  );
 
-        {/* Header */}
-        <div className="flex items-center justify-between px-6 py-4 border-b border-white/10 bg-[#1C1613]/90">
+  return (
+    <div className="pointer-events-none fixed inset-0 z-50 flex items-end justify-end sm:items-stretch">
+      <aside
+        role="dialog"
+        aria-label="Garage"
+        className="pointer-events-auto flex max-h-[62vh] w-full flex-col overflow-hidden rounded-2xl hud-glass-warm text-[#FAF6F0] sm:m-4 sm:max-h-none sm:w-[430px]"
+      >
+        <div className="h-1.5 w-full shrink-0 guardakor-stripe" />
+        <header className="flex items-center justify-between gap-3 px-5 py-4 compact:py-2">
           <div>
-            <span className="text-xs font-mono-num uppercase tracking-widest text-[#F4A236]">
-              Coopérative & Flotte Malgache
-            </span>
-            <h2 className="text-xl sm:text-2xl font-display font-extrabold text-white">
-              Garage Taxibe & Choix de la Ligne (Google Maps Sectors)
-            </h2>
+            <h2 className="text-xl font-extrabold text-white">Garazy</h2>
+            <div className="font-mono-num text-sm font-bold text-[#F4A236]">{ar(save.ariary)} en caisse</div>
           </div>
           <button
             onClick={onClose}
-            className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#E05A2B] hover:bg-[#c94a1e] text-xs font-bold uppercase text-white transition cursor-pointer"
+            className="cursor-pointer rounded-xl bg-[#2E8B57] px-5 py-2.5 text-sm font-bold text-white transition hover:bg-[#34A853]"
           >
-            <span>Valider & Rouler</span>
-            <X className="w-4 h-4" />
+            Rouler
           </button>
-        </div>
+        </header>
 
-        {/* Content */}
-        <div className="flex-1 overflow-y-auto p-6 space-y-7">
-          {/* Section 1: Vehicles */}
-          <div>
-            <div className="flex items-center gap-2 mb-3">
-              <Bus className="w-5 h-5 text-[#E05A2B]" />
-              <h3 className="text-base sm:text-lg font-display font-bold text-white">
-                1. Choisissez votre Véhicule Taxibe
-              </h3>
-            </div>
+        <nav className="grid shrink-0 grid-cols-4 gap-1 border-y border-white/10 px-3 py-2">
+          {TABS.map(({ id, label, icon: Icon }) => (
+            <button
+              key={id}
+              onClick={() => setTab(id)}
+              aria-pressed={tab === id}
+              className={`flex cursor-pointer flex-col items-center gap-1 rounded-xl py-2 text-[11px] font-semibold transition ${
+                tab === id ? 'bg-white/12 text-white' : 'text-[#D6C7B8] hover:bg-white/5'
+              }`}
+            >
+              <Icon className={`h-4 w-4 ${tab === id ? 'text-[#F4A236]' : ''}`} />
+              {label}
+            </button>
+          ))}
+        </nav>
 
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-              {TAXIBE_VEHICLES.map((v) => {
-                const isSelected = v.id === selectedVehicle.id;
+        <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-4">
+          {tab === 'bus' &&
+            TAXIBE_VEHICLES.map((v) => {
+              const active = v.id === selectedVehicle.id;
+              return (
+                <button
+                  key={v.id}
+                  onClick={() => onSelectVehicle(v)}
+                  aria-pressed={active}
+                  className={`block w-full cursor-pointer overflow-hidden rounded-2xl border text-left transition ${
+                    active ? 'border-[#F4A236] bg-white/10' : 'border-white/10 bg-black/20 hover:bg-white/5'
+                  }`}
+                >
+                  <div
+                    className="h-2"
+                    style={{ background: `linear-gradient(${v.bodyHex} 45%, ${tune(v, save).stripeHex} 45%)` }}
+                  />
+                  <div className="p-3.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <h3 className="text-base font-bold text-white">{v.name}</h3>
+                      {active && <Check className="h-4 w-4 shrink-0 text-[#F4A236]" />}
+                    </div>
+                    <div className="text-xs text-[#F4A236]">« {v.nickname} »</div>
+                    {active && <p className="mt-2 text-xs leading-relaxed text-[#D6C7B8]">{v.description}</p>}
+                  </div>
+                </button>
+              );
+            })}
+
+          {tab === 'workshop' && (
+            <>
+              <section className="rounded-2xl border border-white/10 bg-black/20 p-3.5">
+                <div className="flex items-center justify-between gap-3">
+                  <div>
+                    <h3 className="text-sm font-bold text-white">Réparation</h3>
+                    <div className="mt-0.5 text-xs text-[#D6C7B8]">Amortisseurs à {suspensionHealth} %</div>
+                  </div>
+                  {repairCost > 0 ? (
+                    priceTag(repairCost, 'Réparer', () => {
+                      buy(pay(save, repairCost));
+                      onRepair();
+                    })
+                  ) : (
+                    <span className="text-xs font-bold text-[#34A853]">En parfait état</span>
+                  )}
+                </div>
+              </section>
+              {PARTS.map((part) => {
+                const level = levelOf(save, selectedVehicle.id, part);
                 return (
-                  <button
-                    key={v.id}
-                    onClick={() => onSelectVehicle(v)}
-                    className={`text-left p-4 rounded-2xl border transition flex flex-col justify-between cursor-pointer ${
-                      isSelected
-                        ? 'bg-[#2A211C] border-[#E05A2B] ring-2 ring-[#E05A2B]/40'
-                        : 'bg-[#1C1613]/80 border-white/10 hover:bg-[#2A211C]/70'
-                    }`}
-                  >
-                    <div>
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-xs font-mono-num text-[#F4A236] font-semibold">
-                          « {v.nickname} »
-                        </span>
-                        {isSelected && (
-                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#E05A2B] text-[11px] font-bold text-white">
-                            <Check className="w-3 h-3" /> Sélectionné
-                          </span>
-                        )}
-                      </div>
-
-                      <h4 className="text-lg font-display font-bold text-white mt-1">
-                        {v.name}
-                      </h4>
-                      <div className="text-xs text-[#D6C7B8]">{v.model}</div>
-
-                      {/* Visual Color Preview Bar */}
-                      <div className="mt-3 h-6 rounded-lg overflow-hidden flex border border-white/20">
-                        <div
-                          className="flex-1 flex items-center justify-center text-[10px] font-mono-num font-bold text-[#1C1613]"
-                          style={{ backgroundColor: v.bodyHex }}
-                        >
-                          CARROSSERIE
-                        </div>
-                        <div
-                          className="w-2/5 flex items-center justify-center text-[10px] font-mono-num font-bold text-white"
-                          style={{ backgroundColor: v.stripeHex }}
-                        >
-                          BANDEAU
+                  <section key={part.id} className="rounded-2xl border border-white/10 bg-black/20 p-3.5">
+                    <div className="flex items-center justify-between gap-3">
+                      <div>
+                        <h3 className="text-sm font-bold text-white">{part.label}</h3>
+                        <div className="mt-1.5 flex gap-1" aria-label={`Niveau ${level} sur ${MAX_LEVEL}`}>
+                          {Array.from({ length: MAX_LEVEL }, (_, i) => (
+                            <span key={i} className={`h-1.5 w-7 rounded-full ${i < level ? 'bg-[#34A853]' : 'bg-white/15'}`} />
+                          ))}
                         </div>
                       </div>
-
-                      <div className="mt-2.5 px-2.5 py-1 rounded bg-white/5 text-[11px] font-mono-num text-center text-[#FAF6F0]">
-                        Pare-brise : {v.windshieldMotto}
-                      </div>
-
-                      <p className="text-xs text-[#D6C7B8] mt-2.5 leading-relaxed">
-                        {v.description}
-                      </p>
+                      {level < MAX_LEVEL ? (
+                        priceTag(partPrice(part, level), 'Monter', () => buy(buyPart(save, selectedVehicle.id, part)))
+                      ) : (
+                        <span className="text-xs font-bold text-[#34A853]">Au maximum</span>
+                      )}
                     </div>
-
-                    <div className="mt-4 pt-3 border-t border-white/10 grid grid-cols-3 gap-2 text-center">
-                      <div className="p-1.5 rounded-lg bg-white/5">
-                        <Gauge className="w-3.5 h-3.5 text-[#F4A236] mx-auto" />
-                        <div className="text-xs font-mono-num font-bold text-white mt-0.5">
-                          {v.maxSpeedKmh} km/h
-                        </div>
-                        <div className="text-[10px] text-[#D6C7B8]">Vitesse</div>
-                      </div>
-                      <div className="p-1.5 rounded-lg bg-white/5">
-                        <Users className="w-3.5 h-3.5 text-[#34A853] mx-auto" />
-                        <div className="text-xs font-mono-num font-bold text-white mt-0.5">
-                          {v.capacity} pl.
-                        </div>
-                        <div className="text-[10px] text-[#D6C7B8]">Capacité</div>
-                      </div>
-                      <div className="p-1.5 rounded-lg bg-white/5">
-                        <Shield className="w-3.5 h-3.5 text-[#E05A2B] mx-auto" />
-                        <div className="text-xs font-mono-num font-bold text-white mt-0.5">
-                          {Math.round(v.suspension * 100)}%
-                        </div>
-                        <div className="text-[10px] text-[#D6C7B8]">Suspension</div>
-                      </div>
-                    </div>
-                  </button>
+                    <p className="mt-2 text-xs text-[#D6C7B8]">{part.effect}</p>
+                  </section>
                 );
               })}
-            </div>
-          </div>
+            </>
+          )}
 
-          {/* Section 2: Madagascar Routes */}
-          <div>
-            <div className="flex items-center gap-2 mb-3">
-              <Map className="w-5 h-5 text-[#F4A236]" />
-              <h3 className="text-base sm:text-lg font-display font-bold text-white">
-                2. Choisissez votre Ligne & Paysage de Madagascar (Inspiré de Google Maps)
-              </h3>
-            </div>
+          {tab === 'paint' && (
+            <>
+              <p className="text-xs text-[#D6C7B8]">
+                Couleur du bandeau et de la galerie : {ar(PAINT_PRICE)} la peinture.
+              </p>
+              <div className="grid grid-cols-2 gap-2">
+                {PAINTS.map(([hex, name]) => {
+                  const active = hex === tuned.stripeHex;
+                  return (
+                    <button
+                      key={hex}
+                      onClick={() => buy(repaint(save, selectedVehicle.id, hex))}
+                      disabled={active || save.ariary < PAINT_PRICE}
+                      className={`flex items-center gap-3 rounded-2xl border p-2.5 text-left text-sm font-semibold transition enabled:cursor-pointer enabled:hover:bg-white/10 ${
+                        active ? 'border-[#F4A236] bg-white/10' : 'border-white/10 bg-black/20 disabled:opacity-50'
+                      }`}
+                    >
+                      <span className="h-9 w-9 shrink-0 rounded-xl border border-white/25" style={{ backgroundColor: hex }} />
+                      {name}
+                      {active && <Check className="ml-auto h-4 w-4 text-[#F4A236]" />}
+                    </button>
+                  );
+                })}
+              </div>
+            </>
+          )}
 
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+          {tab === 'line' && (
+            <>
+              <p className="text-xs text-[#D6C7B8]">Changer de ligne commence un nouveau trajet. La caisse est gardée.</p>
               {TAXIBE_LINES.map((l) => {
-                const isSelected = l.id === selectedLine.id;
+                const active = l.id === selectedLine.id;
                 return (
                   <button
                     key={l.id}
                     onClick={() => onSelectLine(l)}
-                    className={`text-left p-4 rounded-2xl border transition flex flex-col justify-between cursor-pointer ${
-                      isSelected
-                        ? 'bg-[#2A211C] border-[#F4A236] ring-2 ring-[#F4A236]/40'
-                        : 'bg-[#1C1613]/80 border-white/10 hover:bg-[#2A211C]/70'
+                    aria-pressed={active}
+                    className={`block w-full cursor-pointer rounded-2xl border p-3.5 text-left transition ${
+                      active ? 'border-[#F4A236] bg-white/10' : 'border-white/10 bg-black/20 hover:bg-white/5'
                     }`}
                   >
-                    <div>
-                      <div className="flex items-center justify-between gap-2">
-                        <span
-                          className="px-2.5 py-0.5 rounded text-xs font-mono-num font-bold text-white"
-                          style={{ backgroundColor: l.bannerHex }}
-                        >
-                          LIGNE {l.number}
-                        </span>
-                        <span className="text-xs font-mono-num text-[#D6C7B8]">
-                          GPS: {l.gpsCenter}
-                        </span>
-                      </div>
-
-                      <h4 className="text-base font-display font-bold text-white mt-2">
-                        {l.name}
-                      </h4>
-                      <div className="text-xs text-[#F4A236] font-medium mt-0.5">
-                        {l.subtitle}
-                      </div>
-
-                      <p className="text-xs text-[#D6C7B8] mt-2 leading-relaxed">
-                        {l.description}
-                      </p>
+                    <div className="flex items-center gap-2">
+                      <span className="rounded px-2 py-0.5 text-xs font-bold text-white" style={{ backgroundColor: l.bannerHex }}>
+                        LIGNE {l.number}
+                      </span>
+                      <span className="text-xs text-[#D6C7B8]">{ar(l.fareAriary)} le trajet</span>
                     </div>
-
-                    <div className="mt-4 pt-3 border-t border-white/10 space-y-1.5">
-                      <div className="text-[11px] font-mono-num uppercase text-[#D6C7B8]">
-                        Arrêts sur cet itinéraire :
-                      </div>
-                      <div className="flex flex-wrap gap-1">
-                        {l.stops.map((st) => (
-                          <span
-                            key={st.id}
-                            className="px-2 py-0.5 rounded bg-white/5 text-[11px] text-[#FAF6F0]"
-                          >
-                            {st.name.split(' ')[0]}
-                          </span>
-                        ))}
-                      </div>
-                    </div>
+                    <h3 className="mt-2 text-sm font-bold text-white">{l.name}</h3>
+                    <p className="mt-1 text-xs leading-relaxed text-[#D6C7B8]">{l.description}</p>
                   </button>
                 );
               })}
-            </div>
-          </div>
+            </>
+          )}
         </div>
-      </div>
+
+        {tab !== 'line' && (
+          <footer className="shrink-0 space-y-2 border-t border-white/10 px-5 py-4 compact:hidden">
+            {STATS.map((s) => {
+              const base = selectedVehicle[s.key];
+              const now = tuned[s.key];
+              return (
+                <div key={s.key} className="flex items-center gap-3 text-xs">
+                  <span className="w-28 shrink-0 text-[#D6C7B8]">{s.label}</span>
+                  <div className="relative h-1.5 flex-1 overflow-hidden rounded-full bg-black/50">
+                    <div className="absolute inset-y-0 left-0 bg-[#34A853]" style={{ width: `${(now / s.full) * 100}%` }} />
+                    <div className="absolute inset-y-0 left-0 bg-[#F4A236]" style={{ width: `${(base / s.full) * 100}%` }} />
+                  </div>
+                  <span className="w-20 shrink-0 text-right font-mono-num font-bold text-white">
+                    {'unit' in s ? `${Math.round(now)}${s.unit}` : `${Math.round(now * 100)} %`}
+                  </span>
+                </div>
+              );
+            })}
+          </footer>
+        )}
+      </aside>
     </div>
   );
 };

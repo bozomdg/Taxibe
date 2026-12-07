@@ -5,13 +5,19 @@ import {
   createBrickTexture,
   createLateriteTexture,
   createGrassTexture,
+  createPuffTexture,
   createRicePaddyTexture,
-  createRoofTileTexture
+  createRoofTileTexture,
+  createWaterMaterial
 } from './proceduralTextures';
 import { RoadQuery } from './vehiclePhysics';
-import { ArticulatedPersonRig, createArticulatedPerson } from './malagasyCharacters';
-import { type TanaSectors, lakePlacement, makeLakeBasin } from './tanaGeo';
-import { terrainRelief } from './roadOverhaul';
+import { ArticulatedPersonRig, createArticulatedPerson, createZebuCart } from './malagasyCharacters';
+import { STADIUM_RX, STADIUM_RZ, type TanaSectors, lakePlacement, makeLakeBasin } from './tanaGeo';
+import { mergeRigid } from './mergeRigid';
+import { crossingZs, ikopaLevel, makeGroundHeight, makeTerrainSampler, terrainRelief } from './roadOverhaul';
+import { createSignTexture } from './realMap/realMapTextures';
+import { leafCrown, leafMaterial } from './streetProps';
+import { glowMaterial } from './render/atmosphere';
 import { applyTerrainBlend, valueNoise2 } from './render/terrainMaterial';
 import { WORLD_Z0, WORLD_Z_AFTER, inApronOpening, inRingSpan, inTerminusFootprint, roadTermini } from './terminus';
 import {
@@ -157,7 +163,9 @@ export interface ParticleSystem {
     speedMs: number,
     isDusty: boolean,
     busWorldPos: THREE.Vector3,
-    hasJacarandas: boolean
+    hasJacarandas: boolean,
+    /** Sens de marche le long de z : 1 à l'aller, -1 au retour */
+    dir: number
   ) => void;
 }
 
@@ -170,7 +178,6 @@ function buildContinuousRoadAndTerrain(
   line: TaxibeLine,
   road: RoadQuery,
   routeLength: number,
-  isGolden: boolean,
   tana?: TanaWorldHints
 ): { roadMat: THREE.MeshStandardMaterial; isCobble: boolean } {
   const zStart = ROAD_Z_START;
@@ -257,16 +264,16 @@ function buildContinuousRoadAndTerrain(
   dashMesh.instanceMatrix.needsUpdate = true;
   worldGroup.add(dashMesh);
 
-  // Zebra pedestrian crosswalks near bus stops
+  // Passages piétons : après chaque arrêt et là où les gens traversent (RN7 : des zébus, sans bandes)
   const stopZs = tana ? Object.values(tana.stopZ) : line.stops.map((s) => s.distanceMeters);
   const zebraGeo = new THREE.PlaneGeometry(0.55, 2.2);
-  const zebraCount = stopZs.length * 9;
+  const zebraZs = stopZs.map((sz) => sz + 11.5).concat(line.id === 'kofmad-rn7' ? [] : crossingZs(routeLength));
+  const zebraCount = zebraZs.length * 9;
   if (zebraCount > 0) {
     const zebraMesh = new THREE.InstancedMesh(zebraGeo, roadPaintMaterial(0xdedad1), zebraCount);
     zebraMesh.receiveShadow = true;
     let zIdx = 0;
-    for (const sz of stopZs) {
-      const cwZ = sz + 11.5;
+    for (const cwZ of zebraZs) {
       if (cwZ >= routeLength - 15) continue;
       const rx = road.getRoadX(cwZ);
       const ry = road.getRoadY(cwZ) + ROAD_PAINT_LIFT;
@@ -367,7 +374,7 @@ function buildContinuousRoadAndTerrain(
       );
       const lampHeadMesh = new THREE.InstancedMesh(
         new THREE.BoxGeometry(1.1, 0.18, 0.32),
-        new THREE.MeshBasicMaterial({ color: isGolden ? 0xffd166 : 0xf1f5f9 }),
+        glowMaterial(0xf1f5f9, 0xffd166),
         lampSpots.length
       );
       lampSpots.forEach((lp, i) => {
@@ -706,6 +713,7 @@ export function createTranoGasyHouse(
     });
   });
 
+  mergeRigid(house);
   return house;
 }
 
@@ -792,115 +800,218 @@ function createAmbohijatovoTunnel(road: RoadQuery, zStart: number, zEnd: number)
 }
 
 /**
- * Ikopa River & Bridge Guardrails (RN7: z = 200m to 320m).
+ * Digue de l'Ikopa (RN7) : la rivière de part et d'autre, et un garde-corps au bord extérieur
+ * des accotements, pour que les voyageurs de l'arrêt restent du côté de la route.
  */
-function createIkopaRiverBridge(road: RoadQuery, zStart: number, zEnd: number): THREE.Group {
+function createIkopaRiverBridge(road: RoadQuery): THREE.Group {
   const g = new THREE.Group();
-  const zMid = (zStart + zEnd) * 0.5;
-  const rx = road.getRoadX(zMid);
-  const ry = road.getRoadY(zMid);
+  const edge = (z: number, off: number) => {
+    const m = road.getRoadSlopeX(z);
+    const len = Math.hypot(m, 1);
+    return new THREE.Vector3(road.getRoadX(z) + off / len, road.getRoadY(z), z - (m * off) / len);
+  };
 
-  const water = new THREE.Mesh(
-    new THREE.PlaneGeometry(260, zEnd - zStart + 40),
-    new THREE.MeshStandardMaterial({ color: 0x3b6e8c, roughness: 0.2, metalness: 0.55 })
-  );
-  water.rotation.x = -Math.PI / 2;
-  water.position.set(rx, ry - 3.6, zMid);
-  g.add(water);
+  // Nappe en biais, comme le relief : elle monte sur la rive amont et finit dans la digue aval
+  const surface = new THREE.PlaneGeometry(1, 1, 1, 28);
+  for (let i = 0; i < surface.attributes.position.count; i++) {
+    const p = edge(324 - Math.floor(i / 2) * 6, i % 2 ? -480 : 480);
+    surface.attributes.position.setXYZ(i, p.x, ikopaLevel(road), p.z);
+    surface.attributes.uv.setXY(i, p.x, p.z);
+  }
+  surface.computeVertexNormals();
+  g.add(new THREE.Mesh(surface, createWaterMaterial(0x35525a, 1 / 20, 1 / 20)));
 
-  const railMat = new THREE.MeshStandardMaterial({
-    color: 0xd4d4d8,
-    metalness: 0.7,
-    roughness: 0.4
-  });
-  for (let z = zStart; z <= zEnd; z += 8) {
-    const bx = road.getRoadX(z);
-    const by = road.getRoadY(z);
-    const yaw = Math.atan2(road.getRoadSlopeX(z), 1);
-
-    [-6.9, 6.9].forEach((side) => {
-      const rail = new THREE.Mesh(new THREE.BoxGeometry(0.22, 1.15, 8.2), railMat);
-      rail.position.set(bx + side, by + 0.6, z);
-      rail.rotation.y = yaw;
-      g.add(rail);
+  const STEP = 3;
+  const spans = 47;
+  const rails = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial({ color: 0xcdc7ba, roughness: 0.9 }), spans * 8);
+  const bar = new THREE.Object3D();
+  for (let i = 0; i < spans * 2; i++) {
+    const z = 180 + (i >> 1) * STEP;
+    const off = i % 2 ? 9.7 : -9.7;
+    const a = edge(z, off);
+    const b = edge(z + STEP, off);
+    // Un poteau, deux lisses et la main courante : [avancée, hauteur, largeur, épaisseur, longueur]
+    [[0, 0.55, 0.24, 1.1, 0.24], [0.5, 0.42, 0.1, 0.12, STEP], [0.5, 0.74, 0.1, 0.12, STEP], [0.5, 1.1, 0.3, 0.12, STEP]].forEach(([t, y, sx, sy, sz], k) => {
+      bar.position.lerpVectors(a, b, t).y += y;
+      bar.lookAt(b.x, b.y + y, b.z);
+      bar.scale.set(sx, sy, sz * 1.02);
+      bar.updateMatrix();
+      rails.setMatrixAt(i * 4 + k, bar.matrix);
     });
   }
+  rails.castShadow = rails.receiveShadow = true;
+  g.add(rails);
   return g;
 }
 
-/**
- * Mahamasina Barea Stadium Grandstand & Floodlight Towers.
- */
-export function createMahamasinaStadium(): THREE.Group {
-  const g = new THREE.Group();
-  const concreteMat = new THREE.MeshStandardMaterial({ color: 0xd6d3d1, roughness: 0.85 });
-  const seatMat = new THREE.MeshStandardMaterial({ color: 0x16a34a, roughness: 0.7 });
-  const roofMat = new THREE.MeshStandardMaterial({ color: 0xfaf6f0, roughness: 0.6 });
+/** Baie d'un mur : [centre, bas, largeur, hauteur] ; ronde si la largeur égale la hauteur */
+export type Bay = [number, number, number, number];
 
-  const stand = new THREE.Mesh(new THREE.BoxGeometry(16, 12, 85), concreteMat);
-  stand.position.set(0, 6, 0);
-  g.add(stand);
-
-  const canopy = new THREE.Mesh(new THREE.BoxGeometry(20, 1.2, 88), roofMat);
-  canopy.position.set(-2, 14.5, 0);
-  canopy.rotation.z = 0.14;
-  g.add(canopy);
-
-  const seats = new THREE.Mesh(new THREE.BoxGeometry(6, 7, 80), seatMat);
-  seats.position.set(-6, 5.5, 0);
-  seats.rotation.z = -0.35;
-  g.add(seats);
-
-  [-36, 36].forEach((fz) => {
-    const mast = new THREE.Mesh(new THREE.CylinderGeometry(0.45, 0.7, 28, 8), concreteMat);
-    mast.position.set(5, 14, fz);
-    g.add(mast);
-
-    const head = new THREE.Mesh(
-      new THREE.BoxGeometry(2.2, 3.2, 4.5),
-      new THREE.MeshBasicMaterial({ color: 0xfef9c3 })
-    );
-    head.position.set(3.5, 28, fz);
-    g.add(head);
+/** Mur épais (contour en mètres) percé de vraies baies, en plein cintre ou en ogive */
+export function piercedWall(outline: [number, number][], bays: Bay[], mat: THREE.Material, depth = 0.5, pointed = false): THREE.Mesh {
+  const shape = new THREE.Shape(outline.map(([x, y]) => new THREE.Vector2(x, y)));
+  shape.holes = bays.map(([x, y, w, h]) => {
+    const r = w / 2;
+    const hole = new THREE.Path();
+    if (w === h) return hole.absarc(x, y + r, r, 0, Math.PI * 2, true);
+    const spring = y + h - (pointed ? w * 0.75 : r);
+    hole.moveTo(x - r, y).lineTo(x - r, spring);
+    if (pointed) hole.quadraticCurveTo(x - r, y + h - w * 0.2, x, y + h).quadraticCurveTo(x + r, y + h - w * 0.2, x + r, spring);
+    else hole.absarc(x, spring, r, Math.PI, 0, true);
+    return hole.lineTo(x + r, y);
   });
+  const wall = new THREE.Mesh(new THREE.ExtrudeGeometry(shape, { depth, bevelEnabled: false, curveSegments: 5 }), mat);
+  wall.castShadow = wall.receiveShadow = true;
+  return wall;
+}
 
+/** Corps de bâtiment : un mur percé par face [largeur, distance à l'axe, baies], et l'intérieur derrière */
+export function piercedBody(faces: [number, number, Bay[]][], height: number, wall: THREE.Material, inside: THREE.Material, pointed = false): THREE.Group {
+  const body = new THREE.Group();
+  faces.forEach(([w, out, bays], k) => {
+    const side = new THREE.Group();
+    side.rotation.y = (k / faces.length) * Math.PI * 2;
+    const skin = piercedWall([[-w / 2, 0], [w / 2, 0], [w / 2, height], [-w / 2, height]], bays, wall, 0.5, pointed);
+    const back = new THREE.Mesh(new THREE.PlaneGeometry(w, height), inside);
+    skin.position.z = out - 0.5;
+    back.position.set(0, height / 2, out - 0.5);
+    side.add(skin, back);
+    body.add(side);
+  });
+  return body;
+}
+
+/** Granit appareillé des monuments : blocs de 60 × 30 cm sur les murs percés (UV en mètres) */
+export function graniteMaterial(): THREE.MeshStandardMaterial {
+  const map = createBrickTexture('#b3a28c', 0.25);
+  map.repeat.setScalar(1 / 4.8);
+  return new THREE.MeshStandardMaterial({ map, roughness: 0.9 });
+}
+
+/** Kianja Barea : ovale blanc plissé qui finit en pointes, gradins vert et rouge, portique d'entrée en `gateAt` */
+export function createMahamasinaStadium(gateAt = new THREE.Vector3(STADIUM_RX + 8, 0, 0)): THREE.Group {
+  const g = new THREE.Group();
+  const std = (color: number) => new THREE.MeshStandardMaterial({ color, roughness: 0.65, side: THREE.DoubleSide });
+  const N = 36;
+  const H = 13;
+  const at = (k: number, y: number, out: number) => {
+    const a = (k / N) * Math.PI * 2;
+    return [(STADIUM_RX + out) * Math.cos(a), y, (STADIUM_RZ + out) * Math.sin(a)];
+  };
+  const folds: number[] = [];
+  const screens: number[] = [];
+  for (let k = 0; k < N; k++) {
+    const left = at(k, H, 1.6);
+    const right = at(k + 1, H, 1.6);
+    const ridge = at(k + 0.5, H - 0.4, 3.8);
+    const peak = at(k + 0.5, H + 2.6, 0.4);
+    const foot = at(k + 0.5, 1.6, 0.8);
+    folds.push(...left, ...ridge, ...foot, ...ridge, ...right, ...foot, ...left, ...peak, ...ridge, ...ridge, ...peak, ...right);
+    screens.push(...left, ...foot, ...at(k - 0.5, 1.6, 0.8));
+  }
+  const skin = (points: number[], color: number) => {
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(points, 3));
+    geo.computeVertexNormals();
+    const mesh = new THREE.Mesh(geo, std(color));
+    mesh.castShadow = mesh.receiveShadow = true;
+    g.add(mesh);
+  };
+  skin(folds, 0xf1f0ec);
+  skin(screens, 0x6d737b);
+
+  // Anneaux de l'ovale : socle, gradins bas et haut [rayon haut, rayon bas, y bas, y haut, couleur]
+  const rings = [
+    [1, 1, -2, 1.7, 0x9c9a94],
+    [0.78, 0.6, 0.6, 5.4, 0x1f8a4c],
+    [0.98, 0.78, 5.4, 12, 0xc03a2b]
+  ];
+  for (const [top, bottom, y0, y1, color] of rings) {
+    const ring = new THREE.Mesh(new THREE.CylinderGeometry(top, bottom, y1 - y0, N, 1, true), std(color));
+    ring.scale.set(STADIUM_RX, 1, STADIUM_RZ);
+    ring.position.y = (y0 + y1) / 2;
+    g.add(ring);
+  }
+  const pitch = new THREE.Mesh(new THREE.CircleGeometry(0.62, N).rotateX(-Math.PI / 2), std(0x4d8f3c));
+  pitch.scale.set(STADIUM_RX, 1, STADIUM_RZ);
+  pitch.position.y = 0.7;
+  g.add(pitch);
+
+  const steel = std(0x8d949b);
+  const truss = new THREE.Mesh(new THREE.TorusGeometry(1, 0.005, 4, N * 2).rotateX(Math.PI / 2), steel);
+  truss.scale.set(STADIUM_RX, 40, STADIUM_RZ);
+  truss.position.y = H + 2.9;
+  g.add(truss);
+
+  const lamp = glowMaterial(0xd9dbd6, 0xfff3c4);
+  for (const k of [6.5, 11.5, 24.5, 29.5]) {
+    const [x, , z] = at(k, 0, 6);
+    const mast = new THREE.Mesh(new THREE.CylinderGeometry(0.35, 0.6, 27, 8), steel);
+    mast.position.set(x, 13.5, z);
+    const head = new THREE.Mesh(new THREE.BoxGeometry(4.6, 2.8, 0.6), lamp);
+    head.position.set(x, 27.5, z);
+    head.rotation.y = Math.atan2(x, z);
+    g.add(mast, head);
+  }
+
+  // Portique d'entrée, tourné vers les bus qui quittent le terminus
+  const gate = new THREE.Group();
+  const black = std(0x1d1d20);
+  for (const x of [-5, 5]) {
+    const post = new THREE.Mesh(new THREE.BoxGeometry(0.7, 6.6, 0.7), black);
+    post.position.set(x, 2.8, 0);
+    gate.add(post);
+  }
+  const beam = new THREE.Mesh(new THREE.BoxGeometry(10.7, 2.2, 0.7), black);
+  beam.position.y = 5.6;
+  const sign = new THREE.Mesh(
+    new THREE.PlaneGeometry(10, 1.88),
+    new THREE.MeshStandardMaterial({ map: createSignTexture('KIANJA BAREA MAHAMASINA'), roughness: 0.6 })
+  );
+  sign.position.set(0, 5.6, 0.37);
+  gate.add(beam, sign);
+  gate.position.copy(gateAt);
+  gate.rotation.y = Math.PI * 0.8;
+  g.add(gate);
+
+  mergeRigid(g);
   return g;
 }
 
-/**
- * Rova de Manjakamiadana (Queen's Palace) perched on Analamanga ridge.
- */
+/** Rova Manjakamiadana : trois étages d'arches (sept en long, cinq en large) et quatre tours d'angle */
 export function createRovaPalace(): THREE.Group {
   const rova = new THREE.Group();
-  const stoneMat = new THREE.MeshStandardMaterial({ color: 0xc29b75, roughness: 0.85 });
-  const roofMat = new THREE.MeshStandardMaterial({ color: 0x451a12, roughness: 0.8 });
+  const stone = graniteMaterial();
+  const inside = glowMaterial(0x2a2521, 0xffb454);
+  const shingles = new THREE.MeshStandardMaterial({ color: 0x3d2c26, roughness: 0.85 });
+  const zinc = new THREE.MeshStandardMaterial({ color: 0x6a737d, roughness: 0.6 });
+  const put = (mesh: THREE.Object3D, x: number, y: number, z: number) => {
+    mesh.position.set(x, y, z);
+    rova.add(mesh);
+  };
+  const slab = (w: number, h: number, d: number, x: number, y: number, z: number) => put(new THREE.Mesh(new THREE.BoxGeometry(w, h, d), stone), x, y, z);
+  const arcades = (count: number) =>
+    [[0.6, 2.8], [4.9, 3.3], [9.3, 3.3]].flatMap(([y, h]) => Array.from({ length: count }, (_, i): Bay => [(i - (count - 1) / 2) * 2.35, y, 1.5, h]));
 
-  const mainKeep = new THREE.Mesh(new THREE.BoxGeometry(22, 16, 16), stoneMat);
-  mainKeep.position.y = 8;
-  mainKeep.castShadow = true;
-  rova.add(mainKeep);
+  const long: [number, number, Bay[]] = [21, 8, arcades(7)];
+  const short: [number, number, Bay[]] = [15, 11, arcades(5)];
+  put(piercedBody([long, short, long, short], 13.6, stone, inside), 0, 0, 0);
+  for (const y of [4.1, 8.5]) slab(22.4, 0.35, 16.4, 0, y, 0);
+  slab(23, 0.6, 17, 0, 13.6, 0);
+  const roof = new THREE.Mesh(new THREE.CylinderGeometry(0.22, Math.SQRT1_2, 1, 4).rotateY(Math.PI / 4), shingles);
+  roof.scale.set(18, 7.5, 12);
+  put(roof, 0, 17.6, 0);
 
-  const mainRoof = new THREE.Mesh(new THREE.ConeGeometry(14.5, 7, 4), roofMat);
-  mainRoof.position.y = 19.5;
-  mainRoof.rotation.y = Math.PI / 4;
-  rova.add(mainRoof);
+  const openings: Bay[] = [[0, 5, 1, 2.4], [0, 9.4, 1, 2.4], [0, 13.2, 1.3, 1.3], [-0.6, 15.6, 0.8, 2.4], [0.6, 15.6, 0.8, 2.4]];
+  for (const x of [-11, 11])
+    for (const z of [-8, 8]) {
+      put(piercedBody([4.4, 3.4, 4.4, 3.4].map((w): [number, number, Bay[]] => [w, 2.2, openings]), 19.4, stone, inside), x, 0, z);
+      slab(5.4, 0.6, 5.4, x, 19.5, z);
+      const dome = new THREE.Mesh(new THREE.SphereGeometry(2, 10, 4, 0, Math.PI * 2, 0, Math.PI / 2).scale(1, 0.6, 1), zinc);
+      put(dome, x, 19.8, z);
+    }
 
-  [
-    [-11, -8],
-    [11, -8],
-    [-11, 8],
-    [11, 8]
-  ].forEach(([tx, tz]) => {
-    const tower = new THREE.Mesh(new THREE.BoxGeometry(4.2, 20, 4.2), stoneMat);
-    tower.position.set(tx, 10, tz);
-    rova.add(tower);
-
-    const cap = new THREE.Mesh(new THREE.ConeGeometry(3.4, 3.8, 4), roofMat);
-    cap.position.set(tx, 21.8, tz);
-    cap.rotation.y = Math.PI / 4;
-    rova.add(cap);
-  });
-
+  mergeRigid(rova);
   return rova;
 }
 
@@ -958,51 +1069,116 @@ export function createJacarandaTree(seed: number): THREE.Group {
   return tree;
 }
 
+const plantMat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.75, side: THREE.DoubleSide });
+let ravinala: THREE.Group | undefined;
+let pine: THREE.Group | undefined;
+let kilnBody: THREE.Group | undefined;
+let kilnSmoke: THREE.Texture;
+
+/** Arbre du voyageur : éventail de longs pétioles clairs portant des feuilles déchirées par le vent. */
 export function createRavinalaTree(): THREE.Group {
-  const group = new THREE.Group();
-  const trunkMat = new THREE.MeshStandardMaterial({ color: 0x5c4433, roughness: 0.9 });
-  const leafMat = new THREE.MeshStandardMaterial({ color: 0x2e8b57, roughness: 0.65 });
-
-  const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.2, 0.3, 4.0, 7), trunkMat);
-  trunk.position.y = 2.0;
-  trunk.castShadow = true;
-  group.add(trunk);
-
-  for (let f = -5; f <= 5; f++) {
-    const angle = (f / 5) * 1.18;
-    const stalk = new THREE.Mesh(new THREE.BoxGeometry(0.14, 3.2, 0.06), leafMat);
-    stalk.position.set(Math.sin(angle) * 1.5, 4.1 + Math.cos(angle) * 1.35, 0);
-    stalk.rotation.z = -angle;
-    group.add(stalk);
-
-    const blade = new THREE.Mesh(new THREE.BoxGeometry(0.55, 2.1, 0.04), leafMat);
-    blade.position.set(Math.sin(angle) * 2.1, 4.4 + Math.cos(angle) * 1.9, 0);
-    blade.rotation.z = -angle;
-    group.add(blade);
+  if (!ravinala) {
+    ravinala = new THREE.Group();
+    const add = (parent: THREE.Object3D, geo: THREE.BufferGeometry, color: number, y: number) => {
+      const mesh = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ color }));
+      mesh.position.y = y;
+      mesh.castShadow = true;
+      parent.add(mesh);
+    };
+    // Pied enterré d'un mètre : les bas-côtés sont en pente
+    add(ravinala, new THREE.CylinderGeometry(0.17, 0.28, 4.4, 8), 0x85735e, 1.2);
+    const LEAVES = 19;
+    for (let i = 0; i < LEAVES; i++) {
+      const leaf = new THREE.Group();
+      leaf.position.set(0, 3.1, ((i % 2) - 0.5) * 0.2);
+      leaf.rotation.z = (i / (LEAVES - 1) - 0.5) * 2.7;
+      ravinala.add(leaf);
+      add(leaf, new THREE.CylinderGeometry(0.03, 0.07, 2.4, 5), 0xb3b768, 1.2);
+      // Limbe en lanières (12 sommets par bande) : elles s'écartent vers le bord et retombent inégalement
+      const blade = new THREE.PlaneGeometry(1, 2.5, 2, 14).toNonIndexed();
+      const p = blade.attributes.position;
+      for (let v = 0; v < p.count; v++) {
+        const strip = Math.floor(v / 12);
+        const mid = 1.25 - ((strip + 0.5) * 2.5) / 14;
+        const t = p.getY(v) / 2.5 + 0.5;
+        const edge = Math.abs(p.getX(v)) * 2;
+        const tear = Math.abs(Math.sin(strip * 7.3 + i * 3.1 + Math.sign(p.getX(v))));
+        p.setX(v, p.getX(v) * 0.8 * Math.sqrt(Math.sin(Math.PI * (0.06 + t * 0.92))) * (0.75 + 0.25 * tear));
+        p.setY(v, mid + (p.getY(v) - mid) * (1 - 0.5 * edge) + 0.07 * edge);
+        p.setZ(v, Math.abs(p.getX(v)) * (0.3 + 0.7 * tear));
+      }
+      blade.computeVertexNormals();
+      const old = i === 0 || i === LEAVES - 1;
+      add(leaf, blade, old ? 0xa8934f : [0x5d9440, 0x6ea24a, 0x4f8539][i % 3], 3.4);
+    }
+    mergeRigid(ravinala, [], plantMat);
+    // Les feuilles basses ploient sous leur poids
+    const geo = (ravinala.children[0] as THREE.Mesh).geometry;
+    const p = geo.attributes.position;
+    for (let v = 0; v < p.count; v++) {
+      const r = Math.hypot(p.getX(v), p.getY(v) - 3.1);
+      if (p.getY(v) > 2 && r > 2) p.setY(v, p.getY(v) - (((r - 2) / 2.6) ** 2 * 1.1 * Math.abs(p.getX(v))) / r);
+    }
   }
-  return group;
+  return ravinala.clone();
 }
 
-export function createPineTree(seed: number): THREE.Group {
-  const g = new THREE.Group();
-  const trunk = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.16, 0.26, 3.2, 6),
-    new THREE.MeshStandardMaterial({ color: 0x452b1f, roughness: 0.9 })
-  );
-  trunk.position.y = 1.6;
-  g.add(trunk);
-
-  const foliageMat = new THREE.MeshStandardMaterial({
-    color: seed % 2 === 0 ? 0x166534 : 0x14532d,
-    roughness: 0.85
-  });
-  for (let tier = 0; tier < 3; tier++) {
-    const cone = new THREE.Mesh(new THREE.ConeGeometry(2.1 - tier * 0.45, 2.8, 8), foliageMat);
-    cone.position.y = 3.3 + tier * 1.55;
-    cone.castShadow = true;
-    g.add(cone);
+/** Four à briques des bords de l'Ikopa (façade +z) : pile percée de trois foyers, qui fume, et briques crues à sécher. */
+function createBrickKiln(): THREE.Group {
+  if (!kilnBody) {
+    kilnBody = new THREE.Group();
+    const map = createBrickTexture('#a8583a');
+    map.repeat.setScalar(1 / 1.9);
+    const brick = new THREE.MeshStandardMaterial({ map, roughness: 0.92 });
+    const straw = new THREE.MeshStandardMaterial({ color: 0xb59a5c, roughness: 1 });
+    const add = (mesh: THREE.Mesh, x: number, y: number, z: number) => {
+      mesh.position.set(x, y, z);
+      mesh.castShadow = mesh.receiveShadow = true;
+      kilnBody!.add(mesh);
+    };
+    // Pieds enterrés d'un mètre : les bas-côtés sont en pente
+    add(piercedWall([[-4.2, -1], [4.2, -1], [3.5, 4.2], [-3.5, 4.2]], [[-2.4, 0, 1, 1.6], [0, 0, 1, 1.6], [2.4, 0, 1, 1.6]], brick, 6), 0, 0, -3);
+    add(new THREE.Mesh(new THREE.BoxGeometry(6.6, 0.4, 5.5), new THREE.MeshStandardMaterial({ color: 0x7d5138, roughness: 1 })), 0, 4.3, 0);
+    add(new THREE.Mesh(new THREE.BoxGeometry(6.2, 0.6, 5), glowMaterial(0x6e2a12, 0xff7a24)), 0, 0.2, 0);
+    for (const x of [5.6, 6.9, 8.2]) {
+      add(piercedWall([[-0.25, -1], [0.25, -1], [0.25, 1], [-0.25, 1]], [], brick, 5.4), x, 0, -2.7);
+      add(new THREE.Mesh(new THREE.BoxGeometry(0.8, 0.08, 5.7), straw), x, 1.04, 0);
+    }
+    mergeRigid(kilnBody);
+    kilnSmoke = createPuffTexture();
   }
-  return g;
+  const kiln = kilnBody.clone();
+  for (let k = 0; k < 8; k++) {
+    const puff = new THREE.Sprite(new THREE.SpriteMaterial({ map: kilnSmoke, color: 0x6b665f, transparent: true, depthWrite: false, rotation: k * 2 }));
+    puff.position.y = 5;
+    puff.onBeforeRender = () => {
+      const t = (performance.now() / 12000 + k / 8) % 1;
+      puff.position.set((k % 3) * 0.7 - 0.7 + t * t * 5, 4.2 + t * 11, k % 2 ? 0.6 : -0.6);
+      puff.scale.setScalar(2.2 + t * 6);
+      puff.material.opacity = 0.85 * Math.min(1, t * 6) * (1 - t);
+    };
+    kiln.add(puff);
+  }
+  return kiln;
+}
+
+/** Pin des Hautes Terres : houppier étagé et irrégulier. */
+export function createPineTree(): THREE.Group {
+  if (!pine) {
+    pine = new THREE.Group();
+    const trunk = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.08, 0.26, 8.4, 6),
+      new THREE.MeshStandardMaterial({ color: 0x7a5540, roughness: 0.9 })
+    );
+    trunk.position.y = 3.2;
+    const crown = new THREE.Mesh(
+      leafCrown([[0.3, 3.1, 0, 1.75], [-0.35, 4.3, 0.3, 1.5], [0.2, 5.4, -0.25, 1.2], [-0.1, 6.4, 0.1, 0.9], [0, 7.3, 0, 0.6]], 26, 1.15, [1, 0.55]),
+      leafMaterial(0x55854f)
+    );
+    trunk.castShadow = crown.castShadow = true;
+    pine.add(trunk, crown);
+  }
+  return pine.clone();
 }
 
 /**
@@ -1013,14 +1189,12 @@ export function buildMalagasyWorld(
   line: TaxibeLine,
   road: RoadQuery,
   routeLength: number,
-  isGolden: boolean,
   tana?: TanaWorldHints
 ): {
   stopVisuals: StopVisual[];
   potholeField: PotholeField;
   roadSurfaceY: (x: number, z: number) => number;
   particles: ParticleSystem;
-  clouds: THREE.Group;
 } {
   const worldGroup = new THREE.Group();
   scene.add(worldGroup);
@@ -1030,7 +1204,6 @@ export function buildMalagasyWorld(
     line,
     road,
     routeLength,
-    isGolden,
     tana
   );
   const roadSurfaceY = makeRoadSurfaceSampler(road);
@@ -1047,7 +1220,7 @@ export function buildMalagasyWorld(
 
   const stopZs = tana ? Object.values(tana.stopZ) : line.stops.map((s) => s.distanceMeters);
 
-  const brickMats = ['#b84a2c', '#9e331e', '#c85a32', '#a43c24', '#cd6b3b'].map(
+  const brickMats = ['#c07a5a', '#b06a4e', '#cb8a66', '#a9674f', '#d09a76'].map(
     (hex) =>
       new THREE.MeshStandardMaterial({
         map: createBrickTexture(hex),
@@ -1059,14 +1232,8 @@ export function buildMalagasyWorld(
     roughness: 0.84
   });
   const whiteWoodMat = new THREE.MeshStandardMaterial({ color: 0xfaf6f0, roughness: 0.62 });
-  const windowGlowMat = new THREE.MeshBasicMaterial({
-    color: isGolden ? 0xffd166 : 0xbae6fd
-  });
-  const ricePaddyMat = new THREE.MeshStandardMaterial({
-    map: createRicePaddyTexture(),
-    roughness: 0.55,
-    metalness: 0.1
-  });
+  const windowGlowMat = glowMaterial(0xbae6fd, 0xffd166);
+  const plots: THREE.Vector3[] = [];
 
   // --- DISTINCT BIOME SECTORS PER ROUTE (legacy fallback when !tana) ---
   if (!tana) {
@@ -1147,25 +1314,21 @@ export function buildMalagasyWorld(
         // RN7 BIOMES
         if (z < 460 && (z < 180 || z > 340)) {
           if (crossedBoundary(z, 24, 48)) {
-            const kiln = new THREE.Mesh(
-              new THREE.BoxGeometry(7.5, 4.2, 8.5),
-              brickMats[seed % brickMats.length]
-            );
-            kiln.position.set(rX + 16, rY + 2.1, z);
+            const kiln = createBrickKiln();
+            kiln.position.set(rX + 16.5, rY, z);
+            kiln.rotation.y = yaw - Math.PI / 2;
             worldGroup.add(kiln);
-          }
-        } else if (z >= 480 && z < 1280) {
-          if (crossedBoundary(z, 24, 48)) {
-            for (let step = 0; step < 4; step++) {
-              const paddy = new THREE.Mesh(
-                new THREE.BoxGeometry(24 - step * 3.5, 0.75, 38),
-                ricePaddyMat
-              );
-              paddy.position.set(rX - 24 - step * 11, rY - 1.5 - step * 0.75, z);
-              paddy.receiveShadow = true;
-              worldGroup.add(paddy);
+            if (crossedBoundary(z, 24, 96)) {
+              // Tournée vers la route, les roues plus haut que les bêtes si le talus monte
+              const cart = createZebuCart();
+              const [front, rear] = [15.5, 18].map((off) => makeGroundHeight(line, road)(z - 6.2, off));
+              cart.position.set(road.getRoadX(z - 6.2) + 15.5, front, z - 6.2);
+              cart.rotation.set(Math.atan2(rear - front, 2.5), yaw - Math.PI / 2, 0, 'YXZ');
+              worldGroup.add(cart);
             }
           }
+        } else if (z >= 480 && z < 1280) {
+          for (let row = 0; row < 7; row++) plots.push(new THREE.Vector3(-21 - row * 13.5, 0, z));
           if (crossedBoundary(z, 24, 96)) {
             const house = createTranoGasyHouse(
               seed,
@@ -1202,11 +1365,11 @@ export function buildMalagasyWorld(
         const nearStop = stopZs.some((sz) => Math.abs(sz - (z + 8)) < 17);
         if (nearStop) return;
         if (line.id === 'ligne-119' && z > tunnelStart - 20 && z < tunnelEnd + 20) return;
-        if (line.id === 'kofmad-rn7' && z > 190 && z < 330) return;
+        if (line.id === 'kofmad-rn7' && z > 165 && z < 330) return;
 
         let tree: THREE.Group;
         if (line.id === 'kofmad-rn7' && z >= 1220 && z < 1850) {
-          tree = createPineTree(seed + sIdx);
+          tree = createPineTree();
         } else if (
           line.hasJacarandas &&
           (line.id === 'ligne-119'
@@ -1221,6 +1384,7 @@ export function buildMalagasyWorld(
         if (tj < 0.22) return;
         tree.position.set(rX + side * (8.4 + tj * 1.0), rY, z + 8 + (tj - 0.5) * 9);
         tree.scale.setScalar(0.8 + tj * 0.55);
+        tree.rotation.y = (tj - 0.6) * 1.4;
         worldGroup.add(tree);
       });
 
@@ -1239,6 +1403,32 @@ export function buildMalagasyWorld(
         worldGroup.add(kmPost);
       }
     }
+  }
+
+  // Rizières en terrasses : parcelles de niveau qui suivent la route, bordées de diguettes
+  if (plots.length) {
+    const ground = makeTerrainSampler(line, road);
+    const box = new THREE.BoxGeometry(1, 1, 1);
+    const banks = new THREE.InstancedMesh(box, new THREE.MeshStandardMaterial({ color: 0x8a7a4c, roughness: 0.95 }), plots.length);
+    const crops = new THREE.InstancedMesh(box, new THREE.MeshStandardMaterial({ map: createRicePaddyTexture(), roughness: 0.5 }), plots.length);
+    const spot = new THREE.Object3D();
+    // Repiquée, en herbe, à l'épiaison, mûre
+    const ages = [0xa9c0b4, 0xb9d684, 0xd9dd82, 0xe8cf78].map((hex) => new THREE.Color(hex));
+    plots.forEach((plot, i) => {
+      spot.position.copy(ground(plot.z, plot.x));
+      spot.position.y -= 0.6;
+      spot.rotation.y = Math.atan2(road.getRoadSlopeX(plot.z), 1);
+      spot.scale.set(13.4, 2.4, 23.9);
+      spot.updateMatrix();
+      banks.setMatrixAt(i, spot.matrix);
+      spot.position.y += 0.02;
+      spot.scale.set(12.4, 2.4, 22.9);
+      spot.updateMatrix();
+      crops.setMatrixAt(i, spot.matrix);
+      crops.setColorAt(i, ages[Math.floor(Math.abs(Math.sin(i * 12.9898) * 43758.5453) % 4)]);
+    });
+    banks.receiveShadow = crops.receiveShadow = true;
+    worldGroup.add(banks, crops);
   }
 
   // --- ICONIC ROUTE LANDMARKS (legacy fallback when !tana) ---
@@ -1263,7 +1453,7 @@ export function buildMalagasyWorld(
   }
 
   if (line.id === 'kofmad-rn7') {
-    worldGroup.add(createIkopaRiverBridge(road, 200, 320));
+    worldGroup.add(createIkopaRiverBridge(road));
   }
 
   if (line.hasLakeAnosy && !tana) {
@@ -1309,27 +1499,6 @@ export function buildMalagasyWorld(
     angel.position.set(lakeX, lakeY + 16.4, lakeZ);
     worldGroup.add(angel);
   }
-
-  // Drifting Clouds
-  const clouds = new THREE.Group();
-  const cloudMat = new THREE.MeshBasicMaterial({
-    color: isGolden ? 0xfed7aa : 0xffffff,
-    transparent: true,
-    opacity: 0.72
-  });
-  const cloudCount = Math.max(18, Math.round((routeLength / 2400) * 18));
-  for (let c = 0; c < cloudCount; c++) {
-    const cg = new THREE.Group();
-    for (let p = 0; p < 3; p++) {
-      const puff = new THREE.Mesh(new THREE.DodecahedronGeometry(10 + p * 3, 1), cloudMat);
-      puff.position.set(p * 11 - 11, (p % 2) * 3, 0);
-      puff.scale.set(1.8, 0.55, 1.1);
-      cg.add(puff);
-    }
-    cg.position.set(((c * 73) % 360) - 180, 95 + (c % 4) * 14, (c / cloudCount) * routeLength);
-    clouds.add(cg);
-  }
-  scene.add(clouds);
 
   // --- BUS STOPS WITH ARTICULATED WAITING & ALIGHTING PASSENGERS ---
   const stopVisuals: StopVisual[] = [];
@@ -1447,7 +1616,7 @@ export function buildMalagasyWorld(
   // des passages piétons ni (RN7) sur le pont de l'Ikopa.
   const avoidZ = [
     ...stopZs.flatMap((sz) => [sz, sz + 11.5]),
-    ...[0.22, 0.49, 0.76].map((r) => routeLength * r)
+    ...crossingZs(routeLength)
   ];
   const lineSeed = [...line.id].reduce((acc, ch) => (acc * 31 + ch.charCodeAt(0)) >>> 0, 7);
   const isRural = line.id === 'kofmad-rn7';
@@ -1513,9 +1682,9 @@ export function buildMalagasyWorld(
 
   let emitAccum = 0;
   const particles: ParticleSystem = {
-    update(dt, exhaustWorldPos, isThrottle, speedMs, isDusty, busWorldPos, hasJacarandas) {
+    update(dt, exhaustWorldPos, isThrottle, speedMs, isDusty, busWorldPos, hasJacarandas, dir) {
       emitAccum += dt;
-      const shouldEmitSmoke = isThrottle && emitAccum > 0.055;
+      let shouldEmitSmoke = isThrottle && emitAccum > 0.055;
       if (shouldEmitSmoke) emitAccum = 0;
 
       for (const p of pool) {
@@ -1537,13 +1706,15 @@ export function buildMalagasyWorld(
           }
           if (p.life <= 0) p.mesh.visible = false;
         } else if (p.kind === 'smoke' && shouldEmitSmoke) {
+          // Une bouffée à la fois : toutes ensemble, elles font un disque noir
+          shouldEmitSmoke = false;
           p.life = 0.75 + Math.random() * 0.35;
           p.maxLife = p.life;
           p.size = 0.45;
           p.mesh.position.copy(exhaustWorldPos);
           p.mesh.scale.set(p.size, p.size, 1);
           fadePuff(p, 0.55);
-          p.vel.set((Math.random() - 0.5) * 0.4, 0.8 + Math.random() * 0.4, -1.2);
+          p.vel.set((Math.random() - 0.5) * 0.4, 0.8 + Math.random() * 0.4, -1.2 * dir);
           p.mesh.visible = true;
         } else if (p.kind === 'dust' && isDusty && speedMs > 2 && Math.random() < 0.25) {
           p.life = 0.6 + Math.random() * 0.3;
@@ -1552,52 +1723,26 @@ export function buildMalagasyWorld(
           p.mesh.position.set(
             busWorldPos.x + (Math.random() - 0.5) * 1.8,
             busWorldPos.y + 0.2,
-            busWorldPos.z - 1.5
+            busWorldPos.z - 1.5 * dir
           );
           p.mesh.scale.set(p.size, p.size, 1);
           fadePuff(p, 0.34);
-          p.vel.set((Math.random() - 0.5) * 1.6, 1.1 + Math.random() * 0.7, -speedMs * 0.2);
+          p.vel.set((Math.random() - 0.5) * 1.6, 1.1 + Math.random() * 0.7, -speedMs * 0.2 * dir);
           p.mesh.visible = true;
         } else if (p.kind === 'petal' && hasJacarandas && Math.random() < 0.06) {
           p.life = 2.4 + Math.random() * 1.2;
           p.mesh.position.set(
             busWorldPos.x + (Math.random() - 0.5) * 26,
             busWorldPos.y + 6 + Math.random() * 4,
-            busWorldPos.z + 8 + Math.random() * 24
+            busWorldPos.z + (8 + Math.random() * 24) * dir
           );
           p.mesh.scale.set(0.5, 0.15, 0.5);
-          p.vel.set((Math.random() - 0.5) * 1.2, -1.4 - Math.random() * 0.6, -0.5);
+          p.vel.set((Math.random() - 0.5) * 1.2, -1.4 - Math.random() * 0.6, -0.5 * dir);
           p.mesh.visible = true;
         }
       }
     }
   };
 
-  return { stopVisuals, potholeField, roadSurfaceY, particles, clouds };
-}
-
-/** Bouffée de fumée : disque doux irrégulier (alpha), teinté par le SpriteMaterial */
-function createPuffTexture(): THREE.CanvasTexture {
-  const size = 128;
-  const canvas = document.createElement('canvas');
-  canvas.width = size;
-  canvas.height = size;
-  const ctx = canvas.getContext('2d')!;
-  const blob = (x: number, y: number, r: number, a: number) => {
-    const g = ctx.createRadialGradient(x, y, 0, x, y, r);
-    g.addColorStop(0, `rgba(255,255,255,${a})`);
-    g.addColorStop(0.55, `rgba(255,255,255,${a * 0.45})`);
-    g.addColorStop(1, 'rgba(255,255,255,0)');
-    ctx.fillStyle = g;
-    ctx.fillRect(0, 0, size, size);
-  };
-  blob(64, 64, 60, 0.75);
-  for (let i = 0; i < 9; i++) {
-    const ang = (i / 9) * Math.PI * 2 + (i % 3) * 0.4;
-    const d = 14 + (i % 4) * 5;
-    blob(64 + Math.cos(ang) * d, 64 + Math.sin(ang) * d, 26 + (i % 3) * 6, 0.32);
-  }
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  return tex;
+  return { stopVisuals, potholeField, roadSurfaceY, particles };
 }
