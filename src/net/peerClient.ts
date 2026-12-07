@@ -12,12 +12,14 @@
 // player count, rate limits, and vehicle choices.
 
 import Peer, { DataConnection, PeerOptions } from 'peerjs';
+import { LanPeer } from './lan';
 import {
   AnyMsg,
   ClientMsg,
   EVENT_RATE_LIMIT_PER_SEC,
   HostMsg,
   LobbyState,
+  LocalSnapshot,
   MAX_PLAYERS,
   MsgChatBroadcast,
   MsgHornBroadcast,
@@ -31,6 +33,7 @@ import {
   colorForId,
   generateHostPeerId,
   peerIdFromRoomCode,
+  readSnapshot,
   roomCodeFromPeerId,
   sanitizeName
 } from './protocol';
@@ -88,6 +91,14 @@ const PEER_OPTIONS: PeerOptions = {
   }
 };
 
+/** Page servie par `npm run dev` : ce serveur relaie la partie. Page publiée : liaison directe par PeerJS. */
+const createPeer = (id?: string): Peer =>
+  import.meta.hot
+    ? (new LanPeer(id ?? generateHostPeerId(), import.meta.hot) as unknown as Peer)
+    : id
+      ? new Peer(id, PEER_OPTIONS)
+      : new Peer(PEER_OPTIONS);
+
 /** One place to log everything the net layer does. */
 function netLog(...args: unknown[]): void {
 
@@ -114,6 +125,11 @@ export class PeerClient {
   private pendingLocalSnapshot: PlayerSnapshot | null = null;
   private latestHostSnapshotBatch: Record<string, PlayerSnapshot> = {};
   private snapshotTimer: number | null = null;
+
+  /** Avance (ou retard) de l'horloge de l'hôte sur la nôtre (ms) ; null : c'est la nôtre qui compte */
+  private clockOffset: number | null = null;
+  /** Heure de l'hôte, la même pour tous les joueurs */
+  now = (): number => Date.now() + (this.clockOffset ?? 0);
 
   // (Local profile is kept on the Peer connection only; no field needed here.)
 
@@ -149,7 +165,7 @@ export class PeerClient {
 
     try {
       netLog('host: opening peer id', hostId);
-      this.peer = new Peer(hostId, PEER_OPTIONS);
+      this.peer = createPeer(hostId);
       await this.waitForOpen(this.peer);
       netLog('host: broker open, waiting for peers');
 
@@ -200,7 +216,7 @@ export class PeerClient {
 
     try {
       netLog('join: opening ephemeral peer id');
-      this.peer = new Peer(PEER_OPTIONS);
+      const peer = (this.peer = createPeer());
       const myId = await this.waitForOpen(this.peer);
       netLog('join: broker open, my id =', myId, '→ connecting to', opts.roomCode);
 
@@ -212,6 +228,12 @@ export class PeerClient {
       });
 
       this.hostConn = conn;
+      // Quand deux appareils ne peuvent pas se joindre, WebRTC attend sans fin et sans erreur
+      window.setTimeout(() => {
+        if (this.peer !== peer || this.state.phase !== 'connecting') return;
+        this.update({ phase: 'error', error: 'L’hôte ne répond pas : réseau bloqué ou partie fermée.' });
+        this.teardown();
+      }, 20000);
 
       conn.on('open', () => {
         netLog('join: data channel open → hello');
@@ -269,7 +291,7 @@ export class PeerClient {
   }
 
   /** Called every physics tick with the latest local vehicle state. */
-  pushLocalSnapshot(snap: Omit<PlayerSnapshot, 'id' | 'tSent'>): void {
+  pushLocalSnapshot(snap: LocalSnapshot): void {
     if (!this.state.myId) return;
     this.pendingLocalSnapshot = {
       ...snap,
@@ -399,10 +421,10 @@ export class PeerClient {
     this.sendTo(conn, welcome);
   }
 
-  private hostHandleState(fromId: string, snap: PlayerSnapshot): void {
-    if (!this.profiles.has(fromId)) return;
+  private hostHandleState(fromId: string, raw: PlayerSnapshot): void {
     // Rewrite the id so a malicious client can't claim another slot.
-    snap.id = fromId;
+    const snap = this.profiles.has(fromId) ? readSnapshot(raw, fromId) : null;
+    if (!snap) return;
     this.latestHostSnapshotBatch[fromId] = snap;
     this.state.remoteSnapshots[fromId] = snap;
     this.notify();
@@ -489,6 +511,8 @@ export class PeerClient {
         this.update({ phase: 'playing', lobby: this.state.lobby ? { ...this.state.lobby, phase: 'playing', lineId: m.lineId } : null });
         return;
       case 'snaps':
+        // Le message le moins retardé par le réseau donne l'heure la plus juste
+        this.clockOffset = Math.max(this.clockOffset ?? -Infinity, m.serverTime - Date.now());
         this.applyRemoteSnapshots(m.snaps);
         return;
       case 'left':
@@ -509,9 +533,9 @@ export class PeerClient {
 
   private applyRemoteSnapshots(snaps: PlayerSnapshot[]): void {
     const next = { ...this.state.remoteSnapshots };
-    for (const s of snaps) {
-      if (s.id === this.state.myId) continue;
-      next[s.id] = s;
+    for (const raw of snaps) {
+      const s = readSnapshot(raw, String(raw?.id));
+      if (s && s.id !== this.state.myId) next[s.id] = s;
     }
     this.update({ remoteSnapshots: next });
   }
@@ -608,7 +632,7 @@ export class PeerClient {
   // ------------------------------------------------------------------
   private waitForOpen(peer: Peer): Promise<string> {
     return new Promise((resolve, reject) => {
-      const to = window.setTimeout(() => reject(new Error('Signaling timeout (0.peerjs.com)')), 15000);
+      const to = window.setTimeout(() => reject(new Error('Serveur de jeu injoignable.')), 15000);
       peer.once('open', (id: string) => {
         window.clearTimeout(to);
         resolve(id);
@@ -670,6 +694,7 @@ export class PeerClient {
     this.eventBuckets.clear();
     this.latestHostSnapshotBatch = {};
     this.pendingLocalSnapshot = null;
+    this.clockOffset = null;
     try {
       this.peer?.destroy();
     } catch {

@@ -45,12 +45,13 @@ class TaxibeSoundEngine {
     triggerTap(0.12, 330);
   }
 
-  // Dual-tone Malagasy Taxibe horn
-  public playKlaxon() {
+  // Dual-tone Malagasy Taxibe horn, weaker from afar
+  public playKlaxon(distance = 0) {
     const ctx = this.getContext();
     if (!ctx) return;
 
     const now = ctx.currentTime;
+    const volume = 0.18 / (1 + distance / 25);
     const freqs = [370, 466.16];
     freqs.forEach((f) => {
       const osc = ctx.createOscillator();
@@ -63,9 +64,9 @@ class TaxibeSoundEngine {
       filter.type = 'lowpass';
       filter.frequency.setValueAtTime(1450, now);
 
-      gain.gain.setValueAtTime(0.01, now);
-      gain.gain.linearRampToValueAtTime(0.18, now + 0.02);
-      gain.gain.setValueAtTime(0.18, now + 0.22);
+      gain.gain.setValueAtTime(0.001, now);
+      gain.gain.linearRampToValueAtTime(volume, now + 0.02);
+      gain.gain.setValueAtTime(volume, now + 0.22);
       gain.gain.exponentialRampToValueAtTime(0.001, now + 0.34);
 
       osc.connect(filter);
@@ -191,6 +192,49 @@ class TaxibeSoundEngine {
     g.connect(ctx.destination);
     src.start(now);
     src.stop(now + 0.45);
+  }
+
+  /** Tôle froissée et verre brisé ; speed : vitesse du choc (m/s) */
+  public playCrash(speed: number) {
+    this.playLavakaHit(speed);
+    const ctx = this.getContext();
+    if (!ctx) return;
+    const k = Math.min(1, speed / 14);
+    const now = ctx.currentTime;
+    for (const [type, freq, delay, length, vol] of [
+      ['lowpass', 900, 0, 0.45, 0.5],
+      ['highpass', 4200, 0.05, 0.55, 0.22]
+    ] as const) {
+      const src = ctx.createBufferSource();
+      src.buffer = this.getNoise(ctx);
+      const filter = ctx.createBiquadFilter();
+      filter.type = type;
+      filter.frequency.value = freq;
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(vol * k, now + delay);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + delay + length);
+      src.connect(filter).connect(gain).connect(ctx.destination);
+      src.start(now + delay);
+      src.stop(now + delay + length);
+    }
+  }
+
+  /** Un « pin-pon » de sirène, plus faible de loin */
+  public playSiren(distance: number) {
+    const ctx = this.getContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(435, now);
+    osc.frequency.setValueAtTime(580, now + 0.45);
+    gain.gain.setValueAtTime(0.14 / (1 + distance / 25), now);
+    gain.gain.setValueAtTime(0.14 / (1 + distance / 25), now + 0.85);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.9);
+    osc.connect(gain).connect(ctx.destination);
+    osc.start(now);
+    osc.stop(now + 0.9);
   }
 
   // Receveur whistle when arriving at a stop

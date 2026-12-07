@@ -12,8 +12,10 @@ import {
 } from './proceduralTextures';
 import { RoadQuery } from './vehiclePhysics';
 import { ArticulatedPersonRig, createArticulatedPerson, createZebuCart } from './malagasyCharacters';
-import { STADIUM_RX, STADIUM_RZ, type TanaSectors, lakePlacement, makeLakeBasin } from './tanaGeo';
+import { STADIUM_RX, STADIUM_RZ, type TanaSectors, isOpenLand, lakePlacement, makeLakeBasin } from './tanaGeo';
 import { mergeRigid } from './mergeRigid';
+import { newPerson, type Person } from './people';
+import type { Obstacle } from './city/cityStreamer';
 import { crossingZs, ikopaLevel, makeGroundHeight, makeTerrainSampler, terrainRelief } from './roadOverhaul';
 import { createSignTexture } from './realMap/realMapTextures';
 import { leafCrown, leafMaterial } from './streetProps';
@@ -146,10 +148,9 @@ export interface StopVisual {
   malagasyCall: string;
   zPos: number;
   isTerminus: boolean;
-  waitingRigs: ArticulatedPersonRig[];
-  waitingHomePos: THREE.Vector3[];
+  /** Ceux qui attendent un taxibe de l'aller (1, trottoir −x) ou du retour (−1) */
+  waiting: Record<1 | -1, Person[]>;
   alightingRigs: ArticulatedPersonRig[];
-  zoneMesh: THREE.Mesh;
   boardedThisLap: boolean;
   alightedThisLap: boolean;
   gpsCoords: string;
@@ -178,6 +179,7 @@ function buildContinuousRoadAndTerrain(
   line: TaxibeLine,
   road: RoadQuery,
   routeLength: number,
+  solids: Obstacle[],
   tana?: TanaWorldHints
 ): { roadMat: THREE.MeshStandardMaterial; isCobble: boolean } {
   const zStart = ROAD_Z_START;
@@ -264,10 +266,12 @@ function buildContinuousRoadAndTerrain(
   dashMesh.instanceMatrix.needsUpdate = true;
   worldGroup.add(dashMesh);
 
-  // Passages piétons : après chaque arrêt et là où les gens traversent (RN7 : des zébus, sans bandes)
+  // Passages piétons : après chaque arrêt et là où les gens traversent (RN7 et rizières : des zébus, sans bandes)
   const stopZs = tana ? Object.values(tana.stopZ) : line.stops.map((s) => s.distanceMeters);
   const zebraGeo = new THREE.PlaneGeometry(0.55, 2.2);
-  const zebraZs = stopZs.map((sz) => sz + 11.5).concat(line.id === 'kofmad-rn7' ? [] : crossingZs(routeLength));
+  const zebraZs = stopZs.map((sz) => sz + 11.5).concat(
+    crossingZs(routeLength).filter((z) => line.id !== 'kofmad-rn7' && !isOpenLand(tana?.sectors, z))
+  );
   const zebraCount = zebraZs.length * 9;
   if (zebraCount > 0) {
     const zebraMesh = new THREE.InstancedMesh(zebraGeo, roadPaintMaterial(0xdedad1), zebraCount);
@@ -388,6 +392,7 @@ function buildContinuousRoadAndTerrain(
         dummy.position.set(lp.x - lp.side * 0.45, lp.y + 6.15, lp.z);
         dummy.updateMatrix();
         lampHeadMesh.setMatrixAt(i, dummy.matrix);
+        solids.push({ x: lp.x, z: lp.z, r: 0.13 });
       });
       poleMesh.instanceMatrix.needsUpdate = true;
       lampHeadMesh.instanceMatrix.needsUpdate = true;
@@ -506,7 +511,7 @@ function buildContinuousRoadAndTerrain(
         const w = lakeBasinW(wx, wz);
         e = e * (1 - w) + 0.05 * w;
       }
-      if (line.hasRicePaddies && off < -12 && h < -1.7) e = 0.04;
+      if (line.hasRicePaddies && (tana ? Math.abs(off) > 12 : off < -12) && h < -1.7) e = 0.04;
       tEarth.push(Math.min(1, Math.max(0, e)));
     }
 
@@ -1195,15 +1200,19 @@ export function buildMalagasyWorld(
   potholeField: PotholeField;
   roadSurfaceY: (x: number, z: number) => number;
   particles: ParticleSystem;
+  /** Poteaux, bornes et arbres des trottoirs : le taxibe s'y cogne */
+  solids: Obstacle[];
 } {
   const worldGroup = new THREE.Group();
   scene.add(worldGroup);
+  const solids: Obstacle[] = [];
 
   const { roadMat, isCobble } = buildContinuousRoadAndTerrain(
     worldGroup,
     line,
     road,
     routeLength,
+    solids,
     tana
   );
   const roadSurfaceY = makeRoadSurfaceSampler(road);
@@ -1386,6 +1395,7 @@ export function buildMalagasyWorld(
         tree.scale.setScalar(0.8 + tj * 0.55);
         tree.rotation.y = (tj - 0.6) * 1.4;
         worldGroup.add(tree);
+        solids.push({ x: tree.position.x, z: tree.position.z, r: 0.25 });
       });
 
       // RN7 Kilometer Posts
@@ -1401,13 +1411,20 @@ export function buildMalagasyWorld(
         kmPost.add(base, cap);
         kmPost.position.set(rX - 7.6, rY, z);
         worldGroup.add(kmPost);
+        solids.push({ x: rX - 7.6, z, r: 0.25 });
       }
+    }
+  }
+
+  if (tana) {
+    for (let z = tana.sectors.paddyStart + 40; z < tana.sectors.paddyEnd - 40; z += 24) {
+      for (let off = 21; off < 110; off += 13.5) plots.push(new THREE.Vector3(off, 0, z), new THREE.Vector3(-off, 0, z));
     }
   }
 
   // Rizières en terrasses : parcelles de niveau qui suivent la route, bordées de diguettes
   if (plots.length) {
-    const ground = makeTerrainSampler(line, road);
+    const ground = makeTerrainSampler(line, road, tana?.sectors);
     const box = new THREE.BoxGeometry(1, 1, 1);
     const banks = new THREE.InstancedMesh(box, new THREE.MeshStandardMaterial({ color: 0x8a7a4c, roughness: 0.95 }), plots.length);
     const crops = new THREE.InstancedMesh(box, new THREE.MeshStandardMaterial({ map: createRicePaddyTexture(), roughness: 0.5 }), plots.length);
@@ -1537,7 +1554,12 @@ export function buildMalagasyWorld(
     returnSign.position.set(sX + 7.6, sY + 3.25, sZ - 5.2);
     returnSign.rotation.y = yaw;
     // (pas de poteau planté sur l'aire d'une gare routière)
-    if (!inTerminusFootprint(roadTermini(road), sX + 7.6, sZ - 5.2)) worldGroup.add(returnPole, returnSign);
+    const postAt = (x: number, z: number) => {
+      const free = !inTerminusFootprint(roadTermini(road), x, z);
+      if (free) solids.push({ x, z, r: 0.1 });
+      return free;
+    };
+    if (postAt(sX + 7.6, sZ - 5.2)) worldGroup.add(returnPole, returnSign);
 
     const shelter = new THREE.Group();
     shelter.position.set(sX - 7.8, sY, sZ);
@@ -1567,23 +1589,24 @@ export function buildMalagasyWorld(
       shelter.add(post);
     });
     worldGroup.add(shelter);
-
-    // Waiting passengers
-    const waitingRigs: ArticulatedPersonRig[] = [];
-    const waitingHomePos: THREE.Vector3[] = [];
-    for (let pIdx = 0; pIdx < stop.waitingCount; pIdx++) {
-      const rig = createArticulatedPerson(pIdx + sIdx * 11, false);
-      const home = new THREE.Vector3(
-        sX - 7.1 - (pIdx % 2) * 0.68,
-        sY + 0.14,
-        sZ - 3.4 + pIdx * 1.1
-      );
-      rig.group.position.copy(home);
-      rig.group.rotation.y = Math.PI / 2;
-      worldGroup.add(rig.group);
-      waitingRigs.push(rig);
-      waitingHomePos.push(home);
+    for (const [px, pz] of [[0.4, 5.2], [-1.3, -1.8], [-1.3, 1.8]]) {
+      postAt(shelter.position.x + px * Math.cos(yaw) + pz * Math.sin(yaw), sZ - px * Math.sin(yaw) + pz * Math.cos(yaw));
     }
+
+    // Passagers des deux sens, chacun sur son trottoir ; au bout de la ligne, du seul côté où l'on arrive
+    const waitingFor = (dir: 1 | -1): Person[] => {
+      if (dir === 1 ? sZ < 60 : sZ > routeLength - 60) return [];
+      return Array.from({ length: stop.waitingCount }, (_, i) => {
+        const z = sZ + dir * (i - 3.6);
+        const off = -dir * (7.3 + (i % 2) * 0.6);
+        const m = road.getRoadSlopeX(z);
+        const len = Math.hypot(m, 1);
+        const home = new THREE.Vector3(road.getRoadX(z) + off / len, 0, z - (m * off) / len);
+        const p = newPerson(createArticulatedPerson(i + sIdx * 11 + (dir === 1 ? 0 : 5)), home, (dir * Math.PI) / 2);
+        worldGroup.add(p.obj);
+        return p;
+      });
+    };
 
     // Alighting passenger rigs
     const alightingRigs: ArticulatedPersonRig[] = [];
@@ -1601,10 +1624,8 @@ export function buildMalagasyWorld(
       malagasyCall: stop.malagasyCall,
       zPos: sZ,
       isTerminus: sIdx === line.stops.length - 1,
-      waitingRigs,
-      waitingHomePos,
+      waiting: { 1: waitingFor(1), [-1]: waitingFor(-1) },
       alightingRigs,
-      zoneMesh,
       boardedThisLap: false,
       alightedThisLap: false,
       gpsCoords: stop.gpsCoords
@@ -1744,5 +1765,5 @@ export function buildMalagasyWorld(
     }
   };
 
-  return { stopVisuals, potholeField, roadSurfaceY, particles };
+  return { stopVisuals, potholeField, roadSurfaceY, particles, solids };
 }

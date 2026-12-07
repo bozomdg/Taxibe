@@ -11,11 +11,13 @@
 //    rebroadcasts.
 //  - Each player owns their own vehicle snapshot (position, speed,
 //    horn). This is standard for cooperative driving games.
+//  - Traffic cars and crossings belong to the nearest player, who sends
+//    them in the snapshot; the others follow. See `nearest` in roadEvents.
 //  - Chat and horn events are rate-limited on the host side.
 //
 // Wire version. Bump when breaking changes land so we can refuse old
 // clients cleanly instead of showing weird behavior.
-export const PROTOCOL_VERSION = 1;
+export const PROTOCOL_VERSION = 2;
 
 /** Short, human-readable room code derived from the host peer ID. */
 export const ROOM_CODE_LEN = 6;
@@ -48,6 +50,51 @@ export interface PlayerSnapshot {
   steerAngle: number;
   /** Monotonic wall-clock ms, used for interpolation / staleness. */
   tSent: number;
+  vehicle: string;
+  /** Bandeau peint au garage (#rrggbb) */
+  paint: string;
+  passengers: number;
+  /** Voitures que ce joueur conduit autour de lui : [rang, z, écart, vitesse, sens, travers, mètres au rond-point ou -1] */
+  cars: number[][];
+  /** Traversées en cours autour de lui : [rang, avancement 0..1, sens] */
+  crossings: number[][];
+  /** Personnes qu'il vient de renverser : [numéro du choc, rang, x, z, vx, vz, côté] */
+  hits: number[][];
+  /** Arrêt où montent ses passagers : [arrêt, sens, secondes, descendus, masque de ceux qui montent] */
+  boarding: number[] | null;
+  /** Police lancée après lui : [contrôle d'origine, poursuite en cours 0/1, puis comme `cars` sans le rang] */
+  police: number[] | null;
+}
+
+/** Ce que le jeu fournit ; la couche réseau ajoute l'identité et l'heure */
+export type LocalSnapshot = Omit<PlayerSnapshot, 'id' | 'tSent'>;
+
+const isRow = (v: unknown, width: number): v is number[] => Array.isArray(v) && v.length === width && v.every(Number.isFinite);
+const rows = (v: unknown, width: number): number[][] => (Array.isArray(v) ? v.slice(0, 120).filter((r) => isRow(r, width)) : []);
+
+/** Relit l'état envoyé par un autre joueur ; null s'il est inutilisable. Un nombre invalide casserait l'affichage de tout le monde. */
+export function readSnapshot(raw: unknown, id: string): PlayerSnapshot | null {
+  const s = raw as PlayerSnapshot | null;
+  if (!s || ![s.z, s.laneOffset, s.yaw, s.vForward, s.steerAngle, s.tSent].every(Number.isFinite)) return null;
+  return {
+    id,
+    z: s.z,
+    laneOffset: s.laneOffset,
+    yaw: s.yaw,
+    vForward: s.vForward,
+    routeDir: s.routeDir === -1 ? -1 : 1,
+    braking: s.braking === true,
+    steerAngle: s.steerAngle,
+    tSent: s.tSent,
+    vehicle: String(s.vehicle).slice(0, 48),
+    paint: /^#[0-9a-f]{6}$/i.test(s.paint) ? s.paint : '#1D7EC2',
+    passengers: Number.isFinite(s.passengers) ? s.passengers : 0,
+    cars: rows(s.cars, 7),
+    crossings: rows(s.crossings, 3),
+    hits: rows(s.hits, 7),
+    boarding: isRow(s.boarding, 5) ? s.boarding : null,
+    police: isRow(s.police, 8) ? s.police : null
+  };
 }
 
 export interface PlayerProfile {

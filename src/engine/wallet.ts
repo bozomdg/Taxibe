@@ -5,6 +5,8 @@ export type PartId = 'engine' | 'suspension' | 'tyres';
 /** Caisse et atelier du joueur, gardés d'une partie à l'autre dans le navigateur. */
 export interface Save {
   ariary: number;
+  /** Trosa : ce que la caisse n'a pas pu payer, ou l'argent emprunté */
+  debt: number;
   /** Niveau des pièces montées, par véhicule */
   levels: Record<string, Partial<Record<PartId, number>>>;
   /** Couleur de bandeau choisie, par véhicule */
@@ -47,12 +49,23 @@ export const PARTS: Part[] = [
 ];
 
 const KEY = 'taxibe:save:v1';
-const NEW_GAME: Save = { ariary: 3600, levels: {}, paint: {} };
+const NEW_GAME: Save = { ariary: 3600, debt: 0, levels: {}, paint: {} };
+
+export const LOAN = 20000;
+/** Au-delà de cette dette, plus personne ne prête */
+export const LOAN_LIMIT = 60000;
+/** Au-delà de cette dette, toute la recette est saisie, et les intérêts ne montent plus */
+export const SEIZURE_DEBT = 150000;
+/** Intérêts pris à chaque terminus */
+export const INTEREST = 0.05;
 
 export function parseSave(raw: string | null): Save {
   try {
     const save = JSON.parse(raw ?? 'null');
-    if (Number.isFinite(save?.ariary) && save.levels && save.paint) return save;
+    if (Number.isFinite(save?.ariary) && save.levels && save.paint) {
+      // Les sauvegardes d'avant les dettes n'ont pas ce champ
+      return { ...save, debt: Number.isFinite(save.debt) ? Math.max(0, save.debt) : 0 };
+    }
   } catch {
     /* sauvegarde illisible : nouvelle partie */
   }
@@ -76,8 +89,29 @@ export function storeSave(save: Save): void {
   }
 }
 
-/** Recette (montant positif) ou amende (négatif) ; la caisse ne descend pas sous zéro. */
-export const earn = (save: Save, amount: number): Save => ({ ...save, ariary: Math.max(0, save.ariary + amount) });
+/** Recette (montant positif), dont une part rembourse la dette ; ou dépense forcée (négatif) : ce que la caisse n'a pas devient une dette. */
+export function earn(save: Save, amount: number): Save {
+  if (amount < 0) {
+    const left = save.ariary + amount;
+    return { ...save, ariary: Math.max(0, left), debt: save.debt + Math.max(0, -left) };
+  }
+  return repay({ ...save, ariary: save.ariary + amount }, save.debt > SEIZURE_DEBT ? amount : Math.round(amount / 2));
+}
+
+export function repay(save: Save, amount: number): Save {
+  const paid = Math.min(amount, save.ariary, save.debt);
+  return { ...save, ariary: save.ariary - paid, debt: save.debt - paid };
+}
+
+export const canBorrow = (save: Save): boolean => save.debt + LOAN <= LOAN_LIMIT;
+
+export const borrow = (save: Save): Save =>
+  canBorrow(save) ? { ...save, ariary: save.ariary + LOAN, debt: save.debt + LOAN } : save;
+
+export const addInterest = (save: Save): Save => ({
+  ...save,
+  debt: save.debt + Math.round(Math.min(save.debt, SEIZURE_DEBT) * INTEREST)
+});
 
 /** Achat : rend la sauvegarde inchangée si la caisse ne suffit pas. */
 export const pay = (save: Save, price: number, bought: Partial<Save> = {}): Save =>
@@ -97,7 +131,7 @@ export function buyPart(save: Save, vehicleId: string, part: Part): Save {
 export const repaint = (save: Save, vehicleId: string, hex: string): Save =>
   pay(save, PAINT_PRICE, { paint: { ...save.paint, [vehicleId]: hex } });
 
-export const repairPrice = (suspensionHealth: number): number => (100 - suspensionHealth) * 80;
+export const repairPrice = (suspensionHealth: number): number => (100 - suspensionHealth) * 150;
 
 /** Véhicule tel qu'il roule : valeurs d'usine + pièces montées + peinture. */
 export function tune(vehicle: TaxibeVehicleSpec, save: Save): TaxibeVehicleSpec {

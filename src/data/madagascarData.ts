@@ -17,7 +17,7 @@ export interface TaxibeLine {
   bannerColor: string;
   bannerHex: string;
   fareAriary: number;
-  difficulty: 'Urbain Dense' | 'Collines & Pavés' | 'Route Nationale RN7';
+  difficulty: 'Urbain Dense' | 'Collines & Pavés' | 'Route Nationale RN7' | 'Longue Ligne & Voie Rapide';
   skyTopHex: string;
   skyHorizonHex: string;
   groundHex: string;
@@ -237,6 +237,131 @@ export const TAXIBE_LINES: TaxibeLine[] = [
         landmark: 'Campus Universitaire d’Antananarivo',
         gpsCoords: '-18.9158, 47.5529',
         biomeNote: 'Colline estudiantine avec vue sur les rizières de l’Ikopa'
+      }
+    ]
+  },
+  {
+    id: 'ligne-d',
+    number: 'D',
+    name: 'Soarano ↔ Talatamaty ↔ Aéroport d’Ivato',
+    subtitle: 'La plus longue ligne : 18 km, des embouteillages d’Andraharo à la voie rapide dans les rizières',
+    bannerColor: 'Bleu Aéroport',
+    bannerHex: '#2563EB',
+    fareAriary: 1000,
+    difficulty: 'Longue Ligne & Voie Rapide',
+    skyTopHex: '#2563EB',
+    skyHorizonHex: '#FCD9A8',
+    groundHex: '#9A3B26',
+    roadHex: '#57575A',
+    hasJacarandas: false,
+    hasRicePaddies: true,
+    hasLakeAnosy: false,
+    hilliness: 0.35,
+    potholeDensity: 0.45,
+    trafficDensity: 0.65,
+    gpsCenter: '-18.8506° S, 47.5000° E',
+    description:
+      'Quittez la gare de Soarano, traversez Antanimena et Andraharo, montez à Antanety, passez Ambohibao et Talatamaty, puis filez sur la voie rapide au milieu des rizières jusqu’à l’aéroport d’Ivato. 18 km : billet plus cher, mais trois contrôles de police, des zébus sur la route et du gasoil à prévoir.',
+    stops: [
+      {
+        id: 'stop-soarano',
+        name: 'Soarano (Terminus)',
+        malagasyCall: 'Ivato e! Ivato seranam-piaramanidina! Mbola misy toerana!',
+        distanceMeters: 0,
+        waitingCount: 8,
+        landmark: 'Gare de Soarano',
+        gpsCoords: '-18.901958, 47.5222',
+        biomeNote: 'Ville basse, au bout de l’avenue de l’Indépendance'
+      },
+      {
+        id: 'stop-antanimena',
+        name: 'Antanimena',
+        malagasyCall: 'Antanimena e! Mandrosoa any aoriana tompoko ô!',
+        distanceMeters: 999,
+        waitingCount: 6,
+        landmark: 'Carrefour d’Antanimena',
+        gpsCoords: '-18.894567, 47.521809',
+        biomeNote: 'Bureaux, commerces et rues serrées'
+      },
+      {
+        id: 'stop-andraharo',
+        name: 'Andraharo (Zone industrielle)',
+        malagasyCall: 'Andraharo e! Misy miala eto ve?',
+        distanceMeters: 2958,
+        waitingCount: 7,
+        landmark: 'Usines et entrepôts d’Andraharo',
+        gpsCoords: '-18.886182, 47.510174',
+        biomeNote: 'Longue ligne droite très chargée'
+      },
+      {
+        id: 'stop-antanety',
+        name: 'Antanety',
+        malagasyCall: 'Antanety! Tazony mafy fa miakatra ny lalana!',
+        distanceMeters: 4857,
+        waitingCount: 5,
+        landmark: 'Début de la montée d’Antanety',
+        gpsCoords: '-18.873058, 47.499339',
+        biomeNote: 'La route grimpe de 20 m vers Ambohimanandray'
+      },
+      {
+        id: 'stop-avaratetezana',
+        name: 'Avaratetezana',
+        malagasyCall: 'Avaratetezana! Misy toerana malalaka!',
+        distanceMeters: 6932,
+        waitingCount: 5,
+        landmark: 'Bas de la descente',
+        gpsCoords: '-18.863096, 47.48556',
+        biomeNote: 'Creux entre deux collines'
+      },
+      {
+        id: 'stop-ambohibao',
+        name: 'Ambohibao',
+        malagasyCall: 'Ambohibao e! Mijanona eto ny maro!',
+        distanceMeters: 8896,
+        waitingCount: 7,
+        landmark: 'Carrefour d’Ambohibao',
+        gpsCoords: '-18.848328, 47.47751',
+        biomeNote: 'Banlieue nord, villas et marchands de bord de route'
+      },
+      {
+        id: 'stop-talatamaty',
+        name: 'Talatamaty',
+        malagasyCall: 'Talatamaty! Mandrosoa, mbola misy toerana!',
+        distanceMeters: 10814,
+        waitingCount: 7,
+        landmark: 'Carrefour de Talatamaty',
+        gpsCoords: '-18.840297, 47.461768',
+        biomeNote: 'Dernier grand quartier avant la plaine'
+      },
+      {
+        id: 'stop-mandriambero',
+        name: 'Mandriambero (Voie rapide)',
+        malagasyCall: 'Mandriambero! Hiditra ny lalam-be mankany Ivato isika izao!',
+        distanceMeters: 12901,
+        waitingCount: 5,
+        landmark: 'Entrée de la voie rapide d’Ivato',
+        gpsCoords: '-18.828525, 47.451089',
+        biomeNote: 'La ville s’arrête, les rizières commencent'
+      },
+      {
+        id: 'stop-soamanandray',
+        name: 'Soamanandray',
+        malagasyCall: 'Soamanandray! Misy miala eto amin’ny tanimbary ve?',
+        distanceMeters: 15089,
+        waitingCount: 3,
+        landmark: 'Arrêt au milieu des rizières',
+        gpsCoords: '-18.81218, 47.462454',
+        biomeNote: 'Plaine ouverte, zébus et paysans au travail'
+      },
+      {
+        id: 'stop-ivato',
+        name: 'Aéroport d’Ivato (Terminus)',
+        malagasyCall: 'Ivato seranam-piaramanidina! Terminus, aza adino ny entana!',
+        distanceMeters: 17882,
+        waitingCount: 9,
+        landmark: 'Aérogare internationale d’Ivato',
+        gpsCoords: '-18.799256, 47.478276',
+        biomeNote: 'Aérogare, tour de contrôle et avions sur le tarmac'
       }
     ]
   },

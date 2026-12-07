@@ -11,7 +11,7 @@ import {
   wheelForce
 } from './drivetrain';
 import { HoleImpact, PotholeField, WheelHoleContact } from './road/potholes';
-import { type Terminus, clampToTerminus, terminusZoneAt } from './terminus';
+import { LANE_LIMIT, type Terminus, clampToTerminus, terminusZoneAt } from './terminus';
 
 export type GearLabel = 'R' | 'N' | '1' | '2' | '3' | '4' | '5';
 
@@ -42,6 +42,8 @@ export interface VehiclePhysicsState {
   cornerDisp: [number, number, number, number];
   cornerVel: [number, number, number, number];
   wheelTravel: [number, number, number, number];
+  /** Hauteur gagnée par chaque roue montée sur le trottoir (m) */
+  kerb: [number, number, number, number];
 
   /** Resulting sprung chassis body dynamics */
   chassisHeave: number;
@@ -101,6 +103,7 @@ export function createInitialPhysicsState(startZ = 40, startLane = -2.6): Vehicl
     cornerDisp: [0, 0, 0, 0],
     cornerVel: [0, 0, 0, 0],
     wheelTravel: [0, 0, 0, 0],
+    kerb: [0, 0, 0, 0],
     chassisHeave: 0,
     chassisPitch: 0,
     chassisRoll: 0,
@@ -108,7 +111,7 @@ export function createInitialPhysicsState(startZ = 40, startLane = -2.6): Vehicl
     roadGradePercent: 0,
     surfaceType: 'asphalt',
     suspensionHealth: 100,
-    fuelPercent: 96,
+    fuelPercent: 60,
     isReversing: false,
     reverseReady: false,
     isDrifting: false,
@@ -135,6 +138,9 @@ export interface StepResult {
 const HEADING_LIMIT = 0.95;
 /** Au-delà de ce cap relatif, dans une gare, le taxibe roule dans l'autre sens */
 const FLIP_HEADING = 2.3;
+/** Bordure du trottoir au-dessus de la chaussée (m), gravie ou descendue à KERB_CLIMB m/s */
+const KERB_HEIGHT = 0.12;
+const KERB_CLIMB = 1.6;
 /** Vitesse perdue en raclant une bordure, par m/s d'appui contre elle */
 export const CURB_SCRAPE = 0.6;
 const wrapPi = (a: number) => a - Math.PI * 2 * Math.round(a / (Math.PI * 2));
@@ -166,7 +172,9 @@ export function stepVehiclePhysics(
   /** Position des roues dans le repère du véhicule [x, z] (AvG, AvD, ArG, ArD) */
   wheelLocal?: ReadonlyArray<readonly [number, number]>,
   /** Gares routières des terminus (rond-point de demi-tour) */
-  termini?: readonly Terminus[]
+  termini?: readonly Terminus[],
+  /** Écart maximal entre le taxibe et l'axe de la route : plus que LANE_LIMIT là où l'on peut monter sur le trottoir */
+  laneLimit: (z: number) => number = () => LANE_LIMIT
 ): StepResult {
   const subSteps = 3;
   const subDt = Math.min(dt, 0.05) / subSteps;
@@ -290,7 +298,7 @@ export function stepVehiclePhysics(
       Math.min(1, subDt * reactionSpeed)
     );
 
-    const effectiveThrottle = state.delayedThrottle > 0.45;
+    const effectiveThrottle = state.delayedThrottle > 0.45 && state.fuelPercent > 0;
     const effectiveBrake = state.delayedBrake > 0.45;
 
     let drunkSwerve = 0;
@@ -462,7 +470,7 @@ export function stepVehiclePhysics(
       state.headingRel = THREE.MathUtils.clamp(state.headingRel, -HEADING_LIMIT, HEADING_LIMIT);
     }
 
-    const maxLane = 6.2;
+    const maxLane = laneLimit(state.z);
     if (zone) {
       // Voie d'accès, aire de la gare ou anneau du rond-point : bordures tout autour
       const x0 = road.getRoadX(state.z) + state.laneOffset;
@@ -508,7 +516,8 @@ export function stepVehiclePhysics(
     state.wheelSpin += (state.vForward / wheelRadius) * subDt;
 
     const fuelBurn = (0.0012 + (effectiveThrottle ? (state.rpm / 3500) * 0.0045 : 0)) * subDt;
-    state.fuelPercent = Math.max(0, state.fuelPercent - fuelBurn * 100 * 0.08);
+    // Un plein tient une dizaine de kilomètres
+    state.fuelPercent = Math.max(0, state.fuelPercent - fuelBurn * 100 * 0.25);
 
     // 8. Roues (masses non suspendues), nids-de-poule réels et suspensions indépendantes.
     //    Position monde de chaque roue = même transformation que le modèle affiché.
@@ -538,7 +547,7 @@ export function stepVehiclePhysics(
         sinY * fSign,
         cosY * fSign,
         wheelRadius,
-        state.cornerDisp[w],
+        state.cornerDisp[w] - state.kerb[w],
         subDt,
         impacts
       );
@@ -556,10 +565,29 @@ export function stepVehiclePhysics(
         }
       }
 
+      // Bordure du trottoir : la roue cogne, puis monte ou descend
+      const offRoad = !zone && Math.abs(wx - road.getRoadX(wz)) > LANE_LIMIT * Math.hypot(slopeX, 1);
+      const climb = (offRoad ? KERB_HEIGHT : 0) - state.kerb[w];
+      if (Math.abs(climb) === KERB_HEIGHT && absV > 1) {
+        impacts.push({
+          wheel: w,
+          kind: climb > 0 ? 'edge' : 'drop',
+          strength: Math.min(2.9, 0.8 + absV * 0.14),
+          wet: false,
+          rim: 0,
+          x: wx,
+          y: road.getRoadY(wz),
+          z: wz
+        });
+        if (climb > 0) state.vForward *= 0.96;
+      }
+      if (Math.abs(climb) <= KERB_CLIMB * subDt) state.kerb[w] = offRoad ? KERB_HEIGHT : 0;
+      else state.kerb[w] += Math.sign(climb) * KERB_CLIMB * subDt;
+
       const phase = state.z * 2.1 + w * 1.7;
       const roadBump =
         Math.sin(phase) * Math.cos(phase * 0.43) * roughnessAmp * Math.min(1, absV / 4);
-      const wy = state.wheels.y[w];
+      const wy = state.wheels.y[w] + state.kerb[w];
       const wvy = state.wheels.vy[w];
       // Amortisseur dégressif : ferme pour tenir la caisse, il s'ouvre sur les chocs secs
       const rel = state.cornerVel[w] - wvy;
@@ -574,7 +602,7 @@ export function stepVehiclePhysics(
       const bump = wy - state.cornerDisp[w] - 0.12;
       if (bump > 0) {
         state.cornerDisp[w] += BUMP_SHARE * bump;
-        state.wheels.y[w] = wy - (1 - BUMP_SHARE) * bump;
+        state.wheels.y[w] -= (1 - BUMP_SHARE) * bump;
         if (wvy > state.cornerVel[w]) {
           const vc = state.cornerVel[w] + BUMP_SHARE * (wvy - state.cornerVel[w]);
           state.cornerVel[w] = vc;
@@ -589,7 +617,7 @@ export function stepVehiclePhysics(
         if (state.cornerVel[w] < 0) state.cornerVel[w] = 0;
       }
       // Roue affichée : le pneu s'écrase mais la jante ne traverse pas le sol
-      state.wheelTravel[w] = Math.max(state.wheels.y[w], state.wheels.ground[w] - 0.015) + roadBump * 0.7;
+      state.wheelTravel[w] = Math.max(state.wheels.y[w], state.wheels.ground[w] - 0.015) + roadBump * 0.7 + state.kerb[w];
     }
 
     // Dégâts : seuls les vrais chocs de bord abîment les amortisseurs (et un coup de

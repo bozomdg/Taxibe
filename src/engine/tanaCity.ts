@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { TAXIBE_LINES, type TaxibeLine } from '../data/madagascarData';
-import { type RouteFrame, TANA_LANDMARKS, LAKE_D, LAKE_W, lakePlacement, makeLakeBasin, stadiumPlacement } from './tanaGeo';
+import { type RouteFrame, TANA_LANDMARKS, LAKE_D, LAKE_W, isOpenLand, lakePlacement, makeLakeBasin, stadiumPlacement } from './tanaGeo';
 import { glowMaterial } from './render/atmosphere';
 import { mergeRigid } from './mergeRigid';
 import { createRoofTileTexture, createWaterMaterial } from './proceduralTextures';
@@ -71,15 +71,20 @@ const rovaSites = new WeakMap<RouteFrame, RovaSite>();
 /**
  * Un seul site pour la colline, le palais, l'emprise des monuments et le tapis urbain.
  * Choisi pour qu'on voie le palais en roulant : au-dessus du lac Anosy (119), entre le stade et
- * Andohalo (194). Seul le dôme émerge du relief (vers 75 % du rayon) ; sur la 194 la rue monte
- * fort, il est donc plus petit et plus loin pour ne sortir du sol qu'à 60 m de la chaussée.
+ * Andohalo (194), derrière Soarano en rentrant d'Ivato (D).
+ * Seul le dôme émerge du relief (vers 75 % du rayon) ; sur la 194 la rue monte fort, il est donc
+ * plus petit et plus loin pour ne sortir du sol qu'à 60 m de la chaussée.
  */
 export function tanaRovaSite(frame: RouteFrame): RovaSite {
   const cached = rovaSites.get(frame);
   if (cached) return cached;
   const road = frame.road;
   const [z, off, sx, sz, rise] =
-    frame.lineId === 'ligne-119' ? [frame.sectors.lakeZ + 324, -205, 205, 195, 48] : [frame.sectors.stadiumZ + 558, -230, 160, 150, 40];
+    frame.lineId === 'ligne-119'
+      ? [frame.sectors.lakeZ + 324, -205, 205, 195, 48]
+      : frame.lineId === 'ligne-194'
+        ? [frame.sectors.stadiumZ + 558, -230, 160, 150, 40]
+        : [-420, -230, 160, 150, 40];
   const sy = 130;
   const rot = 0.45;
   const m = road.getRoadSlopeX(z);
@@ -542,6 +547,80 @@ function createPavillonsAnalakely(): {
   return { group, parasols: parasolMats, parasolColors };
 }
 
+/** Aéroport d'Ivato : aérogare à gauche de la route, tour, avions et piste à droite (origine au centre du dernier rond-point) */
+function createIvatoAirport(): THREE.Group {
+  const g = new THREE.Group();
+  const std = (color: number, roughness = 0.8) => new THREE.MeshStandardMaterial({ color, roughness, side: THREE.DoubleSide });
+  const white = std(0xf1f3f4, 0.6);
+  const concrete = std(0xa9a79f, 0.95);
+  const tarmac = std(0x4c4e51, 0.95);
+  const red = std(0xc8202f, 0.5);
+  const green = std(0x0b7a3e, 0.5);
+  const glass = glowMaterial(0x6f9db5, 0xffd166);
+  const put = (parent: THREE.Object3D, geo: THREE.BufferGeometry, mat: THREE.Material, x: number, y: number, z: number) => {
+    const m = new THREE.Mesh(geo, mat);
+    m.position.set(x, y, z);
+    m.castShadow = m.receiveShadow = true;
+    parent.add(m);
+  };
+  const slab = (w: number, d: number) => new THREE.PlaneGeometry(w, d).rotateX(-Math.PI / 2);
+
+  // Aérogare vitrée sous cinq voûtes
+  put(g, slab(96, 18), concrete, 63, 0.02, 30);
+  put(g, new THREE.BoxGeometry(90, 7.5, 22), white, 62, 3.75, 50);
+  put(g, new THREE.BoxGeometry(86, 5, 0.2), glass, 62, 3, 38.95);
+  for (let x = 19; x <= 105; x += 4.3) put(g, new THREE.BoxGeometry(0.25, 5, 0.3), white, x, 3, 38.85);
+  for (let i = 0; i < 5; i++) {
+    put(g, new THREE.CylinderGeometry(13, 13, 30, 12, 1, true, -0.76, 1.52).rotateX(-Math.PI / 2), white, 26 + i * 18, -1.9, 49);
+  }
+  const cv = document.createElement('canvas');
+  cv.width = 1024;
+  cv.height = 80;
+  const c = cv.getContext('2d')!;
+  c.fillStyle = '#0f3d73';
+  c.fillRect(0, 0, 1024, 80);
+  c.fillStyle = '#ffffff';
+  c.font = 'bold 56px sans-serif';
+  c.textAlign = 'center';
+  c.textBaseline = 'middle';
+  c.fillText('SERANAM-PIARAMANIDINA IVATO', 512, 43, 980);
+  const signTex = new THREE.CanvasTexture(cv);
+  signTex.colorSpace = THREE.SRGBColorSpace;
+  put(g, new THREE.PlaneGeometry(46, 3.6).rotateY(Math.PI), new THREE.MeshBasicMaterial({ map: signTex }), 50, 12.6, 35);
+  for (const x of [32, 50, 68]) put(g, new THREE.CylinderGeometry(0.15, 0.15, 12, 6), white, x, 6, 35.3);
+
+  // Tour de contrôle
+  put(g, new THREE.CylinderGeometry(2.5, 3.4, 25, 12), white, -36, 12.5, 46);
+  put(g, new THREE.CylinderGeometry(4.8, 3.6, 3.4, 8), glass, -36, 26.7, 46);
+  put(g, new THREE.CylinderGeometry(5.1, 5.1, 0.5, 8), white, -36, 28.6, 46);
+  put(g, new THREE.CylinderGeometry(0.1, 0.1, 6, 5), red, -36, 31.8, 46);
+
+  // Tarmac, piste parallèle à la route
+  put(g, slab(130, 120), concrete, -84, 0.02, 128);
+  put(g, slab(46, 780), tarmac, -240, 0.02, 420);
+  for (let z = 60; z < 780; z += 60) put(g, slab(0.9, 30), white, -240, 0.06, z);
+
+  const outline = (pts: [number, number][], depth: number) =>
+    new THREE.ExtrudeGeometry(new THREE.Shape(pts.map(([a, b]) => new THREE.Vector2(a, b))), { depth, bevelEnabled: false });
+  const wing: [number, number][] = [[0, -3], [15, 3.4], [15, 5], [0, 2.6], [-15, 5], [-15, 3.4]];
+  for (const [x, z] of [[-44, 100], [-84, 112], [-124, 124]]) {
+    // Nez vers −z
+    const jet = new THREE.Group();
+    put(jet, new THREE.CapsuleGeometry(1.9, 27, 6, 14).rotateX(Math.PI / 2), white, 0, 3.5, 0);
+    put(jet, new THREE.BoxGeometry(3.74, 0.4, 23), glass, 0, 4, -1);
+    put(jet, outline(wing, 0.35).rotateX(Math.PI / 2), white, 0, 2.9, 0);
+    put(jet, outline(wing.map(([a, b]) => [a * 0.38, b * 0.5]), 0.2).rotateX(Math.PI / 2), white, 0, 4.6, 13.2);
+    put(jet, outline([[-9, 0], [-13.6, 6.4], [-15.6, 6.4], [-15, 0]], 0.3).rotateY(Math.PI / 2), red, -0.15, 4.8, 0);
+    for (const side of [-1, 1]) put(jet, new THREE.CylinderGeometry(0.95, 0.8, 3.4, 12).rotateX(Math.PI / 2), green, side * 5, 1.85, 0);
+    for (const [gx, gz] of [[0, -11], [-2.2, 1.5], [2.2, 1.5]]) put(jet, new THREE.CylinderGeometry(0.2, 0.35, 1.8, 8), tarmac, gx, 0.9, gz);
+    jet.position.set(x, 0, z);
+    jet.rotation.y = 0.5;
+    g.add(jet);
+  }
+  mergeRigid(g);
+  return g;
+}
+
 /** Géométries fusionnées pour jacarandas instanciés */
 function buildJacarandaTemplates(): {
   trunk: THREE.BufferGeometry;
@@ -589,7 +668,7 @@ export function tanaSkylineHills(frame: RouteFrame): SkylineHill[] {
     // Collines qui encadrent la vallée d'Antananarivo, repoussées tant que leur emprise
     // (élargie de 70 m) touche la route : elles restent un décor lointain
     const rot = (i % 7) * 0.4;
-    let lat = 135 + ((i * 53) % 240);
+    let lat = 135 + ((i * 53) % 240) + (isOpenLand(frame.sectors, z) ? 260 : 0);
     let x = road.getRoadX(z) + side * lat;
     let tries = 0;
     while (tries < 14 && !hillClear(x, z, sx, sz, rot)) {
@@ -628,6 +707,7 @@ export function tanaCrossStreets(line: TaxibeLine, frame: RouteFrame): { z: numb
     z <= 30 ||
     z >= L - 30 ||
     nearStop(z) ||
+    isOpenLand(S, z) ||
     (line.id === 'ligne-119' && z > S.tunnelStart - 95 && z < S.tunnelEnd + 95) ||
     inLake(z, side) ||
     (line.id === 'ligne-194' && side === -1 && Math.abs(z - S.stadiumZ) < 85);
@@ -650,6 +730,9 @@ export function tanaCrossStreets(line: TaxibeLine, frame: RouteFrame): { z: numb
   return out;
 }
 
+/** Gare de Soarano sur la ligne D : derrière le rond-point, face au taxibe qui rentre d'Ivato */
+const soaranoSpot = (frame: RouteFrame) => ({ x: frame.road.getRoadX(0) + 32, z: -88 });
+
 /** Emprises des monuments (monde) : aucune maison ne s'y pose */
 export function tanaLandmarkObstacles(line: TaxibeLine, frame: RouteFrame): Obstacle[] {
   const place = buildLandmarkPlacer(frame);
@@ -664,6 +747,7 @@ export function tanaLandmarkObstacles(line: TaxibeLine, frame: RouteFrame): Obst
     add('carlton', 30, 26);
   }
   if (line.id === 'ligne-194') add('cathedraleAndohalo', 29, 24);
+  if (line.id === 'ligne-d') out.push({ ...soaranoSpot(frame), r: 22 });
   const stadium = stadiumPlacement(frame.sectors, frame.road);
   if (stadium) out.push({ x: stadium.x, z: stadium.z, r: 60 });
   const rova = tanaRovaSite(frame);
@@ -751,6 +835,8 @@ export function buildTanaCity(
     for (let z = S.campusFrom; z < frame.totalLength - 60; z += 48) curbTree(z, -1, 1.0);
     // Les jacarandas du parvis du stade
     for (let z = S.stadiumZ - 48; z < S.stadiumZ + 80; z += 22) curbTree(z, -1, 0.9);
+  } else {
+    for (let z = 200; z < S.paddyStart - 40; z += 110) curbTree(z, Math.floor(z / 110) % 2 === 0 ? 1 : -1, 0.95);
   }
 
   // ---------- 5. LAC ANOSY EN FORME DE CŒUR (dans sa cuvette : tanaGeo.makeLakeBasin) ----------
@@ -1039,6 +1125,16 @@ export function buildTanaCity(
     cath.position.set(cd.x, cd.y + 0.05, cd.z);
     cath.rotation.y = cd.yaw + (cd.side > 0 ? -Math.PI / 2 : Math.PI / 2);
     group.add(cath);
+  }
+
+  if (line.id === 'ligne-d') {
+    const soarano = createGareSoarano();
+    const spot = soaranoSpot(frame);
+    soarano.position.set(spot.x, road.getRoadY(0), spot.z);
+    const airport = createIvatoAirport();
+    const end = roadTermini(road)![1];
+    airport.position.set(end.cx, end.y, end.cz);
+    group.add(soarano, airport);
   }
 
   return group;

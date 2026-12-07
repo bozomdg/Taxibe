@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import type { TaxibeLine } from '../../data/madagascarData';
 import type { RoadQuery } from '../vehiclePhysics';
-import { type RouteFrame, makeLakeBasin } from '../tanaGeo';
+import { type RouteFrame, isOpenLand, makeLakeBasin } from '../tanaGeo';
 import { makeGroundHeight } from '../roadOverhaul';
 import { WORLD_Z0, WORLD_Z_AFTER, inTerminusFootprint, roadTermini } from '../terminus';
 import { getHouseMaterial, TILE, WALL_BLOCK, WALL_BRICK, WALL_PLASTER, tileUV } from './houseAtlas';
@@ -212,6 +212,7 @@ export function createCityStreamer(
           const z1 = z + W;
           z = z1 + gap;
           if (run.ext ? z1 > run.b : zoneBlocked(z0 - 1, z1 + 1, side)) continue;
+          if (isOpenLand(S, z0) || isOpenLand(S, z1)) continue;
           const off = FRONT[row] + (row === 0 ? R() * 1.2 : R() * 1.6);
           const zc = (z0 + z1) / 2;
           if (blockedByObstacle(zc, side * (off + D / 2), Math.hypot(W, D) / 2)) continue;
@@ -242,6 +243,7 @@ export function createCityStreamer(
     const bE = sec?.behoririkaEnd ?? 3600;
     // Carte réelle : la colline du tunnel se bâtit (relief exact), le lac se teste par sa cuvette
     const blocked = (z: number, off: number) =>
+      isOpenLand(sec, z) ||
       (line.id === 'ligne-119' &&
         ((!sec && ((z > tS - 60 && z < tE + 60) || (z > lS && z < lE && Math.sign(off) === lakeSide))) || (z > bS && z < bE && off > 0))) ||
       (line.id === 'kofmad-rn7' && ((z > 170 && z < 370) || (off < 0 && z > 420 && z < 1300))) ||
@@ -447,7 +449,7 @@ export function createCityStreamer(
     for (const side of [-1, 1]) {
       for (let z = za; z < zb - 0.01; z += STEP) {
         const z2 = Math.min(zb, z + STEP);
-        if (tunnelCut(z) || tunnelCut(z2)) continue;
+        if (tunnelCut(z) || tunnelCut(z2) || isOpenLand(S, z)) continue;
         if (cross.some((c) => c.side === side && Math.abs(c.z - (z + z2) / 2) < 3.5)) continue;
         if (onPlaza((z + z2) / 2, side * 11.7, 2)) continue;
         const pts = [z, z2].map((zz) => {

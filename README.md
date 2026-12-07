@@ -16,10 +16,31 @@ Accède au jeu sur :
 - **Autre appareil sur le même Wi-Fi** : http://`<ton-IP-LAN>`:5173
   (récupère l'IP avec `ipconfig` sous Windows ; autorise le port 5173 dans le pare-feu Windows si Windows te le demande au premier lancement)
 
+## Les lignes
+
+| Ligne | Trajet | Longueur | Billet |
+|---|---|---|---|
+| **119** | 67 Ha Nord ↔ lac Anosy ↔ Ankatso | 11,3 km | 600 Ar |
+| **194** | Mahamasina ↔ Andohalo ↔ Ankatso | 3,4 km | 600 Ar |
+| **D** | Soarano ↔ Talatamaty ↔ aéroport d'Ivato | 17,9 km | 1 000 Ar |
+| **RN7** | Tana ↔ Antsirabe, en raccourci | 2,4 km | 1 000 Ar |
+
+Les lignes 119, 194 et D suivent les vraies rues : le tracé GPS est dans `src/engine/tanaGeo.ts`, les arrêts dans `src/data/madagascarData.ts`.
+
+## Règles du jeu
+
+Elles sont les mêmes en solo et à plusieurs.
+
+- **Recette :** chaque passager qui monte paie son billet. Repartir avant la fin de l'arrêt annule la montée.
+- **Accidents :** on peut rouler sur le trottoir et renverser les gens. La facture monte avec la vitesse : 29 000 Ar pour une personne touchée à 40 km/h, 59 000 Ar à 60 km/h. Une voiture cognée ne se paie que si on est en tort.
+- **Dette :** ce que la caisse ne peut pas payer devient une dette. La moitié de la recette la rembourse, et elle grossit de 5 % à chaque terminus. Au-delà de 150 000 Ar, toute la recette est saisie. L'onglet « Dette » du garage permet de rembourser, ou d'emprunter 20 000 Ar tant que la dette, prêt compris, ne dépasse pas 60 000 Ar.
+- **Police :** elle fouille et laisse repartir sans rien prendre si tout est en règle. Amendes : 20 000 Ar si on est ivre, 15 000 Ar après un accident grave, 30 000 Ar de plus si on a fui et qu'elle nous rattrape. On lui échappe en la semant ou en tenant une minute.
+- **Gasoil :** le plein coûte 6 000 Ar, aux stations du bord de route.
+
 ## Mode multijoueur (jusqu'à 8 joueurs par partie)
 
-- **Technologie** : WebRTC pair-à-pair via [PeerJS](https://peerjs.com/).
-- **Signalisation** : broker public gratuit `0.peerjs.com`. **Aucun serveur de jeu à héberger**.
+- **Même Wi-Fi (`npm run dev`)** : le serveur qui envoie la page relaie aussi la partie. Si la page s'ouvre, le multijoueur passe, même sans internet.
+- **Version publiée** : WebRTC pair-à-pair via [PeerJS](https://peerjs.com/), mise en relation par le broker public gratuit `0.peerjs.com`.
 - **Topologie** : étoile hôte-autoritaire. Le joueur qui crée la partie est l'hôte, les autres se connectent à lui.
 
 ### Flux de jeu
@@ -28,7 +49,7 @@ Accède au jeu sur :
 2. Il partage le code aux autres joueurs.
 3. Les autres cliquent **« Rejoindre »**, saisissent le code, attendent dans le lobby.
 4. L'hôte clique **« Démarrer la course »** → tout le monde entre dans la simulation en même temps.
-5. Chacun voit les autres taxibes en temps réel avec leur pseudo flottant.
+5. Tout le monde voit la même rue : mêmes voitures, mêmes piétons, et les arrêts, les accidents et les poursuites des autres. Un passager monte dans le premier taxibe arrivé.
 6. Klaxon, chat et quitter sont dans le panel **« Multi »** en haut à droite.
 
 ### Possibilités multijoueur
@@ -36,7 +57,7 @@ Accède au jeu sur :
 | Possibilité | Comment ? |
 |---|---|
 | **Même machine (deux fenêtres)** | Ouvre l'URL dans 2 onglets ou 2 fenêtres (incognito pour l'une) |
-| **Même Wi-Fi / hotspot** | `npm run dev` puis partage ton `http://<IP-LAN>:5173` |
+| **Même Wi-Fi / hotspot** | `npm run dev` puis partage ton `http://<IP-LAN>:5173` (à 8, préfère une box : un partage de connexion limite le nombre d'appareils) |
 | **Depuis internet, dev temporaire** | Tunnel Cloudflare : `cloudflared tunnel --url http://127.0.0.1:5173` |
 | **Depuis internet, dev temporaire (bis)** | Tunnel ngrok : `ngrok http 5173` |
 | **Déploiement permanent GitHub Pages** | `git push` sur `main` → le workflow déploie automatiquement sur `https://<user>.github.io/Taxibe/` |
@@ -78,29 +99,35 @@ Le fichier `.github/workflows/deploy.yml` déploie ton site dès que tu pousses 
 - TypeScript strict
 - Three.js (WebGL) pour le monde 3D
 - Tailwind CSS v4 pour l'UI
-- `vite-plugin-singlefile` → bundle en un seul fichier HTML (~1,1 Mo gzippé)
+- `vite-plugin-singlefile` → bundle en un seul fichier HTML (~0,7 Mo gzippé)
 - PeerJS 1.5 (WebRTC DataChannel) pour le multijoueur
 
 ### Protocole réseau
-- **Snapshots à 10 Hz** (position route, position latérale, cap, vitesse signée, direction de ligne, freinage, angle de volant)
+- **Snapshots à 10 Hz** : position, cap, vitesse et freinage du taxibe, son modèle et sa peinture, ses passagers, la montée en cours, la poursuite de police et les gens qu'il a renversés
+- **Monde partagé** : chaque voiture et chaque passage piéton obéit au joueur le plus proche, qui envoie son état ; les passants suivent l'horloge de l'hôte
 - **Interpolation exponentielle** côté réception + extrapolation linéaire bornée à 400 ms
 - **Fanout en étoile** : clients → hôte → tous les autres
 - **Rate limit** : 4 événements/s/joueur côté hôte (klaxon, chat)
 - **Sanitation** : pseudo tronqué à 16 caractères, chat à 160
-- **Protocole versionné** (`PROTOCOL_VERSION` dans `src/net/protocol.ts`) : incompatibilités rejetées proprement
+- **Protocole versionné** (`PROTOCOL_VERSION` dans `src/net/protocol.ts`) : un joueur resté sur une ancienne version est refusé, il doit recharger la page
 
 ### Fichiers clés
 ```
 src/
   net/
     protocol.ts        # types de messages, constantes, helpers
-    peerClient.ts      # singleton PeerJS avec API session
+    peerClient.ts      # session de jeu (hôte, invités)
+    lan.ts             # relais par le serveur de dev, même Wi-Fi
     useSession.ts      # hook React
   components/
     MultiplayerMenu.tsx # menu principal + lobby + panel en jeu
-    TaxibeCanvas3D.tsx  # scène Three.js (modifiée pour accueillir les ghosts)
+    TaxibeCanvas3D.tsx  # scène Three.js et boucle de jeu
   engine/
-    ghostTaxibe.ts     # rig léger pour afficher les joueurs distants
+    ghostTaxibe.ts     # taxibe des autres joueurs
+    traffic.ts         # conduite des voitures, seules ou suivies à distance
+    boarding.ts        # montée et descente des passagers
+    roadEvents.ts      # chocs, factures, amendes, poursuites
+    wallet.ts          # caisse, dette, atelier
 ```
 
 ## Dépannage multijoueur
@@ -114,7 +141,3 @@ Ouvre la console navigateur (**F12 → onglet Console**) : le client réseau aff
 | « Hôte déconnecté » | L'hôte a fermé son onglet ou perdu internet | Un nouvel hôte doit créer une nouvelle partie |
 | Rien ne bouge chez l'autre joueur | Pare-feu strict (NAT symétrique) | Utiliser le même réseau, ou passer par un tunnel Cloudflare (STUN public utilisé par défaut, pas de TURN) |
 | Impossible d'accéder depuis le téléphone | Pare-feu Windows | PowerShell admin : `New-NetFirewallRule -DisplayName "Vite 5173" -Direction Inbound -LocalPort 5173 -Protocol TCP -Action Allow` |
-
-## Mode solo
-
-Le mode solo reste 100 % identique à avant l'ajout du multijoueur : clique **« Jouer en solo »** dans le menu principal. Le multijoueur est strictement additif — aucune mécanique solo n'a été modifiée.

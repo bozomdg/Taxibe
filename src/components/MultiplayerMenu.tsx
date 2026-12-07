@@ -650,9 +650,11 @@ export const MultiplayerInGamePanel: React.FC<{ onReturnToMenu: () => void }> = 
                 <span className="w-2.5 h-2.5 rounded-full" style={{ backgroundColor: p.color }} />
                 <span className="font-bold truncate">{p.name}</span>
                 {p.isHost && <Crown className="w-3 h-3 text-[#F4A236]" />}
-                <span className="ml-auto text-[10px] text-[#D6C7B8] font-mono-num">
-                  {p.id === session.myId ? 'moi' : 'distant'}
-                </span>
+                {session.remoteSnapshots[p.id]?.police?.[1] === 1 ? (
+                  <span className="ml-auto text-[10px] font-bold text-blue-300">poursuivi par la police</span>
+                ) : (
+                  <span className="ml-auto text-[10px] text-[#D6C7B8] font-mono-num">{p.id === session.myId ? 'moi' : 'distant'}</span>
+                )}
               </div>
             ))}
           </div>

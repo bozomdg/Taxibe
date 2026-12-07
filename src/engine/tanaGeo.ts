@@ -46,7 +46,39 @@ export interface TanaSectors {
   /** Centre du lac Anosy en repère route : abscisse z et décalage latéral signé (0 = pas de lac) */
   lakeZ: number;
   lakeOff: number;
+  /** Plaine de rizières, des deux côtés de la route */
+  paddyStart: number;
+  paddyEnd: number;
+  /** Plateforme de l'aéroport, de là jusqu'au bout du monde (0 = pas d'aéroport) */
+  airportZ: number;
 }
+
+/** Chaque ligne ne remplit que les secteurs qu'elle traverse */
+const NO_SECTORS: TanaSectors = {
+  avenueStart: 0,
+  avenueEnd: 0,
+  tunnelStart: 0,
+  tunnelEnd: 0,
+  lakeStart: 0,
+  lakeEnd: 0,
+  lakeSide: 1,
+  blocksFrom: 0,
+  stadiumZ: 0,
+  climbStart: 0,
+  housesUntil: 0,
+  campusFrom: 0,
+  behoririkaStart: 0,
+  behoririkaEnd: 0,
+  lakeZ: 0,
+  lakeOff: 0,
+  paddyStart: 0,
+  paddyEnd: 0,
+  airportZ: 0
+};
+
+/** Ni maisons, ni kiosques, ni arbres : rizières et aéroport */
+export const isOpenLand = (S: TanaSectors | undefined, z: number) =>
+  !!S && ((z > S.paddyStart && z < S.paddyEnd) || (S.airportZ > 0 && z > S.airportZ));
 
 /** Dimensions du lac en cœur (échelle du ShapeGeometry unitaire) */
 export const LAKE_W = 205;
@@ -158,6 +190,8 @@ export const TANA_LANDMARKS: Record<string, Gps> = {
  *   praticables via Ambanidia et Tsiadana (pas une ligne droite).
  * - Ligne 194 : Stade Barea Mahamasina → lacets de la Haute-Ville →
  *   Andohalo → crête → Université d'Ankatso.
+ * - Ligne D : Soarano → Andraharo → Ambohibao → Talatamaty → voie rapide dans les
+ *   rizières → aéroport d'Ivato (altitudes SRTM lissées sur ~300 m).
  */
 const TANA_ROUTE_WAYPOINTS: Record<string, RouteWaypoint[]> = {
   'ligne-119': [
@@ -231,6 +265,92 @@ const TANA_ROUTE_WAYPOINTS: Record<string, RouteWaypoint[]> = {
     [-18.9172, 47.5445, 1348],
     [-18.9163, 47.5488, 1322],
     [-18.9158, 47.5529, 1305]
+  ],
+  'ligne-d': [
+    [-18.901958, 47.5222, 1254], // Soarano
+    [-18.901286, 47.521794, 1254],
+    [-18.90123, 47.522474, 1254],
+    [-18.90105, 47.522544, 1255],
+    [-18.899238, 47.521217, 1256],
+    [-18.899138, 47.520808, 1257],
+    [-18.897744, 47.520925, 1257],
+    [-18.894567, 47.521809, 1254], // Antanimena
+    [-18.894141, 47.522655, 1253],
+    [-18.892961, 47.522212, 1252],
+    [-18.892913, 47.522015, 1252],
+    [-18.893293, 47.521789, 1252],
+    [-18.893057, 47.519525, 1251],
+    [-18.892822, 47.51726, 1251],
+    [-18.893352, 47.515675, 1251],
+    [-18.893243, 47.515379, 1251],
+    [-18.890889, 47.513644, 1251],
+    [-18.888536, 47.511909, 1251],
+    [-18.886182, 47.510174, 1249], // Andraharo
+    [-18.883829, 47.508439, 1249],
+    [-18.881475, 47.506704, 1251],
+    [-18.879122, 47.504969, 1255],
+    [-18.876768, 47.503234, 1264],
+    [-18.875118, 47.502699, 1268],
+    [-18.87461, 47.501234, 1270],
+    [-18.873567, 47.500282, 1271],
+    [-18.873058, 47.499339, 1272], // Antanety
+    [-18.872361, 47.49654, 1274],
+    [-18.871105, 47.49449, 1279],
+    [-18.870539, 47.493802, 1281],
+    [-18.868715, 47.492905, 1284],
+    [-18.868707, 47.492496, 1283],
+    [-18.869368, 47.491505, 1281],
+    [-18.869371, 47.490931, 1279],
+    [-18.867819, 47.487924, 1266],
+    [-18.866879, 47.486866, 1260],
+    [-18.866003, 47.486257, 1256],
+    [-18.863096, 47.48556, 1250], // Avaratetezana
+    [-18.860188, 47.484862, 1251],
+    [-18.858875, 47.485044, 1252],
+    [-18.857398, 47.482725, 1253],
+    [-18.856391, 47.481962, 1253],
+    [-18.855801, 47.481188, 1253],
+    [-18.854526, 47.480049, 1253],
+    [-18.852309, 47.479703, 1254],
+    [-18.849965, 47.477823, 1257],
+    [-18.848328, 47.47751, 1263], // Ambohibao
+    [-18.846085, 47.475251, 1276],
+    [-18.845054, 47.472169, 1276],
+    [-18.843747, 47.470658, 1273],
+    [-18.842872, 47.468287, 1274],
+    [-18.841997, 47.465917, 1277],
+    [-18.841122, 47.463546, 1279],
+    [-18.840297, 47.461768, 1280], // Talatamaty
+    [-18.840251, 47.461083, 1279],
+    [-18.839227, 47.458144, 1275],
+    [-18.839149, 47.454213, 1275],
+    [-18.838936, 47.453797, 1275],
+    [-18.8387, 47.45363, 1275],
+    [-18.836393, 47.4536, 1273],
+    [-18.834087, 47.45357, 1270],
+    [-18.831047, 47.451873, 1261],
+    [-18.828991, 47.451077, 1255],
+    [-18.828525, 47.451089, 1254], // Mandriambero
+    [-18.82672, 47.452884, 1253],
+    [-18.823747, 47.455117, 1251],
+    [-18.82173, 47.456846, 1249],
+    [-18.819713, 47.458574, 1249],
+    [-18.81678, 47.460222, 1250],
+    [-18.814983, 47.461163, 1251],
+    [-18.81218, 47.462454, 1250], // Soamanandray
+    [-18.810946, 47.46275, 1250],
+    [-18.807374, 47.463048, 1251],
+    [-18.804857, 47.464306, 1251],
+    [-18.803765, 47.465347, 1251],
+    [-18.802373, 47.467713, 1252],
+    [-18.801948, 47.469584, 1252],
+    [-18.802107, 47.473051, 1257],
+    [-18.800745, 47.472966, 1260], // Crocfarm
+    [-18.798554, 47.473289, 1264],
+    [-18.798883, 47.475464, 1264],
+    [-18.799212, 47.477638, 1263],
+    [-18.798985, 47.477878, 1263],
+    [-18.799256, 47.478276, 1263] // Ivato
   ]
 };
 
@@ -460,48 +580,33 @@ class RouteFrameImpl implements RouteFrame {
         TANA_LANDMARKS.lacAnosy.lat,
         TANA_LANDMARKS.lacAnosy.lon
       );
+      // Plus d’arcades d’Analakely : la ligne ne traverse plus l’Avenue.
       this.sectors = {
+        ...NO_SECTORS,
         lakeZ: lakeProj.z,
         lakeOff: lakeProj.side * Math.min(170, Math.max(150, lakeProj.cross)),
-        // Plus d’arcades d’Analakely : la ligne ne traverse plus l’Avenue.
-        avenueStart: 0,
-        avenueEnd: 0,
         tunnelStart: zTunnel - 30,
         tunnelEnd: zTunnel + 120,
         lakeStart: zAnosy - 430,
         lakeEnd: zAnosy + 430,
         lakeSide: lakeProj.side,
         // Ici `blocksFrom` marque la FIN de la zone dense des 67 Ha (au début).
-        blocksFrom: Math.max(320, zAmp - 260),
-        stadiumZ: 0,
-        climbStart: 0,
-        housesUntil: 0,
-        campusFrom: 0,
-        behoririkaStart: 0,
-        behoririkaEnd: 0
+        blocksFrom: Math.max(320, zAmp - 260)
       };
-    } else {
+    } else if (lineId === 'ligne-194') {
       const zStade = sz('stop-mahamasina');
       const zAndohalo = sz('stop-andohalo');
       const zAnkatso = sz('stop-ankatso');
       this.sectors = {
-        avenueStart: 0,
-        avenueEnd: 0,
-        tunnelStart: 0,
-        tunnelEnd: 0,
-        lakeStart: 0,
-        lakeEnd: 0,
-        lakeSide: 1,
-        blocksFrom: 0,
+        ...NO_SECTORS,
         stadiumZ: zStade,
         climbStart: zStade + 160,
         housesUntil: zAndohalo + 650,
-        campusFrom: zAnkatso - 420,
-        behoririkaStart: 0,
-        behoririkaEnd: 0,
-        lakeZ: 0,
-        lakeOff: 0
+        campusFrom: zAnkatso - 420
       };
+    } else {
+      // La voie rapide traverse les rizières de Mandriambero à Ivato ; l'aérogare est derrière le dernier rond-point
+      this.sectors = { ...NO_SECTORS, paddyStart: sz('stop-mandriambero') + 100, paddyEnd: total - 900, airportZ: total + 60 };
     }
   }
 }

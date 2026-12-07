@@ -1,8 +1,10 @@
 import * as THREE from 'three';
 import type { TaxibeLine } from '../data/madagascarData';
 import type { RoadQuery } from './vehiclePhysics';
-import { type TanaSectors, lakePlacement, makeLakeBasin, stadiumPlacement, tunnelHillHeight, tunnelHillWeight } from './tanaGeo';
+import { type TanaSectors, isOpenLand, lakePlacement, makeLakeBasin, stadiumPlacement, tunnelHillHeight, tunnelHillWeight } from './tanaGeo';
 import { animatePersonChat, animatePersonDance, animatePersonWalk, createArticulatedPerson } from './malagasyCharacters';
+import { newPerson, type Person } from './people';
+import type { Obstacle } from './city/cityStreamer';
 import { createLateriteTexture } from './proceduralTextures';
 import { addStalls, leafCrown, leafMaterial } from './streetProps';
 import { WORLD_Z0, WORLD_Z_AFTER, inApronOpening, inRingSpan, inTerminusFootprint, roadTermini, stationFlatWeight } from './terminus';
@@ -132,15 +134,50 @@ const SIGNS: [string, string][] = [
 const ROAD_PAINT_DY = 0.046;
 
 export interface RoadOverhaul {
-    update: (dt: number, playerZ: number) => void;
+    /** t : horloge en secondes, la même pour tous à plusieurs, pour croiser les mêmes passants au même endroit */
+    update: (t: number, playerZ: number) => void;
+    crowd: Person[];
+    /** Mâts des guirlandes : le taxibe s'y cogne */
+    solids: Obstacle[];
     /** Pieds des eucalyptus des collines (monde) : la ville en flux les contourne */
     trees: { x: number; z: number }[];
 }
 
-/** Là où des piétons (RN7 : un berger et ses zébus) traversent à l'approche du taxibe */
-export const crossingZs = (routeLength: number) => [0.22, 0.49, 0.76].map((r) => routeLength * r);
+/** Là où des piétons (RN7 et rizières : un berger et ses zébus) traversent à l'approche du taxibe */
+export const crossingZs = (L: number) => (L > 14000 ? [0.115, 0.33, 0.55, 0.79] : [0.22, 0.49, 0.76]).map((r) => L * r);
 /** Contrôles de police, voiture garée sur le trottoir */
-export const policeZs = (routeLength: number) => [0.31, 0.64].map((r) => routeLength * r);
+export const policeZs = (L: number) => (L > 14000 ? [0.22, 0.66, 0.92] : [0.31, 0.64]).map((r) => L * r);
+
+/** Stations-service : une tous les 4 km environ, là où les deux trottoirs sont libres */
+export function fuelZs(
+    line: TaxibeLine,
+    L: number,
+    stopZs: number[],
+    crossStreets: { z: number }[],
+    S?: TanaSectors
+): number[] {
+    const busy = [...crossingZs(L), ...policeZs(L), ...stopZs];
+    const within = (z: number, a: number, b: number) => z > a && z < b;
+    const bad = (z: number) =>
+        busy.some((c) => Math.abs(c - z) < 45) ||
+        crossStreets.some((c) => Math.abs(c.z - z) < 20) ||
+        // Poteaux électriques tous les 52 m
+        within(THREE.MathUtils.euclideanModulo(z - 25 + 7, 52), 0, 14) ||
+        (line.id === 'kofmad-rn7' && within(z, 150, 400)) ||
+        isOpenLand(S, z) ||
+        (!!S &&
+            (line.id === 'ligne-119'
+                ? within(z, S.tunnelStart - 110, S.tunnelEnd + 110) ||
+                  within(z, S.lakeStart - 20, S.lakeEnd + 20) ||
+                  within(z, S.avenueStart - 20, S.avenueEnd + 20)
+                : Math.abs(z - S.stadiumZ) < 100));
+    const n = Math.max(1, Math.round(L / 4000));
+    return Array.from({ length: n }, (_, i) => {
+        const want = ((i + 0.5) / n) * L;
+        for (let d = 0; d < L / 2; d += 4) for (const z of [want + d, want - d]) if (z > 150 && z < L - 150 && !bad(z)) return z;
+        return want;
+    });
+}
 
 /** Environnement malgache : trottoirs, marquages, eucalyptus des collines, drapeaux, poteaux, kiosques, piétons. */
 export function buildRoadOverhaul(
@@ -343,7 +380,7 @@ export function buildRoadOverhaul(
 
     // 5. Guirlandes de fanions malgaches (blanc / rouge / vert) tendues haut au-dessus de la rue
     const flagZ: number[] = [];
-    for (let z = 170; z < L - 60; z += 240) if (!nearStop(z, 45) && !inTunnel(z)) flagZ.push(z);
+    for (let z = 170; z < L - 60; z += 240) if (!nearStop(z, 45) && !inTunnel(z) && !isOpenLand(sectors, z)) flagZ.push(z);
     const FL = 17;
     const pennant = new THREE.BufferGeometry();
     pennant.setAttribute('position', new THREE.Float32BufferAttribute([-0.17, 0, 0, 0.17, 0, 0, 0, -0.42, 0], 3));
@@ -381,13 +418,13 @@ export function buildRoadOverhaul(
     const kiosks: { z: number; side: number; k: number }[] = [];
     for (let z = 40; z < L - 20; z += 18 + rnd(z) * 18) {
         const side = rnd(z * 2.3) < 0.5 ? -1 : 1;
-        if (nearStop(z, 22) || inTunnelCut(z)) continue;
+        if (nearStop(z, 22) || inTunnelCut(z) || isOpenLand(sectors, z)) continue;
         if (line.id === 'kofmad-rn7' && z > 170 && z < 330) continue;
         if (crossStreets.some((c) => c.side === side && Math.abs(c.z - z) < 6)) continue;
         kiosks.push({ z, side, k: Math.floor(rnd(z * 4.1) * SIGNS.length) });
     }
     for (let z = WORLD_Z0 + 60; z < L + WORLD_Z_AFTER - 60; z += 34 + rnd(z) * 30) {
-        if (z > -30 && z < L + 20) continue;
+        if ((z > -30 && z < L + 20) || isOpenLand(sectors, z)) continue;
         const side = rnd(z * 2.3) < 0.5 ? -1 : 1;
         if (onPlaza(z, side * 11.2, 4)) continue;
         kiosks.push({ z, side: rnd(z * 2.3) < 0.5 ? -1 : 1, k: Math.floor(rnd(z * 4.1) * SIGNS.length) });
@@ -436,6 +473,7 @@ export function buildRoadOverhaul(
     };
     // Sur la carte réelle, la colline du tunnel est un vrai relief : les eucalyptus y poussent
     const blocked = (z: number, off: number) =>
+        isOpenLand(sectors, z) ||
         inLake(z, off) ||
         (!!sectors?.stadiumZ && off < 0 && off > -110 && Math.abs(z - sectors.stadiumZ) < 66) ||
         (line.id === 'ligne-119' && ((!sectors && z > tS - 60 && z < tE + 60) || (z > bS && z < bE && off > 0))) ||
@@ -467,7 +505,7 @@ export function buildRoadOverhaul(
     // 8. Vie des trottoirs : la même troupe accompagne le bus, dans une fenêtre de ±CROWD m
     const CROWD = 130;
     const rural = line.id === 'kofmad-rn7';
-    const peds: { rig: ReturnType<typeof createArticulatedPerson>; act: 'walk' | 'chat' | 'dance'; z: number; off: number; v: number; shift: number; turn: number; ph: number }[] = [];
+    const peds: (Person & { act: 'walk' | 'chat' | 'dance'; z: number; off: number; v: number; shift: number; turn: number; ph: number })[] = [];
     const group = (n: number, act: 'walk' | 'chat' | 'dance') => {
         const i = peds.length;
         const side = rnd(i * 2.9) < 0.5 ? -1 : 1;
@@ -476,11 +514,11 @@ export function buildRoadOverhaul(
         const off = side * (act === 'walk' ? 7.5 + rnd(i * 7) * 1.6 : 9.3);
         const v = act === 'walk' ? (rnd(i * 2.1) < 0.5 ? -1 : 1) * (0.9 + rnd(i) * 0.7) : 0;
         for (let k = 0; k < n; k++) {
-            const rig = createArticulatedPerson(300 + i + k);
-            g.add(rig.group);
+            const person = newPerson(createArticulatedPerson(300 + i + k));
+            g.add(person.obj);
             // On papote face à face, on danse tourné vers la rue
             const turn = act === 'walk' ? (v > 0 ? 0 : Math.PI) : act === 'chat' ? k * Math.PI : (-side * Math.PI) / 2;
-            peds.push({ rig, act, z, off, v, shift: (k - (n - 1) / 2) * 0.95, turn, ph: rnd(i + k) * 6 });
+            peds.push({ ...person, act, z, off, v, shift: (k - (n - 1) / 2) * 0.95, turn, ph: rnd(i + k) * 6 });
         }
     };
     for (let i = 0; i < (rural ? 12 : 24); i++) group(1, 'walk');
@@ -490,24 +528,23 @@ export function buildRoadOverhaul(
 
     return {
         trees: treeFeet,
-        update(dt, playerZ) {
+        crowd: peds,
+        solids: flagZ.flatMap((z) => [at(z, 9.2), at(z, -9.2)]).map((p) => ({ x: p.x, z: p.z, r: 0.1 })),
+        update(t, playerZ) {
             for (const p of peds) {
-                // Demi-tour devant ceux qui attendent ou la voiture de police, plutôt que de passer au travers
-                if (occupied.some((c) => Math.abs(c - p.z) < 6 && (c - p.z) * p.v > 0)) {
-                    p.v = -p.v;
-                    p.turn += Math.PI;
-                }
-                // Qui sort de la fenêtre réapparaît à l'autre bout, trop loin pour qu'on le remarque
-                p.z = playerZ - CROWD + THREE.MathUtils.euclideanModulo(p.z + p.v * dt - playerZ + CROWD, 2 * CROWD);
-                p.ph += dt;
-                const z = p.z + p.shift;
-                p.rig.group.visible = !onPlaza(z, p.off, 2);
-                if (!p.rig.group.visible) continue;
-                p.rig.group.position.copy(at(z, p.off, 0.16));
-                p.rig.group.rotation.y = yawAt(z) + p.turn;
-                if (p.act === 'walk') animatePersonWalk(p.rig, p.ph * 5.5);
-                else if (p.act === 'chat') animatePersonChat(p.rig, p.ph);
-                else animatePersonDance(p.rig, p.ph);
+                // La rue est peuplée d'un même motif répété tous les 2 × CROWD m : on montre sa part autour du bus
+                const z = playerZ - CROWD + THREE.MathUtils.euclideanModulo(p.z + p.v * t - playerZ + CROWD, 2 * CROWD) + p.shift;
+                // Dans les rizières on ne fait que passer
+                const busy = isOpenLand(sectors, z) ? 0 : Math.min(...occupied.map((c) => Math.abs(c - z)));
+                // On passe derrière l'arrêt, la pompe ou la voiture de police ; on ne s'y installe pas
+                const off = p.act === 'walk' ? THREE.MathUtils.lerp(9.55, Math.abs(p.off), THREE.MathUtils.smoothstep(busy, 7, 12)) : Math.abs(p.off);
+                p.home.copy(at(z, Math.sign(p.off) * off));
+                p.yaw = yawAt(z) + p.turn;
+                p.obj.visible = !onPlaza(z, p.off, 2) && (p.act === 'walk' || busy > 9);
+                if (!p.obj.visible || p.body.state !== 'up' || !p.rig) continue;
+                if (p.act === 'walk') animatePersonWalk(p.rig, (t + p.ph) * 5.5);
+                else if (p.act === 'chat') animatePersonChat(p.rig, t + p.ph);
+                else animatePersonDance(p.rig, t + p.ph);
             }
         }
     };
@@ -564,8 +601,8 @@ export function terrainRelief(line: TaxibeLine, sectors?: TanaSectors, road?: Ro
     const lS = sectors ? sectors.lakeStart : 1160;
     const lE = sectors ? sectors.lakeEnd : 1640;
     const lakeSide = sectors ? sectors.lakeSide : 1;
-    const paddyStart = line.id === 'kofmad-rn7' ? 420 : (sectors ? sectors.campusFrom - 80 : 420);
-    const paddyEnd = line.id === 'kofmad-rn7' ? 1300 : 12000;
+    const paddyStart = sectors ? sectors.paddyStart : 420;
+    const paddyEnd = sectors ? sectors.paddyEnd : 1300;
     const lake = line.hasLakeAnosy ? lakePlacement(sectors, road) : null;
     const basin = lake ? makeLakeBasin(sectors, road) : null;
     const stadium = stadiumPlacement(sectors, road);
@@ -599,7 +636,12 @@ export function terrainRelief(line: TaxibeLine, sectors?: TanaSectors, road?: Ro
         const valley = (za: number, zb: number, h: number) => {
             v += (h - v) * (1 - THREE.MathUtils.smoothstep(Math.max(za - z, z - zb), 0, 8 + a * 0.5));
         };
-        if (line.hasRicePaddies && off < -12) valley(paddyStart, paddyEnd, -1.8 - Math.min(3.8, (a - 14) * 0.055));
+        if (sectors?.airportZ) {
+            // Plateforme d'Ivato au bout de la ligne, ville basse derrière la gare de Soarano
+            valley(sectors.airportZ, Infinity, -0.12);
+            valley(-Infinity, -60, -0.12);
+        }
+        if (line.hasRicePaddies && (tana ? a > 12 : off < -12)) valley(paddyStart, paddyEnd, -1.8 - Math.min(3.8, (a - 14) * 0.055));
         if (line.id === 'kofmad-rn7' && road) {
             valley(186, 312, -4.2);
             // Digue aval : ensuite, la route descend plus bas que la rivière

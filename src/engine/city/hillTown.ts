@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import type { TaxibeLine } from '../../data/madagascarData';
 import type { GraphicsTier } from '../graphicsQuality';
-import { type RouteFrame, makeLakeBasin } from '../tanaGeo';
+import { type RouteFrame, isOpenLand, makeLakeBasin } from '../tanaGeo';
 import { makeGroundHeight } from '../roadOverhaul';
 import { WORLD_Z0, WORLD_Z_AFTER, inTerminusFootprint, roadTermini } from '../terminus';
 import type { Obstacle, SkylineHill } from './cityStreamer';
@@ -120,10 +120,6 @@ export function buildHillTown(scene: THREE.Scene, line: TaxibeLine, frame: Route
   const termini = roadTermini(road);
   const density = opts.tier === 'low' ? 0.5 : opts.tier === 'medium' ? 0.8 : 1;
   const offMax = opts.tier === 'low' ? 430 : OFF_MAX;
-  // Rizières (même règle que le relief de roadOverhaul) : la plaine reste cultivée
-  const paddyStart = line.id === 'kofmad-rn7' ? 420 : frame.sectors.campusFrom - 80;
-  const paddyEnd = line.id === 'kofmad-rn7' ? 1300 : 12000;
-  const isPaddy = (z: number, off: number) => line.hasRicePaddies && off < -12 && z > paddyStart && z < paddyEnd;
 
   const wallGeo = new THREE.BoxGeometry(1, 1, 1);
   wallGeo.translate(0, 0.5, 0);
@@ -171,7 +167,7 @@ export function buildHillTown(scene: THREE.Scene, line: TaxibeLine, frame: Route
           const r2 = rnd(seed + 23.7);
           const zz = z + (r1 - 0.5) * 6;
           const off = side * (a + (r2 - 0.5) * 6);
-          if (isPaddy(zz, off)) continue;
+          if (isOpenLand(frame.sectors, zz)) continue;
           // Quartiers denses et trouées vertes (relief, jardins, rizières de bas-fond)
           const n = 0.5 + 0.5 * Math.sin(zz * 0.0047 + off * 0.0069 + 1.3) * Math.sin(zz * 0.0019 - off * 0.0051 + 0.4);
           const ring = a < 300 ? 0.78 : a < 450 ? 0.66 : 0.52;

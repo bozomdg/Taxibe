@@ -11,13 +11,28 @@ import {
 import {
   animatePersonWalk,
   animateZebuWalk,
-  ArticulatedPersonRig,
   createArticulatedPerson,
   createZebu,
-  resetPersonPose,
-  type ZebuRig
+  resetPersonPose
 } from '../engine/malagasyCharacters';
-import { BRAKE_DECEL } from '../engine/drivetrain';
+import { ALIGHT_SECONDS, STOP_SECONDS, closeExchange, openExchange, showExchange, type Exchange } from '../engine/boarding';
+import { buildFuelStation } from '../engine/fuelStation';
+import { newPerson, settle, type Person } from '../engine/people';
+import {
+  DRUNK,
+  FUEL_PRICE,
+  atFault,
+  bill,
+  fine,
+  impact,
+  knockDown,
+  leads,
+  nearest,
+  newChase,
+  stepChase,
+  type Chase
+} from '../engine/roadEvents';
+import { carRow, driveCar, followCar, hearCar, newCar, placeCar, type Bus, type Street, type TrafficCar } from '../engine/traffic';
 import {
   createInitialPhysicsState,
   GearLabel,
@@ -25,12 +40,12 @@ import {
   stepVehiclePhysics
 } from '../engine/vehiclePhysics';
 import { buildMalagasyWorld, StopVisual } from '../engine/malagasyWorld';
-import { getRouteFrame } from '../engine/tanaGeo';
+import { getRouteFrame, isOpenLand } from '../engine/tanaGeo';
 import { buildTanaCity, tanaCrossStreets, tanaLandmarkObstacles, tanaSkylineHills } from '../engine/tanaCity';
 import { createCityStreamer, primeCityStreamer, type Obstacle } from '../engine/city/cityStreamer';
-import { shapeRoad, clearRoadsideObjects, buildRoadOverhaul, crossingZs, policeZs } from '../engine/roadOverhaul';
-import { buildGhostTaxibe, GhostTaxibeRig, shortestAngle } from '../engine/ghostTaxibe';
-import type { PlayerSnapshot } from '../net/protocol';
+import { shapeRoad, clearRoadsideObjects, buildRoadOverhaul, crossingZs, fuelZs, policeZs } from '../engine/roadOverhaul';
+import { buildGhostTaxibe, moveGhost, shortestAngle, type GhostTaxibe } from '../engine/ghostTaxibe';
+import { MAX_PLAYERS, type LocalSnapshot, type PlayerSnapshot } from '../net/protocol';
 import { readGraphicsQuality } from '../engine/graphicsQuality';
 import { Atmosphere, createAtmosphereSettings, setGlow, sunDirection } from '../engine/render/atmosphere';
 import { PostPipeline } from '../engine/render/postPipeline';
@@ -38,11 +53,12 @@ import { enhanceSurfaces } from '../engine/render/surfaceDetail';
 import { PotholeFx } from '../engine/road/potholes';
 import { CameraShake } from '../engine/road/cameraShake';
 import {
+  LANE_LIMIT,
   makeTermini,
   ringTrafficPath,
   roadTermini,
   terminusZoneAt,
-  toLocal,
+  terminusZoneStart,
   withTermini,
   type RingPath,
   type Terminus
@@ -84,7 +100,7 @@ export interface TelemetryState {
   cigaretteCount: number;
   cockpitMessage: string;
   worldEventMessage: string;
-  worldEventType: 'accident' | 'pedestrian' | 'police' | null;
+  worldEventType: 'accident' | 'pedestrian' | 'police' | 'fuel' | null;
 }
 
 /** Minimal shape passed in from the multiplayer store. Key = player id. */
@@ -105,8 +121,16 @@ interface TaxibeCanvas3DProps {
   showroom: boolean;
   /** Compteur de réparations payées au garage */
   repairs: number;
+  /** Départ (nouvel objet à chaque course) : place dans la file, et notre identifiant à plusieurs ('' en solo) */
+  race: { slot: number; me: string };
+  /** Heure commune à tous les joueurs (ms) */
+  clock: () => number;
   /** Recette (montant positif), amende ou frais d'accident (négatif) */
   onEarn: (ariary: number) => void;
+  /** Demi-tour fait au bout de la ligne */
+  onTerminus: () => void;
+  /** Klaxon demandé au clavier */
+  onHorn: () => void;
   touchControls: {
     throttle: boolean;
     brake: boolean;
@@ -122,49 +146,38 @@ interface TaxibeCanvas3DProps {
   /** Pulse (ms timestamp) used to flash a remote player's horn feedback. */
   remoteHornPulse?: { id: string; at: number } | null;
   /** Called at ~10Hz with the local vehicle state, for the network layer. */
-  onLocalSnapshot?: (snap: Omit<PlayerSnapshot, 'id' | 'tSent'>) => void;
-}
-
-interface TrafficCar {
-  zPos: number;
-  dir: 1 | -1;
-  laneX: number;
-  baseLaneX: number;
-  targetLaneX: number;
-  baseSpeed: number;
-  currentSpeed: number;
-  mass: number;
-  mesh: THREE.Group;
-  type: '2cv' | '4l' | 'brousse';
-  length: number;
-  lastHitTime: number;
-  /** Tour du rond-point d'une gare routière en cours (abscisse s sur le trajet) */
-  ring: { t: Terminus; path: RingPath; s: number } | null;
+  onLocalSnapshot?: (snap: LocalSnapshot) => void;
 }
 
 interface PedestrianCrossing {
   zPos: number;
-  group: THREE.Group;
-  rig: ArticulatedPersonRig;
-  /** RN7 : le berger fait traverser ses bêtes */
-  zebus: ZebuRig[];
+  /** Le piéton ; sur la RN7, le berger et ses bêtes. (x, z) : place dans le groupe, face au trottoir d'en face */
+  walkers: (Person & { x: number; z: number })[];
   direction: 1 | -1;
-  startedAt: number | null;
-  completed: boolean;
+  /** 0 : ils attendent ; 1 : ils sont sur l'autre trottoir */
+  progress: number;
+  walking: boolean;
 }
 
 interface PoliceCheckpoint {
   zPos: number;
+  car: THREE.Group;
   lightBar: THREE.Group;
-  officer: THREE.Group;
+  officer: Person;
   lastControlAt: number;
 }
+
+/** Obstacle fixe du trottoir ; post : c'est la voiture de police garée, absente quand elle poursuit quelqu'un */
+type Solid = Obstacle & { post?: PoliceCheckpoint };
 
 const ROUTE_LENGTH = 2400;
 /** Position du taxibe au début du trajet (m) */
 const START_Z = 40;
-/** Distance laissée derrière le taxibe : une voiture plus proche boucherait la caméra de poursuite */
-const CAMERA_ROOM = 8;
+/** Écart entre deux taxibe au départ d'une course à plusieurs (m) */
+const GRID_GAP = 10;
+/** Demi-largeur et demi-longueur d'un taxibe (m) */
+const HALF_W = 1.05;
+const HALF_L = 2.85;
 
 export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
   line,
@@ -174,7 +187,11 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
   isPaused,
   showroom,
   repairs,
+  race,
+  clock,
   onEarn,
+  onTerminus,
+  onHorn,
   touchControls,
   hornTrigger,
   cockpitAction,
@@ -197,13 +214,17 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
 
   const onEarnRef = useRef(onEarn);
   onEarnRef.current = onEarn;
+  const onTerminusRef = useRef(onTerminus);
+  onTerminusRef.current = onTerminus;
+  const onHornRef = useRef(onHorn);
+  onHornRef.current = onHorn;
 
   // Lumière, véhicule et réparations changent en route, sans reconstruire le monde ni perdre le trajet
   const vehicleRef = useRef(vehicle);
   vehicleRef.current = vehicle;
   const timeOfDayRef = useRef(timeOfDay);
   timeOfDayRef.current = timeOfDay;
-  const liveRef = useRef<{ setVehicle(): void; setLight(): void; repair(): void } | null>(null);
+  const liveRef = useRef<{ setVehicle(): void; setLight(): void; repair(): void; start(race: TaxibeCanvas3DProps['race']): void } | null>(null);
 
   const touchControlsRef = useRef(touchControls);
   touchControlsRef.current = touchControls;
@@ -375,15 +396,22 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
         ? THREE.MathUtils.smoothstep(z, tunnelSpan[0] - 46, tunnelSpan[0] - 6) *
           (1 - THREE.MathUtils.smoothstep(z, tunnelSpan[1] + 6, tunnelSpan[1] + 46))
         : 0;
+    // On peut monter sur le trottoir, jusqu'aux façades, sauf sous le tunnel et à l'entrée des gares
+    const laneLimit = (z: number) => {
+      const station = Math.min(...termini.map((t) => Math.abs(z - terminusZoneStart(t))));
+      return LANE_LIMIT + 2.3 * Math.min(1 - tunnelCover(z), station / 25, 1);
+    };
 
     // --- 4. BUILD MADAGASCAR SCENERY, LANDMARKS, STOPS & POTHOLES ---
-    const { stopVisuals, potholeField, particles } = buildMalagasyWorld(
+    const world = buildMalagasyWorld(
       scene,
       line,
       road,
       routeLength,
       routeFrame ? { sectors: routeFrame.sectors, stopZ: routeFrame.stopZ } : undefined
     );
+    const { stopVisuals, potholeField, particles } = world;
+    const solids: Solid[] = world.solids;
 
     const cityObstacles: Obstacle[] = [];
     if (routeFrame) {
@@ -402,17 +430,36 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
       cityObstacles.push(...tanaLandmarkObstacles(line, routeFrame));
     }
     const crossStreets = routeFrame ? tanaCrossStreets(line, routeFrame) : [];
+    const stopZs = stopVisuals.map((s) => s.zPos);
+    const fuelStations = fuelZs(line, routeLength, stopZs, crossStreets, routeFrame?.sectors);
+    for (const z of fuelStations) {
+      const yaw = Math.atan2(road.getRoadSlopeX(z), 1);
+      const pitch = Math.atan2(road.getRoadY(z + 4) - road.getRoadY(z - 4), 8);
+      for (const side of [-1, 1]) {
+        const station = buildFuelStation();
+        station.position.set(road.getRoadX(z) + side * 8.2 * Math.cos(yaw), road.getRoadY(z), z - side * 8.2 * Math.sin(yaw));
+        station.rotation.set(-side * pitch, side > 0 ? yaw : yaw + Math.PI, 0, 'YXZ');
+        scene.add(station);
+        cityObstacles.push({ x: road.getRoadX(z) + side * 13, z, r: 6 });
+        // Pompes et poteaux de l'auvent
+        for (const [lx, lz, r] of [[-0.3, 1.8, 0.5], [-0.3, -1.8, 0.5], [0.6, 3.6, 0.2], [0.6, -3.6, 0.2]]) {
+          const p = station.localToWorld(new THREE.Vector3(lx, 0, lz));
+          solids.push({ x: p.x, z: p.z, r });
+        }
+      }
+    }
     const overhaul = buildRoadOverhaul(
       scene,
       line,
       road,
       routeLength,
-      stopVisuals.map((s) => s.zPos),
+      [...stopZs, ...fuelStations],
       routeFrame ? routeFrame.sectors : undefined,
       (x, z, r) => potholeField.isNear(x, z, r),
       crossStreets
     );
     for (const t of overhaul.trees) cityObstacles.push({ x: t.x, z: t.z, r: 2.4 });
+    solids.push(...overhaul.solids);
 
     // Gares routières des deux terminus : rond-point de demi-tour, quai, gare, parking
     buildTerminusStations(scene, line, termini, { shadows: shadowsOn });
@@ -421,7 +468,7 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
     const skylineHills = routeFrame ? tanaSkylineHills(routeFrame) : [];
     const cityStreamer = createCityStreamer(scene, line, road, routeLength, {
       frame: routeFrame ?? undefined,
-      stopZs: stopVisuals.map((s) => s.zPos),
+      stopZs,
       maxAnisotropy: renderer.capabilities.getMaxAnisotropy(),
       shadows: shadowsOn,
       obstacles: cityObstacles,
@@ -434,58 +481,49 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
     }
 
     // --- 5. BUILD DENSE, INTELLIGENT MALAGASY TRAFFIC ---
-    // Densité modulée par le profil graphique (Low divise par deux le trafic)
     const trafficCars: TrafficCar[] = [];
-    const densityBoost = Math.max(0.85, line.trafficDensity * 1.65) * quality.trafficDensity;
-    const numTraffic = Math.max(
-      quality.tier === 'low' ? 10 : 18,
-      Math.floor((routeLength / 2400) * 28 * densityBoost)
-    );
-    const trafficTypes: TrafficCar['type'][] = ['2cv', 'brousse', '4l', 'brousse', '2cv'];
+    const trafficGroup = new THREE.Group();
+    scene.add(trafficGroup);
+    /** Voitures de la ligne : leur rang les désigne à plusieurs. Après elles viennent les voitures de police lancées. */
+    let lineCars = 0;
+    const spawnTraffic = (shared: boolean) => {
+      trafficGroup.traverse((o) => (o as THREE.Mesh).geometry?.dispose());
+      trafficGroup.clear();
+      trafficCars.length = 0;
+      // Densité modulée par le profil graphique (Low divise par deux le trafic), la même pour tous à plusieurs
+      const densityBoost = Math.max(0.85, line.trafficDensity * 1.65) * (shared ? 0.7 : quality.trafficDensity);
+      const numTraffic = Math.max(
+        quality.tier === 'low' && !shared ? 10 : 18,
+        Math.floor((routeLength / 2400) * 28 * densityBoost)
+      );
+      const trafficTypes: TrafficCar['type'][] = ['2cv', 'brousse', '4l', 'brousse', '2cv'];
 
-    for (let t = 0; t < numTraffic; t++) {
-      // Spread cars organically with slight clusters to simulate Tana congestion pockets
-      const clusterOffset = Math.sin(t * 2.3) * 18;
-      let zPos =
-        (((t * (routeLength / numTraffic) + 95 + clusterOffset) % routeLength) + routeLength) %
-        routeLength;
-      const dir: 1 | -1 = t % 2 === 0 ? -1 : 1;
-      // Voie libre autour du point de départ du joueur
-      if (dir === 1 && zPos < START_Z + 30) zPos += 60;
-      // Right-hand driving: dir = 1 uses -3.05m lane, dir = -1 uses +3.05m lane
-      const baseLaneX = dir === 1 ? -3.05 : 3.05;
-      const carType = trafficTypes[t % trafficTypes.length];
-      // 31 à 51 km/h en ville, 42 à 68 sur la route nationale
-      const flow = line.id === 'kofmad-rn7' ? 1.6 : 1.2;
-      const baseSpeed =
-        flow *
-        (carType === 'brousse'
-          ? 7.2 + (t % 3) * 1.1
-          : carType === '4l'
-            ? 8.5 + (t % 4) * 1.1
-            : 7.8 + (t % 3) * 1.2);
-      const mass = carType === 'brousse' ? 2100 : 780;
-      const length = carType === 'brousse' ? 6.2 : 4.4;
-
-      const mesh = buildMalagasyTrafficVehicle(carType, t + 1);
-      scene.add(mesh);
-
-      trafficCars.push({
-        zPos,
-        dir,
-        laneX: baseLaneX,
-        baseLaneX,
-        targetLaneX: baseLaneX,
-        baseSpeed,
-        currentSpeed: baseSpeed,
-        mass,
-        mesh,
-        type: carType,
-        length,
-        lastHitTime: 0,
-        ring: null
-      });
-    }
+      for (let t = 0; t < numTraffic; t++) {
+        // Spread cars organically with slight clusters to simulate Tana congestion pockets
+        const clusterOffset = Math.sin(t * 2.3) * 18;
+        const zPos =
+          (((t * (routeLength / numTraffic) + 95 + clusterOffset) % routeLength) + routeLength) %
+          routeLength;
+        const dir: 1 | -1 = t % 2 === 0 ? -1 : 1;
+        // Voie libre sur toute la file de départ
+        if (dir === 1 && zPos < START_Z + (MAX_PLAYERS + 1) * GRID_GAP) continue;
+        const carType = trafficTypes[t % trafficTypes.length];
+        // 31 à 51 km/h en ville, 36 à 59 vers l'aéroport, 42 à 68 sur la route nationale
+        const flow = line.id === 'kofmad-rn7' ? 1.6 : line.id === 'ligne-d' ? 1.4 : 1.2;
+        const baseSpeed =
+          flow *
+          (carType === 'brousse'
+            ? 7.2 + (t % 3) * 1.1
+            : carType === '4l'
+              ? 8.5 + (t % 4) * 1.1
+              : 7.8 + (t % 3) * 1.2);
+        const mesh = buildMalagasyTrafficVehicle(carType, t + 1);
+        trafficGroup.add(mesh);
+        trafficCars.push(newCar(mesh, carType, zPos, dir, baseSpeed));
+      }
+      lineCars = trafficCars.length;
+      enhanceSurfaces(trafficGroup, renderer, { tier: quality.tier });
+    };
 
     // --- 6. BUILD PLAYER TAXIBE MODEL RIG ---
     let passengersOnBoard = 6;
@@ -526,37 +564,38 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
     const impactFwd = new THREE.Vector3();
     let lastBigHitAt = -Infinity;
 
-    // Animated pedestrians wait beside and cross at three marked road crossings.
+    // Animated pedestrians wait beside and cross at the marked road crossings.
     const pedestrianCrossings: PedestrianCrossing[] = crossingZs(routeLength).map((zPos, index) => {
-      const direction: 1 | -1 = index % 2 === 0 ? 1 : -1;
-      const rig = createArticulatedPerson(31 + index, false);
-      const group = rig.group;
-      group.position.set(road.getRoadX(zPos) + direction * 8, road.getRoadY(zPos) + 0.16, zPos);
-      group.rotation.y = -direction * Math.PI * 0.5;
-      const zebus = line.id === 'kofmad-rn7' ? [0x6f3a20, 0xb3a591].map(createZebu) : [];
-      zebus.forEach((zebu, i) => {
-        zebu.group.position.set(i ? 1.5 : -1.5, 0, i ? -0.5 : 0.6);
-        group.add(zebu.group);
-      });
-      scene.add(group);
-      return { zPos, group, rig, zebus, direction, startedAt: null, completed: false };
+      const walkers = [{ ...newPerson(createArticulatedPerson(31 + index, false)), x: 0, z: 0 }];
+      if (line.id === 'kofmad-rn7' || isOpenLand(routeFrame?.sectors, zPos)) {
+        [0x6f3a20, 0xb3a591].forEach((coat, i) =>
+          walkers.push({ ...newPerson(createZebu(coat)), x: i ? 1.5 : -1.5, z: i ? -0.5 : 0.6 })
+        );
+      }
+      for (const w of walkers) scene.add(w.obj);
+      return { zPos, walkers, direction: index % 2 === 0 ? 1 : -1, progress: 0, walking: false };
     });
 
-    // Police checkpoints sit on the roadside and stop heavily intoxicated drivers.
-    const policeCheckpoints: PoliceCheckpoint[] = policeZs(routeLength).map((zPos) => {
-      const group = new THREE.Group();
-      const car = buildMalagasyTrafficVehicle('police', 0);
-      car.position.y = 0.16;
+    const buildPoliceCar = () => {
+      const car = new THREE.Group();
+      const body = buildMalagasyTrafficVehicle('police', 0);
       const lightBar = new THREE.Group();
       const redLight = new THREE.Mesh(new THREE.BoxGeometry(0.4, 0.14, 0.2), new THREE.MeshBasicMaterial({ color: 0xef4444 }));
       const blueLight = new THREE.Mesh(new THREE.BoxGeometry(0.4, 0.14, 0.2), new THREE.MeshBasicMaterial({ color: 0x3b82f6 }));
       redLight.position.x = -0.22;
       blueLight.position.x = 0.22;
       lightBar.add(redLight, blueLight);
-      lightBar.position.set(0, 1.7, 0);
-      const officer = createArticulatedPerson(42, false, true).group;
-      officer.position.set(2.3, 0, 0.4);
-      group.add(car, lightBar, officer);
+      lightBar.position.set(0, 1.54, 0);
+      car.add(body, lightBar);
+      return { car, lightBar };
+    };
+
+    // Contrôles au bord de la route
+    const policeCheckpoints: PoliceCheckpoint[] = policeZs(routeLength).map((zPos) => {
+      const group = new THREE.Group();
+      const { car, lightBar } = buildPoliceCar();
+      car.position.y = 0.16;
+      group.add(car);
       const coneMat = new THREE.MeshStandardMaterial({ color: 0xf97316, roughness: 0.8 });
       [-4.0, -1.8, 1.8, 4.0].forEach((zOffset) => {
         const cone = new THREE.Mesh(new THREE.ConeGeometry(0.22, 0.58, 8), coneMat);
@@ -572,12 +611,30 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
         'YXZ'
       );
       scene.add(group);
-      return { zPos, lightBar, officer, lastControlAt: -Infinity };
+      const officer = newPerson(createArticulatedPerson(42, false, true), group.localToWorld(new THREE.Vector3(2.3, 0, 0.4)));
+      scene.add(officer.obj);
+      const post = { zPos, car, lightBar, officer, lastControlAt: -Infinity };
+      for (const along of [-1.4, 0, 1.4]) {
+        const p = group.localToWorld(new THREE.Vector3(0, 0, along));
+        solids.push({ x: p.x, z: p.z, r: 0.85, post });
+      }
+      return post;
     });
+
+    // Tous ceux qu'un taxibe peut renverser ; leur rang les désigne à plusieurs
+    const people: Person[] = [
+      ...pedestrianCrossings.flatMap((c) => c.walkers),
+      ...policeCheckpoints.map((c) => c.officer),
+      ...stopVisuals.flatMap((s) => [...s.waiting[1], ...s.waiting[-1]]),
+      ...overhaul.crowd
+    ];
 
     // --- 7. KEYBOARD INPUT LISTENERS ---
     const keys: Record<string, boolean> = {};
+    let lastHornKeyAt = -Infinity;
     const handleKeyDown = (e: KeyboardEvent) => {
+      // On écrit dans le chat : ce ne sont pas des commandes
+      if (e.target instanceof HTMLInputElement) return;
       keys[e.code] = true;
       if (['Digit1', 'Digit2', 'Digit3', 'Numpad1', 'Numpad2', 'Numpad3'].includes(e.code)) {
         e.preventDefault();
@@ -595,8 +652,11 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
       }
       if (e.code === 'KeyH' || e.code === 'Space') {
         if (e.code === 'Space') e.preventDefault();
-        soundEngine.playKlaxon();
-        honkScatterRef.current = 1.4;
+        // Touche tenue : un coup de klaxon enchaîne l'autre, sans les empiler
+        if (e.timeStamp - lastHornKeyAt > 300) {
+          lastHornKeyAt = e.timeStamp;
+          onHornRef.current();
+        }
       }
     };
     const handleKeyUp = (e: KeyboardEvent) => {
@@ -607,6 +667,10 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
 
     // --- 8. SIMULATION & PHYSICS STATE (demi-tour au rond-point des gares routières) ---
     const phys = createInitialPhysicsState(START_Z, -2.6);
+    // Le nôtre d'abord, puis ceux des autres joueurs
+    const me: Bus = { id: '', z: phys.z, lane: phys.laneOffset, x: 0, yaw: 0, v: 0, dir: 1 };
+    const street: Street = { road, termini, ringPaths, cars: trafficCars, buses: [me], people: [] };
+    const ghosts = new Map<string, GhostTaxibe>();
     // Outil de mise au point (dev uniquement, retiré du build) : téléporter le taxibe,
     // poser une caméra libre
     const debugCam = { on: false, pos: [0, 0, 0], look: [0, 0, 0] };
@@ -624,21 +688,43 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
         debugCam,
         scene,
         THREE,
-        stopZs: stopVisuals.map((s) => s.zPos),
+        stopZs,
+        fuelStations,
+        pedestrianCrossings,
+        policeCheckpoints,
         sectors: routeFrame ? routeFrame.sectors : undefined,
         termini,
-        trafficCars
+        trafficCars,
+        people,
+        solids,
+        stopVisuals,
+        ghosts,
+        me
       };
     }
     const exhaustWorldPos = new THREE.Vector3();
 
-    liveRef.current = { setVehicle, setLight, repair: () => (phys.suspensionHealth = 100) };
+    /** Place (côté, avant) d'un point dans le repère d'un taxibe, s'il est sous sa caisse élargie de r */
+    const under = (b: Bus, x: number, z: number, r: number) => {
+      const dx = x - b.x;
+      const dz = z - b.z;
+      const side = dx * Math.cos(b.yaw) - dz * Math.sin(b.yaw);
+      const front = dx * Math.sin(b.yaw) + dz * Math.cos(b.yaw);
+      return Math.abs(side) < HALF_W + r && Math.abs(front) < HALF_L + r ? { side, front } : null;
+    };
+    const reach = (p: Person) => (p.zebu ? 0.6 : 0.25);
+    /** Remet `me` à la position de la physique */
+    const locate = () => {
+      me.z = phys.z;
+      me.lane = phys.laneOffset;
+      me.x = road.getRoadX(phys.z) + phys.laneOffset;
+      me.v = phys.vForward;
+      me.dir = phys.routeDir;
+    };
+    const massOf = (passengers: number) => 2350 + passengers * 72;
 
     let lapCount = 1;
-    let boardingTimer = 0;
-    let activeStopIdForCycle = '';
-    let stopAlightCount = 0;
-    let stopBoardCount = 0;
+    let exchange: Exchange | null = null;
     let doorSlideOffset = 0;
     let receveurMessage = `Vonona ny zotra ${line.number}! Mankany ${line.stops[line.stops.length - 1]?.name ?? line.stops[0].name
       } — Mandrosoa tompoko ô!`;
@@ -655,10 +741,267 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
     let lastAccidentAt = -Infinity;
     let activePoliceCheckpoint: PoliceCheckpoint | null = null;
     let policeHoldTimer = 0;
+    /** On roulait trop vite en arrivant au contrôle */
+    let speeding = false;
+    /** Accident grave ou personne renversée : le prochain contrôle nous arrête */
+    let wanted = false;
+    let chase: Chase | null = null;
+    let sirenTimer = 0;
+    /** Renversés coup sur coup : une seule facture affichée */
+    let toll = { at: -Infinity, people: 0, zebus: 0, cost: 0 };
+    let hitCount = 0;
+    let myHits: { at: number; row: number[] }[] = [];
+    /** Horloge des passants en solo : elle s'arrête en pause */
+    let streetTime = 0;
+    let fuelDue = 0;
+    let emptyTimer = 0;
+    let lowFuelWarned = false;
+    const tell = (type: TelemetryState['worldEventType'], message: string, seconds: number) => {
+      worldEventType = type;
+      worldEventMessage = message;
+      worldEventTimer = seconds;
+    };
+    const ar = (n: number) => `${n.toLocaleString('fr-FR')} Ar`;
+    /** Amende due à la police après une fouille, et ce qu'elle nous reproche ; 0 : rien */
+    const judge = (fled: boolean) => {
+      const why = [intoxication >= DRUNK && 'mamo ianao', wanted && 'nahavita loza ianao', fled && 'nandositra ianao'];
+      const due = fine(intoxication, wanted, fled);
+      if (due > 0) {
+        onEarnRef.current(-due);
+        intoxication = Math.min(intoxication, 10);
+        stress = Math.min(100, stress + (fled ? 25 : 14));
+      }
+      wanted = false;
+      return due > 0 ? `Lamandy ${ar(due)}: ${why.filter(Boolean).join(', ')}.` : '';
+    };
+
+    /** Voiture de police lancée après chaque joueur qui fuit */
+    const cruisers = new Map<string, { car: TrafficCar; from: PoliceCheckpoint; lightBar: THREE.Group; chasing: boolean }>();
+    const dismissCruiser = (owner: string) => {
+      const c = cruisers.get(owner);
+      if (!c) return;
+      scene.remove(c.car.mesh);
+      trafficCars.splice(trafficCars.indexOf(c.car), 1);
+      c.from.car.visible = true;
+      cruisers.delete(owner);
+    };
+    const sendCruiser = (owner: string, from: PoliceCheckpoint, dir: 1 | -1) => {
+      dismissCruiser(owner);
+      const { car: mesh, lightBar } = buildPoliceCar();
+      enhanceSurfaces(mesh, renderer, { tier: quality.tier });
+      scene.add(mesh);
+      from.car.visible = false;
+      const car = newCar(mesh, '4l', from.zPos, dir, 13);
+      car.mass = 900;
+      car.laneX = -6;
+      car.currentSpeed = 8;
+      placeCar(car, road);
+      trafficCars.push(car);
+      const cruiser = { car, from, lightBar, chasing: true };
+      cruisers.set(owner, cruiser);
+      return cruiser;
+    };
+    const startChase = (from: PoliceCheckpoint) => {
+      sendCruiser(me.id, from, phys.routeDir);
+      chase = newChase();
+      activePoliceCheckpoint = null;
+    };
+
+    // --- CHOCS ---
+    /** Tôle froissée à la vitesse v (m/s) en impactPos : bruit, éclats, secousse, dégâts */
+    const crash = (v: number, front: boolean) => {
+      // Choc devant : le nez plonge ; derrière : il se lève
+      for (const w of front ? [0, 1] : [2, 3]) phys.cornerVel[w] -= Math.min(2.8, v * 0.22);
+      soundEngine.playCrash(v);
+      camShake.kick(v * 0.55);
+      for (let k = 0; k < Math.min(4, v / 3); k++) potholeFx.burst(impactPos, v * 0.5, false, impactFwd, v);
+      phys.suspensionHealth = Math.max(0, phys.suspensionHealth - Math.min(28, v * 1.26));
+      stress = Math.min(100, stress + Math.min(20, v * 1.44));
+    };
+    /** Contact de notre taxibe avec un véhicule (repère de la route) : chacun garde sa part de vitesse selon sa masse. round : au rond-point, simple distance */
+    const collide = (
+      o: { z: number; lane: number; vz: number; vx: number; yaw: number; length: number; wide: number; mass: number; round?: number },
+      bounce = true
+    ) => {
+      const dz = phys.z - o.z;
+      const dx = phys.laneOffset - o.lane;
+      const along = Math.abs(Math.cos(o.yaw));
+      const across = Math.abs(Math.sin(o.yaw));
+      const penZ = 3.1 + along * o.length * 0.5 + across * o.wide - Math.abs(dz);
+      const penX = 0.95 + along * o.wide + across * o.length * 0.5 - Math.abs(dx);
+      if (o.round ? Math.hypot(dx, dz) >= o.round : penZ <= 0 || penX <= 0) return null;
+      const fromSide = !o.round && penX < penZ;
+      const s = Math.sign(fromSide ? dx : dz) || 1;
+      const sinH = Math.sin(phys.headingRel);
+      const cosH = Math.cos(phys.headingRel);
+      const busV = fromSide
+        ? phys.routeDir * (phys.vForward * sinH + phys.vLateral * cosH)
+        : phys.routeDir * (phys.vForward * cosH - phys.vLateral * sinH);
+      const otherV = fromSide ? o.vx : o.vz;
+      const closing = (otherV - busV) * s;
+      let after = otherV;
+      if (closing > 0 && bounce) {
+        const [busAfter, otherAfter] = impact(busV, massOf(passengersOnBoard), otherV, o.mass);
+        const kick = (busAfter - busV) * phys.routeDir;
+        phys.vForward += kick * (fromSide ? sinH : cosH);
+        phys.vLateral += kick * (fromSide ? cosH : -sinH);
+        after = otherAfter;
+      }
+      return { fromSide, s, dx, dz, pen: fromSide ? penX : penZ, busV, closing, after };
+    };
+    /** Suites d'un vrai choc avec un véhicule : dégâts, et réparations de l'autre à payer si c'est notre faute */
+    const smash = (o: { lastHitTime: number }, at: THREE.Vector3, c: NonNullable<ReturnType<typeof collide>>, now: number) => {
+      if (c.closing <= 1.5 || now - o.lastHitTime <= 350) return;
+      o.lastHitTime = now;
+      phys.yawRate += (c.fromSide ? -c.s * Math.sign(c.dz || 1) : c.dx * c.s) * Math.min(1, c.closing * 0.05);
+      impactPos.set((at.x + me.x) / 2, at.y + 0.5, THREE.MathUtils.lerp(me.z, at.z, 0.58));
+      impactFwd.set(0, 0, Math.sign(c.busV) || 1);
+      crash(c.closing, c.dz * phys.routeDir < 0);
+      const kmh = c.closing * 3.6;
+      const fault = atFault(-c.busV * c.s, c.closing, phys.laneOffset * phys.routeDir > 0.6);
+      if (fault && kmh > 30) wanted = true;
+      if (now - lastAccidentAt <= 1800) return;
+      lastAccidentAt = now;
+      receveurMood = 'warn';
+      if (fault) {
+        const cost = bill('car', kmh);
+        onEarnRef.current(-cost);
+        tell('accident', `LOZA — nifandona tamin'ny ${Math.round(kmh)} km/h. Saran'ny fanamboarana: ${ar(cost)}.`, 5);
+        receveurMessage = 'Loza e! Nifandona isika! Miadana ary aza manakaiky loatra ny fiara eo aloha!';
+      } else {
+        tell('accident', `LOZA — nodonin'ny fiara hafa isika tamin'ny ${Math.round(kmh)} km/h: izy no mandoa.`, 5);
+        receveurMessage = 'Loza e! Nodonin\'ny fiara hafa isika! Tsy isika no diso.';
+      }
+    };
+    const hitCar = (car: TrafficCar, shared: boolean, now: number) => {
+      const turned = car.crash?.yaw ?? 0;
+      const vz = car.crash ? car.crash.vz : car.dir * car.currentSpeed;
+      const vx = car.crash?.vx ?? 0;
+      const big = car.type === 'brousse';
+      const c = collide({
+        z: car.zPos,
+        lane: car.laneX,
+        vz,
+        vx,
+        yaw: turned,
+        length: car.length,
+        wide: big ? 0.95 : 0.8,
+        mass: car.mass,
+        round: car.ring ? (big ? 4.2 : 3.7) : undefined
+      });
+      if (!c) return;
+      // Touchée, elle est à nous : c'est nous qui disons aux autres joueurs où elle part
+      if (shared) car.net = null;
+      if (!car.ring) {
+        if (c.fromSide) car.laneX -= c.s * c.pen;
+        else car.zPos -= c.s * c.pen;
+      }
+      if (c.closing <= 0) return;
+      if (car.ring) car.currentSpeed = 0;
+      else if (c.closing > 1.5 || car.crash) {
+        car.crash = {
+          vz: c.fromSide ? vz : c.after,
+          vx: c.fromSide ? c.after : vx - c.dx * c.closing * 0.22,
+          yaw: turned,
+          // Touchée de travers, la voiture pivote
+          spin: (car.crash?.spin ?? 0) + (c.fromSide ? c.s * c.dz : c.dx * c.s) * c.closing * (c.fromSide ? 0.06 : 0.22),
+          t: 0
+        };
+      } else if (!c.fromSide) car.currentSpeed = Math.max(0, c.after * car.dir);
+      smash(car, car.mesh.position, c, now);
+    };
+    const hitGhost = (g: GhostTaxibe, now: number) => {
+      const slope = road.getRoadSlopeX(g.z);
+      const vz = g.v * Math.cos(g.yaw);
+      const c = collide(
+        {
+          z: g.z,
+          lane: g.lane,
+          vz,
+          vx: g.v * Math.sin(g.yaw) - slope * vz,
+          yaw: g.yaw - Math.atan(slope),
+          length: 2 * HALF_L,
+          wide: HALF_W,
+          mass: massOf(g.snap.passengers)
+        },
+        // Le temps que sa nouvelle vitesse nous arrive, on ne recompte pas le même choc
+        now - g.lastHitTime > 400
+      );
+      if (!c) return;
+      // Chacun recule de la moitié : l'autre joueur fait de même chez lui
+      if (c.fromSide) phys.laneOffset += (c.s * c.pen) / 2;
+      else phys.z += (c.s * c.pen) / 2;
+      smash(g, g.bus.root.position, c, now);
+    };
+    /** Poteaux, arbres, pompes et police garée : le nez s'y écrase, le flanc frotte et glisse */
+    const hitSolids = (dt: number) => {
+      for (const s of solids) {
+        if (Math.abs(s.z - me.z) > 4 || (s.post && !s.post.car.visible)) continue;
+        const at = under(me, s.x, s.z, s.r);
+        if (!at) continue;
+        const deep = HALF_L + s.r - Math.abs(at.front);
+        const wide = HALF_W + s.r - Math.abs(at.side);
+        const head = deep < wide;
+        const sin = Math.sin(me.yaw);
+        const cos = Math.cos(me.yaw);
+        const push = head ? -Math.sign(at.front) * deep : -Math.sign(at.side) * wide;
+        phys.z += push * (head ? cos : -sin);
+        phys.laneOffset = me.x + push * (head ? sin : cos) - road.getRoadX(phys.z);
+        const v = phys.vForward * Math.sign(at.front);
+        if (!head) {
+          phys.vLateral *= 0.5;
+          phys.vForward *= 1 - Math.min(1, 1.5 * dt);
+        } else if (v > 0) {
+          phys.vForward *= -0.15;
+          if (v > 1.5) {
+            impactPos.set(s.x, road.getRoadY(s.z) + 0.7, s.z);
+            impactFwd.set(-sin, 0, -cos);
+            crash(v, at.front > 0);
+            receveurMessage = s.post ? 'Loza e! Nodonintsika ny fiaran\'ny polisy!' : 'Loza e! Nidona mafy isika! Miverena eo amin\'ny arabe!';
+            receveurMood = 'warn';
+          }
+        }
+        if (s.post && !chase) startChase(s.post);
+        locate();
+      }
+    };
+    /** On roule sur quelqu'un : il tombe, l'hôpital ou le propriétaire nous envoie la facture, la police nous cherche */
+    const hitPeople = (now: number) => {
+      people.forEach((p, rank) => {
+        const v = phys.vForward;
+        const b = p.body;
+        if (Math.abs(v) < 1 || !p.obj.visible || p.boarding || b.state === 'down') return;
+        const at = under(me, b.x, b.z, reach(p));
+        if (!at) return;
+        const vx = v * Math.sin(me.yaw);
+        const vz = v * Math.cos(me.yaw);
+        const side = Math.sign(at.side) || 1;
+        myHits.push({ at: now, row: [++hitCount, rank, b.x, b.z, vx, vz, side] });
+        phys.vForward *= knockDown(b, vx, vz, massOf(passengersOnBoard), side);
+        soundEngine.playLavakaHit(p.zebu ? 4 : 2.2);
+        camShake.kick(p.zebu ? 4 : 1.8);
+        if (p.zebu) phys.suspensionHealth = Math.max(0, phys.suspensionHealth - Math.abs(v) * 0.8);
+        stress = Math.min(100, stress + 25);
+        wanted = true;
+        const cost = bill(p.zebu ? 'zebu' : 'person', Math.abs(v) * 3.6);
+        onEarnRef.current(-cost);
+        if (now - toll.at > 4000) toll = { at: now, people: 0, zebus: 0, cost: 0 };
+        toll.at = now;
+        toll.cost += cost;
+        if (p.zebu) toll.zebus++;
+        else toll.people++;
+        const who = [toll.people && `olona ${toll.people}`, toll.zebus && `omby ${toll.zebus}`].filter(Boolean).join(' sy ');
+        const what = toll.people ? "Saran'ny hopitaly" : "Onitra ho an'ny tompony";
+        tell('accident', `Nandona ${who} ianao! ${what}: ${ar(toll.cost)}. Mitady anao ny polisy.`, 6);
+        receveurMessage = 'Loza e! Nandona isika! Miadana, misy olona eny amin\'ny sisin-dalana!';
+        receveurMood = 'warn';
+        const post = policeCheckpoints.find((c) => c.officer === p);
+        if (post?.car.visible && !chase) startChase(post);
+      });
+    };
     let actionDuration = 0;
     let activeCockpitItem: CockpitAction | null = null;
     let headDrinkTilt = 0;
-    const busDoorWorld = new THREE.Vector3();
 
     // Gares routières : terminus attendu (le demi-tour n'y compte qu'une fois par arrivée)
     let expectTerminus: Terminus['kind'] = 'end';
@@ -668,32 +1011,9 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
     let camYawReady = false;
 
     // keepServed : arrêt de la gare qu'on vient de desservir à l'arrivée — il reste « fait »
-    // pour le retour (pas de nouvel appel du receveur, ses passagers restés attendent le suivant)
-    const resetStopsForDirection = (newDir: 1 | -1, keepServed: StopVisual | null = null) => {
-      stopVisuals.forEach((sv, idx) => {
-        if (idx === 0 || idx === stopVisuals.length - 1) {
-          phys.fuelPercent = Math.min(100, phys.fuelPercent + 35);
-        }
-        if (sv === keepServed) return;
-        sv.boardedThisLap = false;
-        sv.alightedThisLap = false;
-        const stopRoadX = road.getRoadX(sv.zPos);
-        // Place waiting passengers on the right-hand sidewalk for the active direction
-        const sidewalkX = stopRoadX - newDir * 6.6;
-        sv.waitingRigs.forEach((rig, rIdx) => {
-          rig.group.visible = true;
-          const homeX = sidewalkX - newDir * (rIdx % 2) * 0.55;
-          const homeZ = sv.zPos - newDir * (1.6 - rIdx * 0.85);
-          rig.group.rotation.y = (newDir * Math.PI) / 2;
-          sv.waitingHomePos[rIdx].set(homeX, sv.waitingHomePos[rIdx].y, homeZ);
-          rig.group.position.copy(sv.waitingHomePos[rIdx]);
-          resetPersonPose(rig);
-        });
-        sv.alightingRigs.forEach((rig) => {
-          rig.group.visible = false;
-          resetPersonPose(rig);
-        });
-      });
+    // pour le retour (pas de nouvel appel du receveur)
+    const resetStops = (keepServed?: StopVisual) => {
+      for (const sv of stopVisuals) if (sv !== keepServed) sv.boardedThisLap = sv.alightedThisLap = false;
     };
 
     let lastTime = performance.now();
@@ -704,96 +1024,162 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
     let animFrameId = 0;
 
     // --- MULTIPLAYER: GHOST TAXIBES (remote players) ---
-    const ghostRigs = new Map<string, GhostTaxibeRig>();
     let lastAppliedHornPulseAt = 0;
+    const dropGhost = (g: GhostTaxibe) => {
+      if (g.exchange) closeExchange(g.exchange, false);
+      dismissCruiser(g.id);
+      g.dispose();
+      ghosts.delete(g.id);
+    };
 
-    const syncGhosts = () => {
-      const remotes = remotePlayersRef.current;
-      const alive = new Set<string>();
-      for (const rp of remotes) {
-        alive.add(rp.id);
-        let rig = ghostRigs.get(rp.id);
-        if (!rig) {
-          rig = buildGhostTaxibe(rp.name, rp.color);
-          scene.add(rig.root);
-          // Initialise render state so the ghost doesn't snap in from (0,0,0).
-          rig.renderZ = rp.snapshot.z;
-          rig.renderLane = rp.snapshot.laneOffset;
-          rig.renderYaw = rp.snapshot.yaw;
-          ghostRigs.set(rp.id, rig);
-        }
-        // Update targets. Yaw is unwrapped against renderYaw for smooth lerp.
-        rig.targetZ = rp.snapshot.z;
-        rig.targetLane = rp.snapshot.laneOffset;
-        rig.targetYaw = rig.renderYaw + shortestAngle(rig.renderYaw, rp.snapshot.yaw);
-        rig.targetVForward = rp.snapshot.vForward;
-        rig.targetBraking = rp.snapshot.braking;
-        rig.targetRouteDir = rp.snapshot.routeDir;
-        rig.targetSteer = rp.snapshot.steerAngle;
-        rig.lastSnapAt = rp.snapshot.tSent;
+    /** Un autre joueur vient de parler : voitures et traversées qu'il mène, gens renversés, police à ses trousses, arrêt en cours */
+    const hear = (g: GhostTaxibe) => {
+      const { snap, at } = g;
+      for (const [rank, ...row] of snap.cars) {
+        const car = rank < lineCars ? trafficCars[rank] : undefined;
+        if (!car) continue;
+        const holder = car.net?.by ?? me.id;
+        const holderZ = street.buses.find((b) => b.id === holder)?.z ?? Infinity;
+        const closer = leads({ id: g.id, d: Math.abs(row[0] - snap.z) }, { id: holder, d: Math.abs(car.zPos - holderZ) });
+        if (holder === g.id || closer) hearCar(car, g.id, at, row);
       }
-      // Remove ghosts that are no longer present.
-      ghostRigs.forEach((rig, id) => {
-        if (!alive.has(id)) {
-          scene.remove(rig.root);
-          rig.dispose();
-          ghostRigs.delete(id);
-        }
-      });
-      // Apply latest horn pulse flash.
-      const pulse = remoteHornPulseRef.current;
-      if (pulse && pulse.at !== lastAppliedHornPulseAt) {
-        lastAppliedHornPulseAt = pulse.at;
-        const rig = ghostRigs.get(pulse.id);
-        if (rig) rig.lastHornAt = performance.now();
+      // Celles dont il ne parle plus sont de nouveau à nous
+      for (const car of trafficCars) if (car.net?.by === g.id && car.net.at !== at) car.net = null;
+
+      const players = [me, ...[...ghosts.values()].filter((o) => at - o.at < 1000)];
+      for (const [i, progress, direction] of snap.crossings) {
+        const c = pedestrianCrossings[i];
+        if (!c || nearest(players, c.zPos) !== g) continue;
+        c.progress = THREE.MathUtils.clamp(progress, 0, 1);
+        c.direction = direction < 0 ? -1 : 1;
+      }
+
+      for (const [n, rank, x, z, vx, vz, side] of snap.hits) {
+        if (n <= g.lastHit) continue;
+        g.lastHit = n;
+        const p = people[rank];
+        // La foule accompagne chaque taxibe : chez nous, cette personne peut être bien plus loin
+        if (!p?.obj.visible || p.boarding || Math.hypot(p.body.x - x, p.body.z - z) > 12) continue;
+        p.body.x = x;
+        p.body.z = z;
+        knockDown(p.body, vx, vz, massOf(snap.passengers), side);
+      }
+
+      const from = snap.police && policeCheckpoints[snap.police[0]];
+      if (snap.police && from) {
+        const cruiser = cruisers.get(g.id) ?? sendCruiser(g.id, from, snap.routeDir);
+        cruiser.chasing = snap.police[1] === 1;
+        hearCar(cruiser.car, g.id, at, snap.police.slice(2));
+      } else dismissCruiser(g.id);
+
+      const stop = snap.boarding && stopVisuals[snap.boarding[0]];
+      if (g.exchange && g.exchange.stop !== stop) {
+        closeExchange(g.exchange, g.exchange.t > 2);
+        g.exchange = null;
+      }
+      if (snap.boarding && stop) {
+        const [, way, t, alight, mask] = snap.boarding;
+        const dir = way < 0 ? -1 : 1;
+        g.exchange ??= openExchange(stop, dir, alight, stop.waiting[dir].filter((p, i) => (mask >> i) & 1 && !p.boarding && p.away <= 0));
+        g.exchange.t = t;
       }
     };
 
-    const updateGhosts = (dt: number, nowMs: number) => {
-      // Classic entity interpolation: snapshots at 10Hz, so target ~100ms
-      // in the past. We lerp exponentially toward the latest snapshot
-      // and add linear extrapolation using vForward/routeDir when the
-      // snapshot is older than the render delay.
-      const RENDER_DELAY_MS = 100;
-      const MAX_EXTRAPOLATE_MS = 400;
-      const alpha = 1 - Math.exp(-dt * 11); // smoothing factor
-      ghostRigs.forEach((rig) => {
-        const age = Math.max(0, nowMs - rig.lastSnapAt);
-        let predictedZ = rig.targetZ;
-        if (age > RENDER_DELAY_MS) {
-          const extrapolateMs = Math.min(age - RENDER_DELAY_MS, MAX_EXTRAPOLATE_MS);
-          predictedZ += rig.targetVForward * rig.targetRouteDir * (extrapolateMs / 1000);
+    const syncGhosts = (now: number, dt: number) => {
+      const remotes = remotePlayersRef.current;
+      for (const g of [...ghosts.values()]) if (!remotes.some((r) => r.id === g.id)) dropGhost(g);
+      for (const { id, name, color, snapshot } of remotes) {
+        let g = ghosts.get(id);
+        // Passé au garage : autre modèle ou autre peinture
+        if (g && (g.snap.vehicle !== snapshot.vehicle || g.snap.paint !== snapshot.paint)) {
+          dropGhost(g);
+          g = undefined;
         }
-        rig.renderZ += (predictedZ - rig.renderZ) * alpha;
-        rig.renderLane += (rig.targetLane - rig.renderLane) * alpha;
-        rig.renderYaw += (rig.targetYaw - rig.renderYaw) * alpha;
-
-        const rX = road.getRoadX(rig.renderZ);
-        const rY = road.getRoadY(rig.renderZ);
-        rig.root.position.set(rX + rig.renderLane, rY + 0.04, rig.renderZ);
-        rig.root.rotation.order = 'YXZ';
-        rig.root.rotation.y = rig.renderYaw;
-
-        // Wheel spin proxy: forward speed → angular velocity on ground wheels.
-        const spin = (rig.targetVForward / 0.42) * dt;
-        for (let w = 0; w < rig.wheelMeshes.length; w++) {
-          rig.wheelMeshes[w].rotation.x += spin;
+        if (!g) {
+          g = buildGhostTaxibe(name, color, snapshot, line);
+          enhanceSurfaces(g.bus.root, renderer, { tier: quality.tier });
+          scene.add(g.bus.root);
+          ghosts.set(id, g);
         }
-
-        // Brake lights
-        if (rig.targetBraking) {
-          rig.brakeLightMat.emissive.setHex(0xff1e1e);
-          rig.brakeLightMat.emissiveIntensity = 1.8;
-        } else {
-          rig.brakeLightMat.emissive.setHex(0x450a0a);
-          rig.brakeLightMat.emissiveIntensity = 0.35;
+        if (g.snap.tSent !== snapshot.tSent) {
+          g.snap = snapshot;
+          g.at = now;
+          hear(g);
         }
+        moveGhost(g, road, termini, now, dt);
+        if (g.exchange) {
+          g.exchange.t = Math.min(STOP_SECONDS, g.exchange.t + dt);
+          showExchange(g.exchange, g.bus.root, road);
+        }
+      }
+      street.buses = [me, ...ghosts.values()];
+      const pulse = remoteHornPulseRef.current;
+      if (pulse && pulse.at !== lastAppliedHornPulseAt) {
+        lastAppliedHornPulseAt = pulse.at;
+        const g = ghosts.get(pulse.id);
+        if (g) {
+          g.hornAt = now;
+          soundEngine.playKlaxon(Math.hypot(g.x - me.x, g.z - me.z));
+        }
+      }
+    };
 
-        // Horn flash: pulse the name label scale.
-        const sinceHorn = nowMs - rig.lastHornAt;
-        const hornPulse = sinceHorn >= 0 && sinceHorn < 500 ? 1 + Math.sin((sinceHorn / 500) * Math.PI) * 0.3 : 1;
-        rig.nameSprite.scale.set(5.0 * hornPulse, 1.25 * hornPulse, 1);
-      });
+    /** Ce qu'on dit aux autres joueurs, 10 fois par seconde */
+    const snapshot = (now: number, braking: boolean): LocalSnapshot => {
+      const near = (z: number) => Math.abs(z - phys.z) < 300;
+      const short = (row: number[]) => row.map((n) => Math.round(n * 100) / 100);
+      const cruiser = cruisers.get(me.id);
+      myHits = myHits.filter((h) => now - h.at < 2000);
+      return {
+        z: phys.z,
+        laneOffset: phys.laneOffset,
+        yaw: me.yaw,
+        vForward: phys.vForward,
+        routeDir: phys.routeDir,
+        braking,
+        steerAngle: phys.steerAngle,
+        vehicle: spec.id,
+        paint: spec.stripeHex,
+        passengers: passengersOnBoard,
+        cars: trafficCars.slice(0, lineCars).flatMap((car, i) => (car.net || !near(car.zPos) ? [] : [short([i, ...carRow(car)])])),
+        crossings: pedestrianCrossings.flatMap((c, i) => (near(c.zPos) ? [[i, c.progress, c.direction]] : [])),
+        hits: myHits.map((h) => h.row),
+        boarding: exchange && [
+          stopVisuals.indexOf(exchange.stop),
+          exchange.dir,
+          exchange.t,
+          exchange.alight,
+          exchange.stop.waiting[exchange.dir].reduce((mask, p, i) => mask | (exchange!.boarders.includes(p) ? 1 << i : 0), 0)
+        ],
+        police: cruiser ? [policeCheckpoints.indexOf(cruiser.from), chase ? 1 : 0, ...short(carRow(cruiser.car))] : null
+      };
+    };
+
+    liveRef.current = {
+      setVehicle,
+      setLight,
+      repair: () => (phys.suspensionHealth = 100),
+      // Départ d'une course : tout le monde sur la ligne, avec les mêmes voitures et les mêmes passagers
+      start: (race) => {
+        me.id = race.me;
+        [...cruisers.keys()].forEach(dismissCruiser);
+        spawnTraffic(race.me !== '');
+        Object.assign(phys, createInitialPhysicsState(START_Z + race.slot * GRID_GAP, -2.6));
+        if (exchange) closeExchange(exchange, false);
+        for (const p of people) if (p.away > 0) p.away = 0.001;
+        resetStops();
+        exchange = null;
+        activePoliceCheckpoint = null;
+        chase = null;
+        wanted = false;
+        intoxication = 0;
+        passengersOnBoard = 6;
+        lapCount = 1;
+        expectTerminus = 'end';
+        stationGreeted = null;
+        camYawReady = false;
+        placed = false;
+      }
     };
 
     // --- 9. MAIN GAME LOOP ---
@@ -810,16 +1196,18 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
           honkScatterRef.current = Math.max(0, honkScatterRef.current - dt);
         }
 
+        // À plusieurs, la course continue derrière le garage ou le menu : commandes lâchées, frein à main serré
+        const driving = !showroomRef.current;
         const tc = touchControlsRef.current;
-        let isThrottle = Boolean(
+        const isThrottle = driving && Boolean(
           keys['ArrowUp'] || keys['KeyW'] || keys['KeyZ'] || tc.throttle
         );
-        let isBrake = Boolean(keys['ArrowDown'] || keys['KeyS'] || tc.brake);
-        const isLeft = Boolean(
+        const isBrake = driving && Boolean(keys['ArrowDown'] || keys['KeyS'] || tc.brake);
+        const isLeft = driving && Boolean(
           keys['ArrowLeft'] || keys['KeyA'] || keys['KeyQ'] || tc.left
         );
-        const isRight = Boolean(keys['ArrowRight'] || keys['KeyD'] || keys['KeyRight'] || tc.right);
-        const isHandbrake = Boolean(keys['ShiftLeft'] || keys['ShiftRight'] || keys['KeyB']);
+        const isRight = driving && Boolean(keys['ArrowRight'] || keys['KeyD'] || keys['KeyRight'] || tc.right);
+        const isHandbrake = !driving || Boolean(keys['ShiftLeft'] || keys['ShiftRight'] || keys['KeyB']);
 
         if (worldEventTimer > 0) {
           worldEventTimer = Math.max(0, worldEventTimer - dt);
@@ -829,92 +1217,152 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
           }
         }
 
-        // Pedestrians enter a marked crossing as the taxibe approaches; slow down to let them pass.
-        let pedestrianInRoad = false;
-        for (const crossing of pedestrianCrossings) {
-          const distance = Math.abs(phys.z - crossing.zPos);
-          if (crossing.completed && distance > 105) crossing.completed = false;
-          if (!crossing.completed && crossing.startedAt === null && distance < 82) {
-            crossing.startedAt = now;
-            worldEventMessage = crossing.zebus.length
-              ? 'Misy omby miampita ny lalana: miadana!'
-              : "Misy mpandeha an-tongotra eo amin'ny lalan-kiampita: miadana!";
-            worldEventType = 'pedestrian';
-            worldEventTimer = 3;
-          }
-          if (crossing.startedAt === null) continue;
-          const progress = THREE.MathUtils.clamp((now - crossing.startedAt) / 5200, 0, 1);
-          const pedestrianX = crossing.direction * THREE.MathUtils.lerp(8, -8, progress);
-          crossing.group.position.set(
-            road.getRoadX(crossing.zPos) + pedestrianX,
-            road.getRoadY(crossing.zPos) + (Math.abs(pedestrianX) > 6.2 ? 0.16 : 0.04),
-            crossing.zPos
-          );
-          crossing.group.rotation.y = -crossing.direction * Math.PI * 0.5;
-          animatePersonWalk(crossing.rig, progress * Math.PI * 8, 0.72);
-          crossing.zebus.forEach((zebu, i) => animateZebuWalk(zebu, progress * Math.PI * (14 + i)));
-          const ahead = (crossing.zPos - phys.z) * phys.routeDir;
-          pedestrianInRoad ||=
-            progress > 0.12 && progress < 0.9 && ahead > 0 && ahead < 8 + phys.vForward ** 2 / (1.6 * BRAKE_DECEL);
-          if (progress >= 1) {
-            crossing.startedAt = null;
-            crossing.completed = true;
+        syncGhosts(now, dt);
+        const { buses } = street;
+
+        // Piétons et zébus traversent à l'approche d'un taxibe : à nous de freiner, sinon on les renverse
+        for (const c of pedestrianCrossings) {
+          const distance = Math.min(...buses.map((b) => Math.abs(b.z - c.zPos)));
+          if (c.progress === 1 && distance > 105) {
             // Resté sur l'autre trottoir, il retraversera au prochain passage
-            crossing.direction = crossing.direction === 1 ? -1 : 1;
-            resetPersonPose(crossing.rig);
+            c.direction = c.direction === 1 ? -1 : 1;
+            c.progress = 0;
           }
-        }
-        policeCheckpoints.forEach((checkpoint) => {
-          checkpoint.lightBar.visible = Math.sin(now * 0.012) > -0.2;
-          checkpoint.officer.lookAt(taxibe.root.position);
-        });
-        if (pedestrianInRoad) {
-          isThrottle = false;
-          isBrake = Math.abs(phys.vForward) > 0.3;
+          if (c.progress === 0 && distance < 82) c.progress = 0.001;
+          const walking = c.progress > 0 && c.progress < 1;
+          // Quelqu'un est à terre ou un taxibe barre le passage : tout le monde attend
+          const waiting = c.walkers.some(
+            (w) => w.body.state !== 'up' || buses.some((b) => Math.abs(b.v) < 1 && under(b, w.body.x, w.body.z, reach(w)))
+          );
+          if (walking && !waiting) c.progress = Math.min(1, c.progress + dt / 8.5);
+          const x = road.getRoadX(c.zPos) + c.direction * THREE.MathUtils.lerp(8, -8, c.progress);
+          c.walkers.forEach((w, i) => {
+            w.home.set(x - c.direction * w.z, 0, c.zPos + c.direction * w.x);
+            w.yaw = -c.direction * Math.PI * 0.5;
+            if (!walking || w.body.state !== 'up') return;
+            if (w.zebu) animateZebuWalk(w.zebu, c.progress * Math.PI * (14 + i));
+            else if (w.rig) animatePersonWalk(w.rig, c.progress * Math.PI * 12, 0.72);
+          });
+          if (c.walking && !walking) for (const w of c.walkers) if (w.rig) resetPersonPose(w.rig);
+          c.walking = walking;
+          const ahead = (c.zPos - phys.z) * phys.routeDir;
+          if (walking && ahead > 0 && ahead < 82 && !worldEventMessage) {
+            tell(
+              'pedestrian',
+              c.walkers.length > 1
+                ? 'Misy omby miampita ny lalana: miadana!'
+                : "Misy mpandeha an-tongotra eo amin'ny lalan-kiampita: miadana!",
+              1
+            );
+          }
         }
 
-        // A high blood-alcohol level triggers a forced roadside sobriety check.
-        if (!activePoliceCheckpoint && intoxication >= 55) {
-          activePoliceCheckpoint = policeCheckpoints.find(
-            (checkpoint) => Math.abs(phys.z - checkpoint.zPos) < 68 && now - checkpoint.lastControlAt > 45000
-          ) ?? null;
-          if (activePoliceCheckpoint) {
-            activePoliceCheckpoint.lastControlAt = now;
+        const blink = Math.sin(now * 0.012) > -0.2;
+        for (const post of policeCheckpoints) {
+          const { home } = post.officer;
+          const b = nearest(buses, post.zPos);
+          post.lightBar.visible = blink;
+          post.officer.yaw = Math.atan2(b.x - home.x, b.z - home.z);
+        }
+        overhaul.update(me.id ? clock() / 1000 : (streetTime += dt), phys.z);
+        for (const p of people) settle(p, road, now, dt);
+
+        // Contrôle : la police fait signe, au joueur de s'arrêter… ou de fuir. En règle, il n'a rien à payer.
+        const kmh = Math.abs(phys.vForward) * 3.6;
+        const post =
+          !activePoliceCheckpoint &&
+          !chase &&
+          policeCheckpoints.find((c) => {
+            const ahead = (c.zPos - phys.z) * phys.routeDir;
+            return ahead > 0 && ahead < 68 && now - c.lastControlAt > 45000 && c.car.visible;
+          });
+        if (post) {
+          post.lastControlAt = now;
+          speeding = kmh > 65;
+          if (intoxication >= 55 || wanted || speeding || Math.random() < 0.5) {
+            activePoliceCheckpoint = post;
             policeHoldTimer = 0;
-            worldEventMessage = "Fisavana polisy: mijanòna eo amin'ny sisin-dalana, aza miainga!";
-            worldEventType = 'police';
-            worldEventTimer = 8;
+            soundEngine.playReceveurWhistle();
           }
         }
         if (activePoliceCheckpoint) {
-          isThrottle = false;
-          isBrake = Math.abs(phys.vForward) > 0.7;
-          worldEventMessage = 'Fisavana polisy: ajanòny tsara ny taxibe.';
-          worldEventType = 'police';
-          worldEventTimer = 1.1;
-          if (Math.abs(phys.vForward) <= 0.7) {
-            phys.vForward = 0;
-            phys.vLateral = 0;
+          if ((activePoliceCheckpoint.zPos - phys.z) * phys.routeDir < -20) startChase(activePoliceCheckpoint);
+          else if (kmh > 2.5) {
+            policeHoldTimer = 0;
+            tell('police', 'Fisavana polisy: ajanòny ny taxibe! Raha mandositra ianao dia henjehina.', 1.1);
+          } else {
             policeHoldTimer += dt;
+            tell('police', `Fisavana… aza miainga: ${Math.ceil(4.5 - policeHoldTimer)} s`, 1);
             if (policeHoldTimer >= 4.5) {
-              const fine = 1200;
-              onEarnRef.current(-fine);
-              intoxication = Math.min(intoxication, 10);
-              stress = Math.min(100, stress + 14);
-              worldEventMessage = `Vita ny fisavana: tsy mamo intsony ianao. Lamandy ${fine.toLocaleString('fr-FR')} Ar.`;
-              worldEventType = 'police';
-              worldEventTimer = 6;
+              const verdict = judge(false) || 'Ara-dalàna ny zava-drehetra: tsy misy lamandy, afaka mandeha ianao.';
+              tell('police', `Vita ny fisavana. ${verdict}${speeding ? ' Miadana kokoa azafady!' : ''}`, 6);
               activePoliceCheckpoint = null;
-              policeHoldTimer = 0;
-            } else {
-              worldEventMessage = `Fitsapana fahamamoana… ${Math.ceil(4.5 - policeHoldTimer)} s`;
-              worldEventType = 'police';
-              worldEventTimer = 1;
             }
           }
         }
 
-        let totalYaw = 0;
+        // Poursuites : la nôtre, et celles des autres joueurs
+        let siren = Infinity;
+        for (const c of cruisers.values()) {
+          c.lightBar.visible = blink;
+          if (c.chasing) siren = Math.min(siren, c.car.mesh.position.distanceTo(taxibe.root.position));
+        }
+        sirenTimer -= dt;
+        if (siren < 400 && sirenTimer <= 0) {
+          sirenTimer = 0.95;
+          soundEngine.playSiren(siren);
+        }
+        const hunter = cruisers.get(me.id);
+        if (hunter && chase) {
+          const distance = hunter.car.mesh.position.distanceTo(taxibe.root.position);
+          const end = stepChase(chase, distance, phys.vForward, hunter.car.crash !== null, dt);
+          tell('police', `Enjehin'ny polisy ianao! Mandosira mandritra ny ${Math.ceil(chase.left)} s (${Math.round(distance)} m)`, 1);
+          if (end === 'caught') tell('police', `Tratra ianao! ${judge(true)}`, 7);
+          else if (end === 'escaped') tell('police', 'Afa-nandositra ianao! Very lalana ny polisy.', 6);
+          if (end) {
+            chase = null;
+            wanted = false;
+            hunter.chasing = false;
+          }
+        } else if (hunter && buses.every((b) => Math.abs(b.z - hunter.car.zPos) > 150)) dismissCruiser(me.id);
+
+        // Gasoil : on fait le plein à l'arrêt devant les pompes
+        const pump = fuelStations.find((z) => Math.abs(phys.z - z) < 7);
+        if (pump !== undefined && phys.fuelPercent < 99.5 && Math.abs(phys.laneOffset) > 3.4) {
+          // Caisse vide : le plein se fait à crédit, la dette grossit
+          if (kmh > 1) tell('fuel', 'Tobin-tsolika: mijanòna eo akaikin\'ny paompy mba hameno gasoil.', 1);
+          else {
+            const added = Math.min(14 * dt, 100 - phys.fuelPercent);
+            phys.fuelPercent += added;
+            fuelDue += added * FUEL_PRICE;
+            lowFuelWarned = false;
+            tell('fuel', `Mameno gasoil… ${Math.round(phys.fuelPercent)} % (${FUEL_PRICE} Ar isaky ny 1 %)`, 1.5);
+          }
+        }
+        if (fuelDue >= 120) {
+          onEarnRef.current(-120);
+          fuelDue -= 120;
+        }
+        if (phys.fuelPercent < 20 && !lowFuelWarned) {
+          lowFuelWarned = true;
+          const next = Math.min(
+            ...fuelStations.map((z) => {
+              const ahead = (z - phys.z) * phys.routeDir;
+              return ahead > 0 ? ahead : phys.routeDir === 1 ? 2 * routeLength - phys.z - z : phys.z + z;
+            })
+          );
+          tell('fuel', `Kely sisa ny gasoil! Tobin-tsolika manaraka: ${Math.round(next / 10) * 10} m.`, 7);
+        }
+        // Panne sèche : le receveur part chercher un bidon, cher, pour ne jamais rester bloqué
+        emptyTimer = phys.fuelPercent <= 0 && kmh < 1 ? emptyTimer + dt : 0;
+        if (emptyTimer > 0) tell('fuel', `Lany ny gasoil! Maka bidao ny receveur… ${Math.ceil(8 - emptyTimer)} s`, 1);
+        if (emptyTimer >= 8) {
+          emptyTimer = 0;
+          phys.fuelPercent = 10;
+          onEarnRef.current(-2000);
+          tell('fuel', `Nahazo gasoil 10 %: ${ar(2000)}. Mandehana any amin'ny tobin-tsolika!`, 6);
+        }
+
         let activeRoadYaw = 0;
         let activeRoadPitch = 0;
 
@@ -927,7 +1375,8 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
               brake: isBrake,
               left: isLeft,
               right: isRight,
-              handbrake: isHandbrake
+              handbrake: isHandbrake,
+              intoxication
             },
             spec,
             line,
@@ -940,15 +1389,19 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
             dt,
             now,
             wheelLocal,
-            termini
+            termini,
+            laneLimit
           );
+          me.yaw = stepRes.roadYaw + phys.headingRel;
+          locate();
+          hitSolids(dt);
+          hitPeople(now);
 
           soundEngine.updateEngineHum(phys.rpm, isThrottle, isPausedRef.current);
 
           // Nids-de-poule : on voit, on entend et on sent chaque choc
           if (stepRes.impacts.length > 0) {
-            const travelYaw = stepRes.roadYaw + phys.headingRel;
-            impactFwd.set(Math.sin(travelYaw), 0, Math.cos(travelYaw));
+            impactFwd.set(Math.sin(me.yaw), 0, Math.cos(me.yaw));
             let edgeMax = 0;
             let wetHit = false;
             let rimHit = false;
@@ -1000,10 +1453,10 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
           if (turned && turned.kind === expectTerminus && phys.routeDir === -turned.arriveDir) {
             expectTerminus = turned.kind === 'end' ? 'start' : 'end';
             stationGreeted = null;
-            activeStopIdForCycle = '';
+            onTerminusRef.current();
             const gareStop = turned.kind === 'end' ? stopVisuals[stopVisuals.length - 1] : stopVisuals[0];
-            const gareServed = gareStop && gareStop.boardedThisLap ? gareStop : null;
-            resetStopsForDirection(phys.routeDir, gareServed);
+            const gareServed = gareStop.boardedThisLap ? gareStop : undefined;
+            resetStops(gareServed);
             if (gareServed) lastWhistleStopId = gareServed.stopId;
             if (phys.routeDir === 1) {
               lapCount += 1;
@@ -1017,7 +1470,6 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
 
           activeRoadYaw = stepRes.roadYaw;
           activeRoadPitch = stepRes.roadPitch;
-          totalYaw = stepRes.roadYaw + phys.headingRel;
         }
 
         // Besoins et interactions cockpit : actions disponibles même pendant la conduite.
@@ -1148,17 +1600,10 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
           }
         }
 
-        // Position & orient Player Taxibe rig
-        const rX = road.getRoadX(phys.z);
-        const rY = road.getRoadY(phys.z);
-
-        // L’ivresse fait légèrement tanguer et zigzaguer le véhicule.
-        const drunkK = intoxication / 100;
-        const drunkLateral = Math.sin(now * 0.0011) * drunkK * 0.22;
-        const drunkYaw = Math.sin(now * 0.00087 + 0.5) * drunkK * 0.045;
-        taxibe.root.position.set(rX + phys.laneOffset + drunkLateral, rY + 0.04, phys.z);
+        // Position & orient Player Taxibe rig (l'ivresse fait zigzaguer dans la physique)
+        taxibe.root.position.set(me.x, road.getRoadY(me.z) + 0.04, me.z);
         taxibe.root.rotation.order = 'YXZ';
-        taxibe.root.rotation.y = totalYaw + drunkYaw;
+        taxibe.root.rotation.y = me.yaw;
         taxibe.root.rotation.x = activeRoadPitch;
 
         // Sprung chassis pitch, roll, heave
@@ -1211,277 +1656,31 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
           phys.routeDir
         );
 
-        overhaul.update(dt, phys.z);
         cityStreamer.update(phys.z);
 
-        // --- MULTIPLAYER TICK ---
-        syncGhosts();
-        updateGhosts(dt, now);
-
-        // Emit local snapshot at ~10Hz to the network layer.
-        netEmitAccumulator += dt;
-        if (netEmitAccumulator >= 0.1 && onLocalSnapshotRef.current) {
-          netEmitAccumulator = 0;
-          onLocalSnapshotRef.current({
-            z: phys.z,
-            laneOffset: phys.laneOffset,
-            yaw: totalYaw,
-            vForward: phys.vForward,
-            routeDir: phys.routeDir,
-            braking: brakingActive,
-            steerAngle: phys.steerAngle
-          });
-        }
-
         // --- INTELLIGENT TRAFFIC UPDATE (FOLLOWING, QUEUING, OVERTAKING & COLLISIONS) ---
-        // Au bout de la ligne, les voitures font le tour du rond-point de la gare routière et
-        // repartent en sens inverse : plus de téléportation ni de voitures figées au terminus.
-        const playerMass = 2350 + passengersOnBoard * 72;
-        const playerSpeedSigned = phys.vForward * (phys.routeDir === 1 ? 1 : -1);
-        const playerX = road.getRoadX(phys.z) + phys.laneOffset;
-
-        for (let i = 0; i < trafficCars.length; i++) {
-          const car = trafficCars[i];
+        // Devant une traversée, les deux files s'arrêtent ; devant quelqu'un à terre, seulement la sienne
+        street.people = [
+          ...pedestrianCrossings.filter((c) => c.walking).map((c) => ({ z: c.zPos, lane: 0, wide: 9 })),
+          ...people
+            .filter((p) => p.body.state !== 'up' && p.obj.visible)
+            .map((p) => ({ z: p.body.z, lane: p.body.x - road.getRoadX(p.body.z), wide: 2.2 }))
+        ];
+        const honker = honkScatterRef.current > 0 ? me : null;
+        trafficCars.forEach((car, i) => {
           car.mesh.visible = true;
-          let minAheadGap = Infinity;
-          let aheadSpeed = car.baseSpeed;
-          let blockedByStoppedBus = false;
-          let targetSpeed = car.baseSpeed;
-
-          if (car.ring) {
-            // --- Tour du rond-point : on suit la voiture de devant, on cède au taxibe ---
-            const ring = car.ring;
-            for (let j = 0; j < trafficCars.length; j++) {
-              if (i === j) continue;
-              const other = trafficCars[j];
-              let gap = Infinity;
-              if (other.ring) {
-                if (other.ring.t === ring.t && other.ring.s > ring.s) {
-                  gap = other.ring.s - ring.s - (car.length + other.length) * 0.5;
-                }
-              } else if (other.dir === -ring.t.arriveDir) {
-                // Voiture qui vient de ressortir sur la voie de retour
-                const away = ring.path.qJoin - toLocal(ring.t, 0, other.zPos).q;
-                if (away > -2 && away < 30 && Math.abs(other.laneX - other.baseLaneX) < 1.5) {
-                  gap = ring.path.length - ring.s + away - (car.length + other.length) * 0.5;
-                }
-              }
-              if (gap < minAheadGap) {
-                minAheadGap = gap;
-                aheadSpeed = other.currentSpeed;
-              }
-            }
-            for (const ds of [2.5, 5.5, 8.5, 11.5, 14.5]) {
-              const p = ring.path.at(ring.s + ds);
-              if (Math.hypot(p.x - playerX, p.z - phys.z) < 3.6) {
-                const gap = ds - car.length * 0.5 - 1.2;
-                if (gap < minAheadGap) {
-                  minAheadGap = gap;
-                  aheadSpeed = 0;
-                }
-                break;
-              }
-            }
-            targetSpeed = Math.min(car.baseSpeed, 6.2);
-          } else {
-            const ti = car.dir === 1 ? 1 : 0;
-            const towards = termini[ti];
-            const toJoin = ringPaths[ti].qJoin - toLocal(towards, 0, car.zPos).q;
-            const nearStation = toJoin < 75;
-
-            // 1. Voitures devant dans le même sens (et celles déjà engagées au rond-point)
-            for (let j = 0; j < trafficCars.length; j++) {
-              if (i === j) continue;
-              const other = trafficCars[j];
-              if (other.ring) {
-                if (other.ring.t === towards && toJoin < 45) {
-                  const gap = toJoin + other.ring.s - (car.length + other.length) * 0.5;
-                  if (gap < minAheadGap) {
-                    minAheadGap = gap;
-                    aheadSpeed = other.currentSpeed;
-                  }
-                }
-                continue;
-              }
-              if (other.dir !== car.dir) continue;
-              if (Math.abs(other.laneX - car.laneX) > 1.85) continue;
-
-              const dzAhead = (other.zPos - car.zPos) * car.dir;
-              if (dzAhead > 0 && dzAhead < minAheadGap) {
-                minAheadGap = dzAhead - (car.length + other.length) * 0.5;
-                aheadSpeed = other.currentSpeed;
-              }
-            }
-
-            // 2. Taxibe du joueur devant dans la même voie (dans tous les sens aux abords des gares)
-            if (phys.routeDir === car.dir || nearStation) {
-              const dzPlayer = (phys.z - car.zPos) * car.dir;
-              if (dzPlayer > 0 && Math.abs(phys.laneOffset - car.laneX) < 2.15) {
-                const bumperGap = dzPlayer - (car.length * 0.5 + 3.4) - CAMERA_ROOM;
-                if (bumperGap < minAheadGap) {
-                  minAheadGap = bumperGap;
-                  aheadSpeed = phys.routeDir === car.dir ? Math.max(0, phys.vForward) : 0;
-                  if (aheadSpeed < 1.5) {
-                    blockedByStoppedBus = true;
-                  }
-                }
-              }
-            }
-
-            // Piétons ou zébus engagés : on s'arrête avant le passage
-            for (const crossing of pedestrianCrossings) {
-              const gap = (crossing.zPos - car.zPos) * car.dir - car.length * 0.5;
-              if (crossing.startedAt !== null && gap > 0 && gap < minAheadGap) {
-                minAheadGap = gap;
-                aheadSpeed = 0;
-              }
-            }
-
-            // 3. Overtaking / squeezing past stopped bus if oncoming lane is clear, or yielding to honk
-            //    (aux abords d'une gare, chacun reste dans sa voie)
-            let desiredLane = car.baseLaneX;
-            if (nearStation) {
-              desiredLane = car.baseLaneX;
-            } else if (honkScatterRef.current > 0 && Math.abs(car.zPos - phys.z) < 28 && car.dir === phys.routeDir) {
-              // Pull slightly closer to curb when player honks
-              desiredLane = car.baseLaneX - car.dir * 0.65;
-            } else if (blockedByStoppedBus && minAheadGap < 18 && minAheadGap > 2) {
-              // Check if oncoming lane is clear before squeezing past
-              let oncomingClear = true;
-              for (let k = 0; k < trafficCars.length; k++) {
-                const opp = trafficCars[k];
-                if (opp.ring || opp.dir === car.dir) continue;
-                const relZ = (opp.zPos - car.zPos) * car.dir;
-                if (relZ > -10 && relZ < 58) {
-                  oncomingClear = false;
-                  break;
-                }
-              }
-              if (oncomingClear) {
-                desiredLane = -car.dir * 0.45; // Squeeze near center line
-              }
-            }
-
-            car.targetLaneX = desiredLane;
-            car.laneX = THREE.MathUtils.lerp(car.laneX, car.targetLaneX, dt * 2.6);
-            // On ralentit en arrivant au rond-point
-            if (toJoin < 45) targetSpeed = Math.min(targetSpeed, 5.2 + Math.max(0, toJoin) * 0.1);
+          const { net } = car;
+          if (net && i < lineCars) {
+            // Plus de nouvelles, ou nous en sommes nettement plus près : à nous de la conduire
+            const by = buses.find((b) => b.id === net.by);
+            if (!by || now - net.at > 700 || Math.abs(car.zPos - me.z) + 5 < Math.abs(car.zPos - by.z)) car.net = null;
           }
-
-          // 4. Longitudinal speed controller (IDM-style safe braking to zero in traffic jams)
-          const safeStopGap = 4.2;
-          const cautionDist = 17.5;
-          if (minAheadGap < cautionDist) {
-            if (minAheadGap <= safeStopGap) {
-              targetSpeed = 0;
-            } else {
-              const ratio = (minAheadGap - safeStopGap) / (cautionDist - safeStopGap);
-              targetSpeed = Math.min(targetSpeed, aheadSpeed * 0.9 + car.baseSpeed * ratio * 0.55);
-            }
-          }
-
-          const accelRate = targetSpeed < car.currentSpeed ? 6.5 : 2.4;
-          car.currentSpeed = THREE.MathUtils.lerp(car.currentSpeed, targetSpeed, dt * accelRate);
-          if (car.currentSpeed < 0.08 && targetSpeed === 0) {
-            car.currentSpeed = 0;
-          }
-
-          // 5. Avance : sur la ligne, puis autour du rond-point, puis retour dans l'autre sens
-          if (car.ring) {
-            const ring = car.ring;
-            ring.s += car.currentSpeed * dt;
-            if (ring.s >= ring.path.length) {
-              const over = ring.s - ring.path.length;
-              car.dir = car.dir === 1 ? -1 : 1;
-              car.baseLaneX = car.dir === 1 ? -3.05 : 3.05;
-              car.laneX = car.baseLaneX;
-              car.targetLaneX = car.baseLaneX;
-              car.zPos = ring.t.cz + ring.t.arriveDir * (ring.path.qJoin - over);
-              car.ring = null;
-            }
-          } else {
-            car.zPos += car.dir * car.currentSpeed * dt;
-            const ti = car.dir === 1 ? 1 : 0;
-            const q = toLocal(termini[ti], 0, car.zPos).q;
-            if (q >= ringPaths[ti].qJoin) {
-              car.ring = { t: termini[ti], path: ringPaths[ti], s: q - ringPaths[ti].qJoin };
-            }
-          }
-
-          if (car.ring) {
-            const p = car.ring.path.at(car.ring.s);
-            car.zPos = p.z;
-            car.laneX = p.x - road.getRoadX(p.z);
-            car.mesh.position.set(p.x, car.ring.t.y + 0.05, p.z);
-            car.mesh.rotation.order = 'YXZ';
-            car.mesh.rotation.y = p.yaw;
-            car.mesh.rotation.x = 0;
-          } else {
-            const cX = road.getRoadX(car.zPos);
-            const cY = road.getRoadY(car.zPos);
-            const cYaw = Math.atan2(road.getRoadSlopeX(car.zPos), 1);
-            const cPitch = -Math.atan2(
-              (road.getRoadY(car.zPos + 1.5) - road.getRoadY(car.zPos - 1.5)) / 3,
-              1
-            );
-
-            car.mesh.position.set(cX + car.laneX, cY + 0.05, car.zPos);
-            car.mesh.rotation.order = 'YXZ';
-            car.mesh.rotation.y = car.dir === 1 ? cYaw : cYaw + Math.PI;
-            car.mesh.rotation.x = car.dir === 1 ? cPitch : -cPitch;
-          }
-
-          // Impulse collision check
-          const dz = phys.z - car.zPos;
-          const dx = phys.laneOffset - car.laneX;
-          const halfLenSum = car.type === 'brousse' ? 4.8 : 4.2;
-          const halfWidthSum = car.type === 'brousse' ? 2.0 : 1.75;
-          const touching = car.ring
-            ? Math.hypot(dx, dz) < (car.type === 'brousse' ? 4.2 : 3.7)
-            : Math.abs(dz) < halfLenSum && Math.abs(dx) < halfWidthSum;
-
-          if (touching && now - car.lastHitTime > 1400) {
-            car.lastHitTime = now;
-            const carVelSigned = car.dir * car.currentSpeed;
-            const relV = (playerSpeedSigned - carVelSigned) * phys.routeDir;
-            const restitution = 0.35;
-            const impulseFactor = ((1 + restitution) * car.mass) / (playerMass + car.mass);
-
-            phys.vForward -= relV * impulseFactor * 0.85;
-            const pushSide = Math.sign(dx || 1) * phys.routeDir;
-            phys.vLateral += pushSide * 3.2;
-            phys.yawRate += pushSide * 0.55;
-
-            phys.cornerVel[0] += 2.6;
-            phys.cornerVel[1] += 2.6;
-            const impactKmh = Math.abs(relV) * 3.6;
-            phys.suspensionHealth = Math.max(0, phys.suspensionHealth - Math.min(28, 9 + impactKmh * 0.24));
-            phys.fuelPercent = Math.max(0, phys.fuelPercent - Math.min(3, 0.8 + impactKmh * 0.025));
-
-            if (!car.ring) {
-              car.zPos = THREE.MathUtils.clamp(
-                car.zPos - Math.sign(dz || 1) * 5.2,
-                -60,
-                routeLength + 60
-              );
-            }
-            car.currentSpeed *= 0.3;
-
-            soundEngine.playLavakaHit();
-            if (now - lastAccidentAt > 1800) {
-              lastAccidentAt = now;
-              const repairCost = Math.min(2200, Math.round(350 + impactKmh * 32));
-              onEarnRef.current(-repairCost);
-              phys.vForward *= impactKmh > 25 ? 0.28 : 0.62;
-              stress = Math.min(100, stress + 18);
-              worldEventMessage = `LOZA — nifandona tamin'ny ${Math.round(impactKmh)} km/h. Simba ny taxibe, saran'ny fanamboarana: ${repairCost.toLocaleString('fr-FR')} Ar.`;
-              worldEventType = 'accident';
-              worldEventTimer = 6;
-              receveurMessage = 'Loza e! Nifandona isika! Miadana ary aza manakaiky loatra ny fiara eo aloha!';
-            }
-            receveurMood = 'warn';
-          }
-        }
+          if (car.net) followCar(car, car.net, street, now, dt);
+          else driveCar(car, street, dt, honker, chase && car === hunter?.car ? me : null);
+          placeCar(car, road);
+          hitCar(car, i < lineCars, now);
+        });
+        for (const g of ghosts.values()) hitGhost(g, now);
 
         // --- BUS STOPS & ANIMATED ALIGHTING / BOARDING (CURBSIDE FOR CURRENT DIRECTION) ---
         let activeStop: StopVisual | null = null;
@@ -1489,11 +1688,10 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
         let minAheadDist = Infinity;
 
         for (const sv of stopVisuals) {
-          if (!sv.boardedThisLap && activeStopIdForCycle !== sv.stopId) {
-            sv.waitingRigs.forEach((rig, idx) => {
-              rig.rightArm.rotation.z = -0.35 + Math.sin(now * 0.006 + idx) * 0.28;
-            });
-          }
+          // Ils font signe au taxibe de leur sens
+          sv.waiting[phys.routeDir].forEach((p, i) => {
+            if (p.rig && p.body.state === 'up' && !p.boarding) p.rig.rightArm.rotation.z = -0.35 + Math.sin(now * 0.006 + i) * 0.28;
+          });
 
           // Directional distance ahead along current leg
           // (au-delà d'un arrêt : distance via le rond-point du terminus)
@@ -1534,111 +1732,40 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
           : -0.15;
 
         const currentKmh = Math.abs(phys.vForward) * 3.6;
-        const TOTAL_STOP_DURATION = 2.45;
-        const ALIGHT_PHASE_END = 1.15;
-
         if (activeStop && !activeStop.boardedThisLap && currentKmh < 10) {
-          doorSlideOffset = THREE.MathUtils.lerp(doorSlideOffset, -1.05, dt * 6);
-          taxibe.slidingDoor.position.z = 0.45 + doorSlideOffset;
-
-          busDoorWorld.set(-1.35, 0.12, 0.45);
-          taxibe.root.localToWorld(busDoorWorld);
-
-          if (activeStopIdForCycle !== activeStop.stopId) {
-            activeStopIdForCycle = activeStop.stopId;
-            boardingTimer = 0;
-            const isEndTerminus =
-              (phys.routeDir === 1 && activeStop.zPos > routeLength - 60) ||
-              (phys.routeDir === -1 && activeStop.zPos < 60);
-            stopAlightCount =
-              activeStop.isTerminus || isEndTerminus
+          if (exchange?.stop !== activeStop) {
+            if (exchange) closeExchange(exchange, false);
+            const lineEnd = phys.routeDir === 1 ? activeStop.zPos > routeLength - 60 : activeStop.zPos < 60;
+            const alight = activeStop.alightedThisLap
+              ? 0
+              : activeStop.isTerminus || lineEnd
                 ? passengersOnBoard
-                : passengersOnBoard > 0
-                  ? Math.min(passengersOnBoard, 2 + (Math.floor(activeStop.zPos) % 4))
-                  : 0;
-            const remainingAfterAlight = Math.max(0, passengersOnBoard - stopAlightCount);
-            stopBoardCount = Math.min(
-              activeStop.waitingRigs.length,
-              Math.max(0, spec.capacity + 2 - remainingAfterAlight)
-            );
+                : Math.min(passengersOnBoard, 2 + (Math.floor(activeStop.zPos) % 4));
+            const free = Math.max(0, spec.capacity + 2 - (passengersOnBoard - alight));
+            // À plusieurs, un autre taxibe a pu passer avant nous : on prend ceux qui restent
+            const there = activeStop.waiting[phys.routeDir].filter((p) => p.body.state === 'up' && p.away <= 0 && !p.boarding);
+            exchange = openExchange(activeStop, phys.routeDir, alight, there.slice(0, free));
           }
-
-          boardingTimer += dt;
-          const stopRoadX = road.getRoadX(activeStop.zPos);
-          const stopRoadY = road.getRoadY(activeStop.zPos);
-
-          if (boardingTimer < ALIGHT_PHASE_END) {
-            const p = THREE.MathUtils.clamp(boardingTimer / ALIGHT_PHASE_END, 0, 1);
-            const visibleAlighters = Math.min(activeStop.alightingRigs.length, stopAlightCount);
-            for (let i = 0; i < visibleAlighters; i++) {
-              const rig = activeStop.alightingRigs[i];
-              const localP = THREE.MathUtils.clamp((p - i * 0.1) / 0.65, 0, 1);
-              rig.group.visible = localP > 0 && localP < 0.98;
-              if (rig.group.visible) {
-                const targetX = stopRoadX - phys.routeDir * (6.6 + (i % 2) * 0.6);
-                const targetZ = activeStop.zPos - phys.routeDir * (1.8 - i * 0.9);
-                rig.group.position.set(
-                  THREE.MathUtils.lerp(busDoorWorld.x, targetX, localP),
-                  stopRoadY + 0.14,
-                  THREE.MathUtils.lerp(busDoorWorld.z, targetZ, localP)
-                );
-                rig.group.rotation.y = Math.atan2(targetX - busDoorWorld.x, targetZ - busDoorWorld.z);
-                animatePersonWalk(rig, localP * 14 + i);
-              }
-            }
-            receveurMessage = `Midina eto ${activeStop.name} ny mpandeha ${stopAlightCount}... Mialà tsara tompoko!`;
-            receveurMood = 'board';
+          exchange.t += dt;
+          showExchange(exchange, taxibe.root, road);
+          const { alight, boarders } = exchange;
+          if (exchange.t < ALIGHT_SECONDS) {
+            receveurMessage = `Midina eto ${activeStop.name} ny mpandeha ${alight}... Mialà tsara tompoko!`;
           } else {
             if (!activeStop.alightedThisLap) {
               activeStop.alightedThisLap = true;
-              passengersOnBoard = Math.max(0, passengersOnBoard - stopAlightCount);
-              activeStop.alightingRigs.forEach((rig) => {
-                rig.group.visible = false;
-                resetPersonPose(rig);
-              });
+              passengersOnBoard -= alight;
             }
-
-            const pBoard = THREE.MathUtils.clamp(
-              (boardingTimer - ALIGHT_PHASE_END) / (TOTAL_STOP_DURATION - ALIGHT_PHASE_END),
-              0,
-              1
-            );
-            for (let i = 0; i < stopBoardCount; i++) {
-              const rig = activeStop.waitingRigs[i];
-              const home = activeStop.waitingHomePos[i];
-              const localP = THREE.MathUtils.clamp((pBoard - i * 0.08) / 0.62, 0, 1);
-              if (localP >= 0.95) {
-                rig.group.visible = false;
-              } else if (localP > 0) {
-                rig.group.visible = true;
-                rig.group.position.set(
-                  THREE.MathUtils.lerp(home.x, busDoorWorld.x, localP),
-                  stopRoadY + 0.14,
-                  THREE.MathUtils.lerp(home.z, busDoorWorld.z, localP)
-                );
-                rig.group.rotation.y = Math.atan2(busDoorWorld.x - home.x, busDoorWorld.z - home.z);
-                animatePersonWalk(rig, localP * 14 + i);
-              }
-            }
-            receveurMessage = `Miakatra eto ${activeStop.name} ny mpandeha ${stopBoardCount}... (+${line.fareAriary} Ar isan'olona)`;
-            receveurMood = 'board';
+            receveurMessage = `Miakatra eto ${activeStop.name} ny mpandeha ${boarders.length}... (+${line.fareAriary} Ar isan'olona)`;
           }
+          receveurMood = 'board';
 
-          if (boardingTimer >= TOTAL_STOP_DURATION) {
-            boardingTimer = 0;
-            activeStopIdForCycle = '';
+          if (exchange.t >= STOP_SECONDS) {
+            closeExchange(exchange, true);
+            exchange = null;
             activeStop.boardedThisLap = true;
-
-            for (let i = 0; i < stopBoardCount; i++) {
-              activeStop.waitingRigs[i].group.visible = false;
-              resetPersonPose(activeStop.waitingRigs[i]);
-            }
-
-            passengersOnBoard = Math.min(
-              spec.capacity + 2,
-              passengersOnBoard + stopBoardCount
-            );
-            const fareGain = stopBoardCount * line.fareAriary;
+            passengersOnBoard += boarders.length;
+            const fareGain = boarders.length * line.fareAriary;
             onEarnRef.current(fareGain);
 
             soundEngine.playAriaryCollect();
@@ -1646,18 +1773,21 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
               soundEngine.playKapokaRoa();
             }, 260);
 
-            receveurMessage = `Kapoka roa! ${stopAlightCount} nidina, ${stopBoardCount} niakatra (+${fareGain.toLocaleString(
-              'fr-FR'
-            )} Ar). Mandeha Ra-Chauffeur!`;
+            receveurMessage = `Kapoka roa! ${alight} nidina, ${boarders.length} niakatra (+${ar(fareGain)}). Mandeha Ra-Chauffeur!`;
             receveurMood = 'go';
           }
-        } else {
-          if (!activeStop) {
-            activeStopIdForCycle = '';
-          }
-          boardingTimer = Math.max(0, boardingTimer - dt * 2);
-          doorSlideOffset = THREE.MathUtils.lerp(doorSlideOffset, 0, dt * 6);
-          taxibe.slidingDoor.position.z = 0.45 + doorSlideOffset;
+        } else if (exchange) {
+          // Reparti avant la fin : ceux qui montaient regagnent leur place
+          closeExchange(exchange, false);
+          exchange = null;
+        }
+        doorSlideOffset = THREE.MathUtils.lerp(doorSlideOffset, exchange ? -1.05 : 0, dt * 6);
+        taxibe.slidingDoor.position.z = 0.45 + doorSlideOffset;
+
+        netEmitAccumulator += dt;
+        if (netEmitAccumulator >= 0.1 && onLocalSnapshotRef.current) {
+          netEmitAccumulator = 0;
+          onLocalSnapshotRef.current(snapshot(now, brakingActive));
         }
 
         // --- DYNAMIC CAMERA TRACKING ---
@@ -1814,7 +1944,7 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
             fuelPercent: Math.round(phys.fuelPercent),
             inStopZone: Boolean(activeStop && !activeStop.boardedThisLap),
             activeStopName: activeStop ? activeStop.name : null,
-            boardingProgress: Math.min(100, Math.round((boardingTimer / TOTAL_STOP_DURATION) * 100)),
+            boardingProgress: exchange ? Math.round((exchange.t / STOP_SECONDS) * 100) : 0,
             nextStopName: nextStop.name,
             nextStopDistance: Math.max(0, Math.round(minAheadDist)),
             receveurMessage,
@@ -1835,25 +1965,24 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
             worldEventType
           });
         }
-      } else {
-        soundEngine.stopEngineHum();
-        if (showroomRef.current) {
-          const bus = taxibe.root.position;
-          taxibe.driverHead.visible = true;
-          for (const car of trafficCars) car.mesh.visible = car.mesh.position.distanceTo(bus) > 12;
-          // Va-et-vient côté chaussée : de l'autre côté, la caméra traverserait étals et maisons
-          const a = taxibe.root.rotation.y + Math.PI / 2 - Math.cos(now * 0.00025) * 1.05;
-          camera.position.set(bus.x + Math.sin(a) * 9, bus.y + 2.4, bus.z + Math.cos(a) * 9);
-          camera.lookAt(bus.x, bus.y + 1.35, bus.z);
-          // Le panneau prend 462 px à droite, ou 62 % du bas sous 640 px de large : l'image se
-          // décale dans la place restante et s'élargit jusqu'à y montrer le taxibe entier
-          const { clientWidth: w, clientHeight: h } = container;
-          const narrow = w < 640;
-          camera.near = 0.35;
-          camera.fov = Math.max(46, 2 * Math.atan((0.42 * h) / (narrow ? w : w - 462)) * THREE.MathUtils.RAD2DEG);
-          camera.setViewOffset(w, h, narrow ? 0 : 231, narrow ? h * 0.31 : 0, w, h);
-          camera.userData.lastMode = 'showroom';
-        }
+      } else soundEngine.stopEngineHum();
+
+      if (showroomRef.current) {
+        const bus = taxibe.root.position;
+        taxibe.driverHead.visible = true;
+        for (const car of trafficCars) car.mesh.visible = car.mesh.position.distanceTo(bus) > 12;
+        // Va-et-vient côté chaussée : de l'autre côté, la caméra traverserait étals et maisons
+        const a = taxibe.root.rotation.y + Math.PI / 2 - Math.cos(now * 0.00025) * 1.05;
+        camera.position.set(bus.x + Math.sin(a) * 9, bus.y + 2.4, bus.z + Math.cos(a) * 9);
+        camera.lookAt(bus.x, bus.y + 1.35, bus.z);
+        // Le panneau prend 462 px à droite, ou 62 % du bas sous 640 px de large : l'image se
+        // décale dans la place restante et s'élargit jusqu'à y montrer le taxibe entier
+        const { clientWidth: w, clientHeight: h } = container;
+        const narrow = w < 640;
+        camera.near = 0.35;
+        camera.fov = Math.max(46, 2 * Math.atan((0.42 * h) / (narrow ? w : w - 462)) * THREE.MathUtils.RAD2DEG);
+        camera.setViewOffset(w, h, narrow ? 0 : 231, narrow ? h * 0.31 : 0, w, h);
+        camera.userData.lastMode = 'showroom';
       }
 
       atmosphere.update(dt);
@@ -1886,11 +2015,7 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
       window.removeEventListener('keydown', handleKeyDown);
       window.removeEventListener('keyup', handleKeyUp);
       window.removeEventListener('resize', handleResize);
-      ghostRigs.forEach((rig) => {
-        scene.remove(rig.root);
-        rig.dispose();
-      });
-      ghostRigs.clear();
+      ghosts.forEach(dropGhost);
       cityStreamer.dispose();
       post?.dispose();
       atmosphere.dispose();
@@ -1900,6 +2025,7 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
 
   useEffect(() => liveRef.current?.setVehicle(), [vehicle]);
   useEffect(() => liveRef.current?.setLight(), [timeOfDay]);
+  useEffect(() => liveRef.current?.start(race), [line, race]);
   useEffect(() => {
     if (repairs > 0) liveRef.current?.repair();
   }, [repairs]);

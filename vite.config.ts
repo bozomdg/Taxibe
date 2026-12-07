@@ -4,6 +4,7 @@ import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { defineConfig } from "vite";
 import { viteSingleFile } from "vite-plugin-singlefile";
+import { lanRelay } from "./src/net/lan";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -16,7 +17,12 @@ const base = process.env.GITHUB_PAGES ? "/Taxibe/" : "./";
 // https://vite.dev/config/
 export default defineConfig({
   base,
-  plugins: [react(), tailwindcss(), viteSingleFile()],
+  plugins: [
+    react(),
+    tailwindcss(),
+    viteSingleFile(),
+    { name: "taxibe-lan", configureServer: (server) => lanRelay(server.ws) },
+  ],
   server: {
     host: true,
     port: 5173,

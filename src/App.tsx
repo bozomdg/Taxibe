@@ -33,7 +33,7 @@ import {
   RemotePlayer
 } from './components/TaxibeCanvas3D';
 import { GarageModal } from './components/GarageModal';
-import { Save, earn, loadSave, storeSave, tune } from './engine/wallet';
+import { Save, addInterest, earn, loadSave, storeSave, tune } from './engine/wallet';
 import { shortName } from './engine/terminusStation';
 import { soundEngine } from './utils/soundEffects';
 import { getRouteFrame } from './engine/tanaGeo';
@@ -48,7 +48,7 @@ import { GraphicsSettings } from './components/GraphicsSettings';
 import { RealMapView } from './components/RealMapView';
 import { peerClient } from './net/peerClient';
 import { useSession } from './net/useSession';
-import type { PlayerSnapshot } from './net/protocol';
+import type { LocalSnapshot } from './net/protocol';
 
 export function App() {
   const [selectedLine, setSelectedLine] = useState<TaxibeLine>(TAXIBE_LINES[0]);
@@ -68,8 +68,9 @@ export function App() {
   // Modal garage
   const [isGarageOpen, setIsGarageOpen] = useState<boolean>(false);
   const [repairs, setRepairs] = useState(0);
+  const [race, setRace] = useState({ slot: 0, me: '' });
 
-  // Caisse, pièces et peinture : gardées d'une partie à l'autre
+  // Caisse, dette, pièces et peinture : gardées d'une partie à l'autre
   const [save, setSave] = useState<Save>(loadSave);
   useEffect(() => storeSave(save), [save]);
   const tunedVehicle = useMemo(
@@ -109,7 +110,7 @@ export function App() {
     passengersOnBoard: 6,
     maxCapacity: TAXIBE_VEHICLES[0].capacity,
     suspensionHealth: 100,
-    fuelPercent: 96,
+    fuelPercent: 60,
     inStopZone: false,
     activeStopName: null,
     boardingProgress: 0,
@@ -142,7 +143,7 @@ export function App() {
   // Multiplayer plumbing
   // =========================================================
   // 1) Push local physics state to the peer client at network rate.
-  const handleLocalSnapshot = useCallback((snap: Omit<PlayerSnapshot, 'id' | 'tSent'>) => {
+  const handleLocalSnapshot = useCallback((snap: LocalSnapshot) => {
     peerClient.pushLocalSnapshot(snap);
   }, []);
 
@@ -161,13 +162,10 @@ export function App() {
     return out;
   }, [session.lobby, session.myId, session.remoteSnapshots]);
 
-  // 3) Remote horn broadcast → play local sound + pulse the ghost label.
+  // 3) Remote horn broadcast → the canvas plays it, weaker from afar, and pulses the name label.
   const [remoteHornPulse, setRemoteHornPulse] = useState<{ id: string; at: number } | null>(null);
   useEffect(() => {
-    return peerClient.onRemoteHorn((fromId) => {
-      soundEngine.playKlaxon();
-      setRemoteHornPulse({ id: fromId, at: Date.now() });
-    });
+    return peerClient.onRemoteHorn((fromId) => setRemoteHornPulse({ id: fromId, at: Date.now() }));
   }, []);
 
   // 4) When the host sends the start signal, the menu will have switched
@@ -205,7 +203,7 @@ export function App() {
     );
   };
 
-  // The simulation is paused whenever a modal or the main menu is on top.
+  // The simulation is paused whenever a modal or the main menu is on top, except in a race: the others go on.
   const isAnyModalOpen = isGarageOpen || isMenuOpen;
 
   // Local horn press — play the sound, and broadcast to peers if in multi.
@@ -249,10 +247,14 @@ export function App() {
         vehicle={tunedVehicle}
         cameraMode={cameraMode}
         timeOfDay={timeOfDay}
-        isPaused={isAnyModalOpen}
+        isPaused={isAnyModalOpen && session.phase !== 'playing'}
         showroom={isAnyModalOpen}
         repairs={repairs}
+        race={race}
+        clock={peerClient.now}
         onEarn={(ariary) => setSave((s) => earn(s, ariary))}
+        onTerminus={() => setSave(addInterest)}
+        onHorn={handleLocalHorn}
         touchControls={touchControls}
         hornTrigger={hornTrigger}
         cockpitAction={cockpitAction}
@@ -437,6 +439,15 @@ export function App() {
                   <div key={save.ariary} className="cash-pop text-sm sm:text-base font-mono-num font-bold text-[#F4A236]">
                     {save.ariary.toLocaleString('fr-FR')} Ar
                   </div>
+                  {save.debt > 0 && (
+                    <div
+                      key={`d${save.debt}`}
+                      className="cash-pop text-[11px] font-mono-num font-bold text-[#FCA5A5]"
+                      title="La moitié de chaque recette la rembourse ; elle grossit à chaque terminus"
+                    >
+                      Dette {save.debt.toLocaleString('fr-FR')} Ar
+                    </div>
+                  )}
                 </div>
               </div>
 
@@ -560,7 +571,7 @@ export function App() {
               }`}
           >
             <div className="text-[10px] font-bold uppercase tracking-[0.2em] opacity-80">
-              {telemetry.worldEventType === 'accident' ? 'Loza' : telemetry.worldEventType === 'police' ? 'Fisavana polisy' : 'Lalan-kiampita'}
+              {telemetry.worldEventType === 'accident' ? 'Loza' : telemetry.worldEventType === 'police' ? 'Polisy' : telemetry.worldEventType === 'fuel' ? 'Gasoil' : 'Lalan-kiampita'}
             </div>
             <div className="mt-1 text-sm font-bold">{telemetry.worldEventMessage}</div>
           </div>
@@ -664,6 +675,11 @@ export function App() {
                   >
                     {telemetry.gear}
                   </span>
+                  <span
+                    className={`hidden compact:inline font-mono-num text-xs font-bold ${telemetry.fuelPercent > 20 ? 'text-[#D6C7B8]' : 'text-[#FCA5A5]'}`}
+                  >
+                    <Fuel className="inline w-3.5 h-3.5" /> {telemetry.fuelPercent}%
+                  </span>
                 </div>
               </div>
 
@@ -745,8 +761,11 @@ export function App() {
                 </div>
                 <div className="mt-1 h-1.5 rounded-full bg-black/50 overflow-hidden">
                   <div
-                    className="h-full bg-[#F4A236] transition-all"
-                    style={{ width: `${telemetry.fuelPercent}%` }}
+                    className="h-full transition-all"
+                    style={{
+                      width: `${telemetry.fuelPercent}%`,
+                      backgroundColor: telemetry.fuelPercent > 20 ? '#F4A236' : '#DC2626'
+                    }}
                   />
                 </div>
               </div>
@@ -759,7 +778,7 @@ export function App() {
         isOpen={isGarageOpen}
         onClose={() => setIsGarageOpen(false)}
         selectedLine={selectedLine}
-        onSelectLine={(line) => setSelectedLine(line)}
+        onSelectLine={isMultiplayer ? undefined : setSelectedLine}
         selectedVehicle={selectedVehicle}
         onSelectVehicle={(v) => setSelectedVehicle(v)}
         save={save}
@@ -779,11 +798,16 @@ export function App() {
           setSelectedVehicle(vehicle);
           // If somehow we had a session open, close it before starting solo.
           if (session.role) peerClient.leave();
+          if (race.me) setRace({ slot: 0, me: '' });
           setIsMenuOpen(false);
         }}
         onPlayMulti={(line, vehicle) => {
           setSelectedLine(line);
           setSelectedVehicle(vehicle);
+          setRace({
+            slot: Math.max(0, session.lobby?.players.findIndex((p) => p.id === session.myId) ?? 0),
+            me: session.myId ?? ''
+          });
           setIsMenuOpen(false);
         }}
         onPlayRealMap={(vehicle) => {

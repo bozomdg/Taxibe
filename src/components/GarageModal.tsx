@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Bus, Check, Map, Paintbrush, Wrench } from 'lucide-react';
+import { Bus, Check, HandCoins, Map, Paintbrush, Wrench } from 'lucide-react';
 import {
   TAXIBE_LINES,
   TAXIBE_VEHICLES,
@@ -7,16 +7,23 @@ import {
   TaxibeVehicleSpec
 } from '../data/madagascarData';
 import {
+  INTEREST,
+  LOAN,
+  LOAN_LIMIT,
   MAX_LEVEL,
   PAINT_PRICE,
   PARTS,
+  SEIZURE_DEBT,
   Save,
+  borrow,
   buyPart,
+  canBorrow,
   levelOf,
   partPrice,
   pay,
   repaint,
   repairPrice,
+  repay,
   tune
 } from '../engine/wallet';
 import { soundEngine } from '../utils/soundEffects';
@@ -25,7 +32,8 @@ interface GarageModalProps {
   isOpen: boolean;
   onClose: () => void;
   selectedLine: TaxibeLine;
-  onSelectLine: (line: TaxibeLine) => void;
+  /** Absent à plusieurs : c'est l'hôte qui choisit la ligne, avant le départ */
+  onSelectLine?: (line: TaxibeLine) => void;
   selectedVehicle: TaxibeVehicleSpec;
   onSelectVehicle: (vehicle: TaxibeVehicleSpec) => void;
   save: Save;
@@ -38,6 +46,7 @@ const TABS = [
   { id: 'bus', label: 'Taxibe', icon: Bus },
   { id: 'workshop', label: 'Atelier', icon: Wrench },
   { id: 'paint', label: 'Peinture', icon: Paintbrush },
+  { id: 'debt', label: 'Dette', icon: HandCoins },
   { id: 'line', label: 'Ligne', icon: Map }
 ] as const;
 
@@ -85,10 +94,10 @@ export const GarageModal: React.FC<GarageModalProps> = ({
     soundEngine.playAriaryCollect();
     onSave(next);
   };
-  const priceTag = (price: number, label: string, onClick: () => void) => (
+  const priceTag = (price: number, label: string, onClick: () => void, enabled = save.ariary >= price) => (
     <button
       onClick={onClick}
-      disabled={save.ariary < price}
+      disabled={!enabled}
       className="shrink-0 rounded-xl bg-[#E05A2B] px-3 py-2 text-xs font-bold text-white transition enabled:cursor-pointer enabled:hover:bg-[#c94a1e] disabled:bg-white/10 disabled:text-[#D6C7B8]/70"
     >
       {label} · {ar(price)}
@@ -107,6 +116,7 @@ export const GarageModal: React.FC<GarageModalProps> = ({
           <div>
             <h2 className="text-xl font-extrabold text-white">Garazy</h2>
             <div className="font-mono-num text-sm font-bold text-[#F4A236]">{ar(save.ariary)} en caisse</div>
+            {save.debt > 0 && <div className="font-mono-num text-sm font-bold text-[#FCA5A5]">{ar(save.debt)} de dette</div>}
           </div>
           <button
             onClick={onClose}
@@ -116,8 +126,8 @@ export const GarageModal: React.FC<GarageModalProps> = ({
           </button>
         </header>
 
-        <nav className="grid shrink-0 grid-cols-4 gap-1 border-y border-white/10 px-3 py-2">
-          {TABS.map(({ id, label, icon: Icon }) => (
+        <nav className="grid shrink-0 auto-cols-fr grid-flow-col gap-1 border-y border-white/10 px-3 py-2">
+          {TABS.filter((t) => t.id !== 'line' || onSelectLine).map(({ id, label, icon: Icon }) => (
             <button
               key={id}
               onClick={() => setTab(id)}
@@ -232,7 +242,33 @@ export const GarageModal: React.FC<GarageModalProps> = ({
             </>
           )}
 
-          {tab === 'line' && (
+          {tab === 'debt' && (
+            <>
+              <p className="text-xs leading-relaxed text-[#D6C7B8]">
+                Ce que la caisse ne peut pas payer (hôpital, accident, amende, gasoil) devient une dette. La moitié de chaque
+                recette la rembourse. Elle grossit de {INTEREST * 100} % à chaque terminus. Au-dessus de {ar(SEIZURE_DEBT)},
+                toute la recette est saisie.
+              </p>
+              <section className="flex items-center justify-between gap-3 rounded-2xl border border-white/10 bg-black/20 p-3.5">
+                <div>
+                  <h3 className="text-sm font-bold text-white">Dette</h3>
+                  <div className={`mt-0.5 font-mono-num text-xs font-bold ${save.debt > 0 ? 'text-[#FCA5A5]' : 'text-[#34A853]'}`}>
+                    {save.debt > 0 ? ar(save.debt) : 'Aucune'}
+                  </div>
+                </div>
+                {save.debt > 0 && save.ariary > 0 && priceTag(Math.min(save.ariary, save.debt), 'Rembourser', () => buy(repay(save, save.debt)))}
+              </section>
+              <section className="flex items-center justify-between gap-3 rounded-2xl border border-white/10 bg-black/20 p-3.5">
+                <div>
+                  <h3 className="text-sm font-bold text-white">Emprunt</h3>
+                  <div className="mt-0.5 text-xs text-[#D6C7B8]">Possible jusqu’à {ar(LOAN_LIMIT)} de dette</div>
+                </div>
+                {priceTag(LOAN, 'Emprunter', () => buy(borrow(save)), canBorrow(save))}
+              </section>
+            </>
+          )}
+
+          {tab === 'line' && onSelectLine && (
             <>
               <p className="text-xs text-[#D6C7B8]">Changer de ligne commence un nouveau trajet. La caisse est gardée.</p>
               {TAXIBE_LINES.map((l) => {
