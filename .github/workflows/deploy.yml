@@ -50,4 +50,11 @@ jobs:
 
       - name: Deploy
         id: deployment
+        continue-on-error: true
+        uses: actions/deploy-pages@v4
+
+      # GitHub ne voit pas toujours tout de suite l'archive qu'on vient d'envoyer : second essai
+      - if: steps.deployment.outcome == 'failure'
+        run: sleep 20
+      - if: steps.deployment.outcome == 'failure'
         uses: actions/deploy-pages@v4
