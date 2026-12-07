@@ -27,6 +27,21 @@ Accède au jeu sur :
 
 Les lignes 119, 194 et D suivent les vraies rues : le tracé GPS est dans `src/engine/tanaGeo.ts`, les arrêts dans `src/data/madagascarData.ts`.
 
+## Commandes
+
+| | Clavier | Manette (PlayStation, ou mêmes places sur Xbox) |
+|---|---|---|
+| Tourner | ← → ou Q D | Stick gauche |
+| Accélérer | ↑ ou Z | R2, dosé |
+| Freiner, puis marche arrière à l'arrêt | ↓ ou S | L2, dosé |
+| Monter, descendre un rapport | boîte automatique | ✕, ○ |
+| Klaxon | Espace ou H | □ |
+| Caméra | bouton à l'écran | △ |
+| Bière, cigarette, toka gasy | 1, 3, 2 | ←, ↑, → |
+| Frein à main | Maj ou B | – |
+
+Branche la manette et appuie sur une de ses touches : le navigateur ne la montre qu'après. La boîte est automatique tant qu'on ne touche pas à ✕ ou ○. Ensuite, on passe les rapports soi-même et un « M » s'affiche devant le rapport. ○ en 1re ou à l'arrêt la rend automatique.
+
 ## Règles du jeu
 
 Elles sont les mêmes en solo et à plusieurs.

@@ -255,6 +255,7 @@ export function App() {
         onEarn={(ariary) => setSave((s) => earn(s, ariary))}
         onTerminus={() => setSave(addInterest)}
         onHorn={handleLocalHorn}
+        onCycleCamera={cycleCamera}
         touchControls={touchControls}
         hornTrigger={hornTrigger}
         cockpitAction={cockpitAction}

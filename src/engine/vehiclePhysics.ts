@@ -13,7 +13,8 @@ import {
 import { HoleImpact, PotholeField, WheelHoleContact } from './road/potholes';
 import { LANE_LIMIT, type Terminus, clampToTerminus, terminusZoneAt } from './terminus';
 
-export type GearLabel = 'R' | 'N' | '1' | '2' | '3' | '4' | '5';
+/** M : rapport passé à la main */
+export type GearLabel = 'R' | 'N' | `${'' | 'M'}${1 | 2 | 3 | 4 | 5}`;
 
 export interface VehiclePhysicsState {
   z: number;
@@ -36,6 +37,7 @@ export interface VehiclePhysicsState {
   /** Drivetrain */
   gear: GearLabel;
   gearIndex: number; // -1 = R, 0 = N, 1..5 = gears
+  manual: boolean;
   rpm: number;
 
   /** 4-corner suspension state: [FL, FR, RL, RR] */
@@ -65,16 +67,20 @@ export interface VehiclePhysicsState {
   delayedSteerInput: number;
   delayedThrottle: number;
   delayedBrake: number;
+  /** Dernier dosage des gaz et du frein (0..1), gardé le temps de la réaction */
+  throttleLevel: number;
+  brakeLevel: number;
 
   /** Roues (masses non suspendues) au contact des nids-de-poule */
   wheels: WheelHoleContact;
 }
 
 export interface PhysicsInputs {
-  throttle: boolean;
-  brake: boolean;
-  left: boolean;
-  right: boolean;
+  /** 0..1 : tout ou rien au clavier, dosé à la manette */
+  throttle: number;
+  brake: number;
+  /** 1 = à gauche toute, -1 = à droite */
+  steer: number;
   handbrake: boolean;
   intoxication?: number;
 }
@@ -99,6 +105,7 @@ export function createInitialPhysicsState(startZ = 40, startLane = -2.6): Vehicl
     wheelSpin: 0,
     gear: 'N',
     gearIndex: 0,
+    manual: false,
     rpm: IDLE_RPM,
     cornerDisp: [0, 0, 0, 0],
     cornerVel: [0, 0, 0, 0],
@@ -118,6 +125,8 @@ export function createInitialPhysicsState(startZ = 40, startLane = -2.6): Vehicl
     delayedSteerInput: 0,
     delayedThrottle: 0,
     delayedBrake: 0,
+    throttleLevel: 1,
+    brakeLevel: 1,
     wheels: new WheelHoleContact()
   };
 }
@@ -281,10 +290,11 @@ export function stepVehiclePhysics(
     const drunkRatio = THREE.MathUtils.clamp((inputs.intoxication ?? 0) / 100, 0, 1);
     const reactionSpeed = THREE.MathUtils.lerp(28, 3.2, drunkRatio * drunkRatio);
 
-    const rawSteer = (inputs.left ? 1 : 0) - (inputs.right ? 1 : 0);
+    if (inputs.throttle) state.throttleLevel = inputs.throttle;
+    if (inputs.brake) state.brakeLevel = inputs.brake;
     state.delayedSteerInput = THREE.MathUtils.lerp(
       state.delayedSteerInput,
-      rawSteer,
+      inputs.steer,
       Math.min(1, subDt * reactionSpeed)
     );
     state.delayedThrottle = THREE.MathUtils.lerp(
@@ -348,8 +358,8 @@ export function stepVehiclePhysics(
         state.gear = 'N';
       } else {
         const resist = -(fGravity + fAero + fRolling);
-        state.gearIndex = nextGear(Math.max(1, state.gearIndex), vehicle, state.vForward, wheelRadius, load, resist);
-        state.gear = String(state.gearIndex) as GearLabel;
+        state.gearIndex = nextGear(Math.max(1, state.gearIndex), vehicle, state.vForward, wheelRadius, load, resist, state.manual);
+        state.gear = `${state.manual ? 'M' : ''}${state.gearIndex}` as GearLabel;
       }
     }
 
@@ -368,19 +378,19 @@ export function stepVehiclePhysics(
     if (state.isReversing && effectiveBrake && state.fuelPercent > 0) {
       const revLimit = -5.5;
       if (state.vForward > revLimit) {
-        fDrive = -engineForce;
+        fDrive = -engineForce * state.brakeLevel;
       }
     } else if (effectiveThrottle && state.fuelPercent > 0) {
       if (state.vForward < 0) {
         fDrive = brakeForce;
       } else {
-        fDrive = engineForce * THREE.MathUtils.clamp(maxSpeedMs - state.vForward, 0, 1);
+        fDrive = engineForce * state.throttleLevel * THREE.MathUtils.clamp(maxSpeedMs - state.vForward, 0, 1);
       }
     }
 
     let fBrake = 0;
     if (!state.isReversing && effectiveBrake && Math.abs(state.vForward) > 0.05) {
-      fBrake = -Math.sign(state.vForward) * brakeForce;
+      fBrake = -Math.sign(state.vForward) * brakeForce * state.brakeLevel;
     } else if (inputs.handbrake && Math.abs(state.vForward) > 0.05) {
       fBrake = -Math.sign(state.vForward) * brakeForce * 0.6;
     }

@@ -38,6 +38,7 @@ export interface FreeRoamState {
   bodyRoll: number;
   wheelSpin: number;
   gearIndex: number;
+  manual: boolean;
   gear: GearLabel;
   rpm: number;
   isReversing: boolean;
@@ -52,10 +53,11 @@ export interface FreeRoamState {
 }
 
 export interface FreeRoamInputs {
-  throttle: boolean;
-  brake: boolean;
-  left: boolean;
-  right: boolean;
+  /** 0..1 : tout ou rien au clavier, dosé à la manette */
+  throttle: number;
+  brake: number;
+  /** 1 = à gauche toute, -1 = à droite */
+  steer: number;
   handbrake: boolean;
 }
 
@@ -96,6 +98,7 @@ export function createFreeRoamState(x: number, z: number, heading: number): Free
     bodyRoll: 0,
     wheelSpin: 0,
     gearIndex: 0,
+    manual: false,
     gear: 'N',
     rpm: IDLE_RPM,
     isReversing: false,
@@ -164,10 +167,9 @@ export function stepFreeRoam(
     const fRoll = Math.abs(vF) > 0.05 ? -mass * 9.81 * ROLLING[s.surface] * Math.sign(vF) : 0;
 
     // 3. Direction (moins de braquage à haute vitesse)
-    const steerInput = (inputs.left ? 1 : 0) - (inputs.right ? 1 : 0);
     const speedFactor = Math.min(1, Math.abs(vF) / maxSpeed);
     const maxSteer = THREE.MathUtils.lerp(0.58, 0.13, Math.pow(speedFactor, 0.7)) * (0.92 + vehicle.handling * 0.1);
-    s.steer = THREE.MathUtils.lerp(s.steer, steerInput * maxSteer, Math.min(1, h * (steerInput !== 0 ? 5 : 8.5)));
+    s.steer = THREE.MathUtils.lerp(s.steer, inputs.steer * maxSteer, Math.min(1, h * (inputs.steer !== 0 ? 5 : 8.5)));
 
     // 4. Boîte automatique & marche arrière
     if (!inputs.brake) s.reverseReady = vF <= 0.45;
@@ -184,8 +186,8 @@ export function stepFreeRoam(
         s.gear = 'N';
       } else {
         const resist = -(fGravity + fAero + fRoll);
-        s.gearIndex = nextGear(Math.max(1, s.gearIndex), vehicle, vF, dims.wheelRadius, load, resist);
-        s.gear = String(s.gearIndex) as GearLabel;
+        s.gearIndex = nextGear(Math.max(1, s.gearIndex), vehicle, vF, dims.wheelRadius, load, resist, s.manual);
+        s.gear = `${s.manual ? 'M' : ''}${s.gearIndex}` as GearLabel;
       }
     }
     const ratio = s.gearIndex === -1 ? REVERSE_RATIO : GEAR_RATIOS[s.gearIndex];
@@ -200,12 +202,12 @@ export function stepFreeRoam(
     const brake = mass * BRAKE_DECEL * grip;
     let fDrive = 0;
     if (s.isReversing && inputs.brake) {
-      if (vF > -5.5) fDrive = -engine;
+      if (vF > -5.5) fDrive = -engine * inputs.brake;
     } else if (inputs.throttle) {
-      fDrive = vF < 0 ? brake : engine * THREE.MathUtils.clamp(maxSpeed - vF, 0, 1);
+      fDrive = vF < 0 ? brake : engine * inputs.throttle * THREE.MathUtils.clamp(maxSpeed - vF, 0, 1);
     }
     let fBrake = 0;
-    if (!s.isReversing && inputs.brake && Math.abs(vF) > 0.05) fBrake = -Math.sign(vF) * brake;
+    if (!s.isReversing && inputs.brake && Math.abs(vF) > 0.05) fBrake = -Math.sign(vF) * brake * inputs.brake;
     else if (inputs.handbrake && Math.abs(vF) > 0.05) fBrake = -Math.sign(vF) * brake * 0.6;
     const fEngineBrake = !inputs.throttle && !s.isReversing && Math.abs(vF) > 0.2 ? -1400 * Math.sign(vF) : 0;
     const aLong = (fDrive + fBrake + fGravity + fAero + fRoll + fEngineBrake) / mass;

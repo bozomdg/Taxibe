@@ -16,7 +16,9 @@ import {
   resetPersonPose
 } from '../engine/malagasyCharacters';
 import { ALIGHT_SECONDS, STOP_SECONDS, closeExchange, openExchange, showExchange, type Exchange } from '../engine/boarding';
+import { shiftGear } from '../engine/drivetrain';
 import { buildFuelStation } from '../engine/fuelStation';
+import { padReader } from '../engine/gamepad';
 import { newPerson, settle, type Person } from '../engine/people';
 import {
   DRUNK,
@@ -129,8 +131,9 @@ interface TaxibeCanvas3DProps {
   onEarn: (ariary: number) => void;
   /** Demi-tour fait au bout de la ligne */
   onTerminus: () => void;
-  /** Klaxon demandé au clavier */
+  /** Klaxon demandé au clavier ou à la manette */
   onHorn: () => void;
+  onCycleCamera: () => void;
   touchControls: {
     throttle: boolean;
     brake: boolean;
@@ -192,6 +195,7 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
   onEarn,
   onTerminus,
   onHorn,
+  onCycleCamera,
   touchControls,
   hornTrigger,
   cockpitAction,
@@ -218,6 +222,8 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
   onTerminusRef.current = onTerminus;
   const onHornRef = useRef(onHorn);
   onHornRef.current = onHorn;
+  const onCycleCameraRef = useRef(onCycleCamera);
+  onCycleCameraRef.current = onCycleCamera;
 
   // Lumière, véhicule et réparations changent en route, sans reconstruire le monde ni perdre le trajet
   const vehicleRef = useRef(vehicle);
@@ -631,32 +637,30 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
 
     // --- 7. KEYBOARD INPUT LISTENERS ---
     const keys: Record<string, boolean> = {};
-    let lastHornKeyAt = -Infinity;
+    const readGamepad = padReader();
+    let lastHornAt = -Infinity;
+    // Touche tenue : un coup de klaxon enchaîne l'autre, sans les empiler
+    const honk = (at: number) => {
+      if (at - lastHornAt <= 300) return;
+      lastHornAt = at;
+      onHornRef.current();
+    };
     const handleKeyDown = (e: KeyboardEvent) => {
       // On écrit dans le chat : ce ne sont pas des commandes
       if (e.target instanceof HTMLInputElement) return;
       keys[e.code] = true;
       if (['Digit1', 'Digit2', 'Digit3', 'Numpad1', 'Numpad2', 'Numpad3'].includes(e.code)) {
         e.preventDefault();
-        const action: CockpitAction =
+        pendingCockpitActionRef.current =
           e.code === 'Digit1' || e.code === 'Numpad1'
             ? 'beer'
             : e.code === 'Digit2' || e.code === 'Numpad2'
               ? 'toka'
               : 'cigarette';
-        if (cameraModeRef.current !== 'cockpit') {
-          cameraModeRef.current = 'cockpit';
-          onRequestCockpitRef.current?.();
-        }
-        pendingCockpitActionRef.current = action;
       }
       if (e.code === 'KeyH' || e.code === 'Space') {
         if (e.code === 'Space') e.preventDefault();
-        // Touche tenue : un coup de klaxon enchaîne l'autre, sans les empiler
-        if (e.timeStamp - lastHornKeyAt > 300) {
-          lastHornKeyAt = e.timeStamp;
-          onHornRef.current();
-        }
+        honk(e.timeStamp);
       }
     };
     const handleKeyUp = (e: KeyboardEvent) => {
@@ -1188,6 +1192,7 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
       // Après un long chargement, l'horodatage de la première image peut précéder lastTime
       const dt = THREE.MathUtils.clamp((now - lastTime) / 1000, 0.001, 0.05);
       lastTime = now;
+      const pad = readGamepad();
 
       // Même derrière le menu, un premier pas met le taxibe et la caméra en place
       if (!isPausedRef.current || !placed) {
@@ -1199,14 +1204,21 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
         // À plusieurs, la course continue derrière le garage ou le menu : commandes lâchées, frein à main serré
         const driving = !showroomRef.current;
         const tc = touchControlsRef.current;
-        const isThrottle = driving && Boolean(
-          keys['ArrowUp'] || keys['KeyW'] || keys['KeyZ'] || tc.throttle
-        );
-        const isBrake = driving && Boolean(keys['ArrowDown'] || keys['KeyS'] || tc.brake);
-        const isLeft = driving && Boolean(
-          keys['ArrowLeft'] || keys['KeyA'] || keys['KeyQ'] || tc.left
-        );
-        const isRight = driving && Boolean(keys['ArrowRight'] || keys['KeyD'] || keys['KeyRight'] || tc.right);
+        const gas = keys['ArrowUp'] || keys['KeyW'] || keys['KeyZ'] || tc.throttle;
+        const left = keys['ArrowLeft'] || keys['KeyA'] || keys['KeyQ'] || tc.left;
+        const right = keys['ArrowRight'] || keys['KeyD'] || keys['KeyRight'] || tc.right;
+        const throttle = !driving ? 0 : gas ? 1 : pad.throttle;
+        const brake = !driving ? 0 : keys['ArrowDown'] || keys['KeyS'] || tc.brake ? 1 : pad.brake;
+        const steer = !driving ? 0 : THREE.MathUtils.clamp((left ? 1 : 0) - (right ? 1 : 0) + pad.steer, -1, 1);
+        // Le clavier et l'écran tactile n'ont pas de levier : la boîte y est automatique
+        if (gas) phys.manual = false;
+        if (driving) {
+          if (pad.pressed('up')) shiftGear(phys, 1, phys.vForward, taxibe.wheelRadius);
+          if (pad.pressed('down')) shiftGear(phys, -1, phys.vForward, taxibe.wheelRadius);
+          if (pad.pressed('camera')) onCycleCameraRef.current();
+          if (pad.held.has('horn')) honk(now);
+          for (const a of ['beer', 'toka', 'cigarette'] as const) if (pad.pressed(a)) pendingCockpitActionRef.current = a;
+        }
         const isHandbrake = !driving || Boolean(keys['ShiftLeft'] || keys['ShiftRight'] || keys['KeyB']);
 
         if (worldEventTimer > 0) {
@@ -1371,10 +1383,9 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
           const stepRes = stepVehiclePhysics(
             phys,
             {
-              throttle: isThrottle,
-              brake: isBrake,
-              left: isLeft,
-              right: isRight,
+              throttle,
+              brake,
+              steer,
               handbrake: isHandbrake,
               intoxication
             },
@@ -1397,7 +1408,7 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
           hitSolids(dt);
           hitPeople(now);
 
-          soundEngine.updateEngineHum(phys.rpm, isThrottle, isPausedRef.current);
+          soundEngine.updateEngineHum(phys.rpm, throttle > 0, isPausedRef.current);
 
           // Nids-de-poule : on voit, on entend et on sent chaque choc
           if (stepRes.impacts.length > 0) {
@@ -1626,7 +1637,7 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
         seatPassengers();
 
         // Brake & Reverse lights
-        const brakingActive = isBrake && !phys.isReversing;
+        const brakingActive = brake > 0 && !phys.isReversing;
         taxibe.brakeLightMat.emissive.setHex(brakingActive ? 0xff1e1e : 0x450a0a);
         taxibe.brakeLightMat.emissiveIntensity = brakingActive ? 1.8 : 0.35;
         taxibe.reverseLightMat.emissive.setHex(phys.isReversing ? 0xffffff : 0x000000);
@@ -1648,7 +1659,7 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
         particles.update(
           dt,
           exhaustWorldPos,
-          isThrottle || phys.rpm > 2000,
+          throttle > 0 || phys.rpm > 2000,
           Math.abs(phys.vForward),
           phys.surfaceType === 'laterite' || phys.isDrifting,
           taxibe.root.position,

@@ -17,6 +17,8 @@ import {
 } from 'lucide-react';
 import type { TaxibeLine, TaxibeVehicleSpec } from '../data/madagascarData';
 import { buildMalagasyTaxibe, setGauges } from '../engine/malagasyBusModels';
+import { shiftGear } from '../engine/drivetrain';
+import { padReader } from '../engine/gamepad';
 import { readGraphicsQuality } from '../engine/graphicsQuality';
 import { Atmosphere, createAtmosphereSettings, sunDirection } from '../engine/render/atmosphere';
 import { PostPipeline } from '../engine/render/postPipeline';
@@ -193,10 +195,12 @@ export const RealMapView: React.FC<RealMapViewProps> = ({ vehicle, line, timeOfD
 
     // ---------------------------------------------------------- Entrées
     const keys: Record<string, boolean> = {};
+    const readGamepad = padReader();
+    const cycleCamera = () => setCamMode((m) => (m === 'chase' ? 'cockpit' : m === 'cockpit' ? 'drone' : 'chase'));
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.target as HTMLElement)?.tagName === 'INPUT') return;
       keys[e.code] = true;
-      if (e.code === 'KeyC') setCamMode((m) => (m === 'chase' ? 'cockpit' : m === 'cockpit' ? 'drone' : 'chase'));
+      if (e.code === 'KeyC') cycleCamera();
       if (e.code === 'KeyM') setBigMapOpen((o) => !o);
       if (e.code === 'Escape') setBigMapOpen(false);
       if (e.code === 'KeyH' || e.code === 'Space') {
@@ -329,13 +333,23 @@ export const RealMapView: React.FC<RealMapViewProps> = ({ vehicle, line, timeOfD
       const s = state;
       const paused = bigMapOpenRef.current;
       const t = touchRef.current;
+      const pad = readGamepad();
+      const gas = keys.ArrowUp || keys.KeyW || keys.KeyZ || t.throttle;
+      const left = keys.ArrowLeft || keys.KeyA || keys.KeyQ || t.left;
+      const right = keys.ArrowRight || keys.KeyD || t.right;
       const inputs = {
-        throttle: !paused && (keys.ArrowUp || keys.KeyW || keys.KeyZ || t.throttle),
-        brake: !paused && (keys.ArrowDown || keys.KeyS || t.brake),
-        left: !paused && (keys.ArrowLeft || keys.KeyA || keys.KeyQ || t.left),
-        right: !paused && (keys.ArrowRight || keys.KeyD || t.right),
+        throttle: paused ? 0 : gas ? 1 : pad.throttle,
+        brake: paused ? 0 : keys.ArrowDown || keys.KeyS || t.brake ? 1 : pad.brake,
+        steer: paused ? 0 : THREE.MathUtils.clamp((left ? 1 : 0) - (right ? 1 : 0) + pad.steer, -1, 1),
         handbrake: !paused && (keys.ShiftLeft || keys.ShiftRight || keys.KeyX)
       };
+      if (gas) s.manual = false;
+      if (!paused) {
+        if (pad.pressed('up')) shiftGear(s, 1, s.speed, dims.wheelRadius);
+        if (pad.pressed('down')) shiftGear(s, -1, s.speed, dims.wheelRadius);
+        if (pad.pressed('camera')) cycleCamera();
+        if (pad.pressed('horn')) soundEngine.playKlaxon();
+      }
       if (!paused) stepFreeRoam(s, inputs, vehicle, dims, world, dt);
       if (s.impact > 3) soundEngine.playLavakaHit();
       s.impact = 0;

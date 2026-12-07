@@ -317,6 +317,13 @@ const RootView: React.FC<{
     <div className="text-[11px] text-[#D6C7B8]/70 leading-relaxed">
       Jusqu’à {MAX_PLAYERS} joueurs par partie, sur le même Wi-Fi ou chacun chez soi.
     </div>
+    <div className="text-[11px] text-[#D6C7B8]/70 leading-relaxed space-y-1">
+      <p><b>Clavier :</b> flèches ou ZQSD, Espace klaxon, 1 bière, 2 toka gasy, 3 cigarette.</p>
+      <p>
+        <b>Manette</b> (appuie sur une touche pour la réveiller) : stick gauche volant, R2 gaz, L2 frein et marche arrière,
+        ✕ et ○ vitesses, △ caméra, □ klaxon, ← bière, ↑ cigarette, → toka gasy.
+      </p>
+    </div>
   </div>
 );
 
