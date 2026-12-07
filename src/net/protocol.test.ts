@@ -1,7 +1,14 @@
 // Vérification des données reçues des autres joueurs : npm test
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { readSnapshot } from './protocol.ts';
+import { inviteLink, isValidRoomCode, readRoomCode, readSnapshot } from './protocol.ts';
+
+test('le lien d’invitation redonne son code, ouvert, collé ou rallongé par une messagerie', () => {
+  const link = inviteLink('https://exemple.mg/Taxibe/?partie=VIEUX2#x', 'ABCDE2');
+  assert.equal(link, 'https://exemple.mg/Taxibe/?partie=ABCDE2');
+  for (const text of [link, `${link}&fbclid=xyz`, 'https://exemple.mg/?a=1&partie=abcde2#b', ' abcde2 ']) assert.equal(readRoomCode(text), 'ABCDE2');
+  for (const search of ['', '?x=1', '?partie=', '?partie=<b>']) assert.equal(isValidRoomCode(readRoomCode(search)), false);
+});
 
 const good = {
   id: 'x',

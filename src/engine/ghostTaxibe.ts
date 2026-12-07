@@ -103,8 +103,8 @@ export function buildGhostTaxibe(name: string, colorHex: string, snap: PlayerSna
   };
 }
 
-/** Fait avancer le taxibe d'un autre joueur entre deux messages, et montre ce qu'il fait. */
-export function moveGhost(g: GhostTaxibe, road: RoadQuery, termini: Terminus[], now: number, dt: number): void {
+/** Fait avancer le taxibe d'un autre joueur entre deux messages, et montre ce qu'il fait. `eye` : position de la caméra. */
+export function moveGhost(g: GhostTaxibe, road: RoadQuery, termini: Terminus[], now: number, dt: number, eye: THREE.Vector3): void {
   const { snap, bus } = g;
   const age = (now - g.at) / 1000;
   const vz = snap.vForward * Math.cos(snap.yaw);
@@ -125,9 +125,11 @@ export function moveGhost(g: GhostTaxibe, road: RoadQuery, termini: Terminus[], 
   bus.brakeLightMat.emissiveIntensity = snap.braking ? 1.8 : 0.35;
   bus.seatedPassengers.forEach((p, i) => (p.visible = i < snap.passengers));
   bus.slidingDoor.position.z = THREE.MathUtils.lerp(bus.slidingDoor.position.z, g.exchange ? -0.6 : 0.45, dt * 6);
-  // Son nom grossit quand il klaxonne
+  // Son nom grossit quand il klaxonne ; tout près, il garde sa taille à l'écran au lieu de le remplir
   const horn = Math.min(1, (now - g.hornAt) / 500);
-  g.nameSprite.scale.set(5, 1.25, 1).multiplyScalar(1 + Math.sin(horn * Math.PI) * 0.3);
+  const far = eye.distanceTo(bus.root.position);
+  g.nameSprite.visible = far > 6;
+  g.nameSprite.scale.set(5, 1.25, 1).multiplyScalar((1 + Math.sin(horn * Math.PI) * 0.3) * Math.min(1, far / 14));
 }
 
 /**

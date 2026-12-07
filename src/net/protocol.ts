@@ -159,7 +159,7 @@ export interface MsgWelcome {
 
 export interface MsgReject {
   t: 'reject';
-  reason: 'version' | 'full' | 'playing' | 'bad-name';
+  reason: 'version' | 'full' | 'bad-name';
 }
 
 export interface MsgLobby {
@@ -242,6 +242,19 @@ export function peerIdFromRoomCode(code: string): string {
 
 export function roomCodeFromPeerId(id: string): string {
   return id.replace(/^taxibe-/, '').toUpperCase();
+}
+
+/** Lien d'invitation : ouvre la page sur « Rejoindre », code déjà rempli */
+export function inviteLink(pageUrl: string, code: string): string {
+  const url = new URL(pageUrl);
+  url.search = `?partie=${code}`;
+  url.hash = '';
+  return url.href;
+}
+
+/** Code d'un lien d'invitation collé ou ouvert, ou code tapé à la main */
+export function readRoomCode(text: string): string {
+  return (/[?&]partie=([^&#\s]*)/i.exec(text)?.[1] ?? text).trim().toUpperCase().slice(0, ROOM_CODE_LEN);
 }
 
 export function isValidRoomCode(code: string): boolean {

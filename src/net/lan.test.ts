@@ -47,6 +47,18 @@ test('huit joueurs se parlent par le relais, et un départ ne touche que le part
   assert.deepEqual(left, ['j3']);
 });
 
+test('un invité qui insiste n’entre qu’une fois', () => {
+  const { page } = wifi();
+  let entries = 0;
+  let opened = 0;
+  new LanPeer('hote', page()).on('connection', () => entries++);
+  const guest = new LanPeer('j1', page());
+  guest.connect('hote').on('open', () => opened++);
+  guest.connect('hote').on('open', () => opened++);
+  assert.equal(entries, 1);
+  assert.ok(opened <= 1);
+});
+
 test('un code inconnu est signalé, et personne ne parle au nom d’un autre', () => {
   const { page } = wifi();
   const lost = new LanPeer('perdu', page());

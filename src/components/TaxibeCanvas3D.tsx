@@ -1106,7 +1106,7 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
           g.at = now;
           hear(g);
         }
-        moveGhost(g, road, termini, now, dt);
+        moveGhost(g, road, termini, now, dt, camera.position);
         if (g.exchange) {
           g.exchange.t = Math.min(STOP_SECONDS, g.exchange.t + dt);
           showExchange(g.exchange, g.bus.root, road);

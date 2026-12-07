@@ -40,15 +40,16 @@ Elles sont les mêmes en solo et à plusieurs.
 ## Mode multijoueur (jusqu'à 8 joueurs par partie)
 
 - **Même Wi-Fi (`npm run dev`)** : le serveur qui envoie la page relaie aussi la partie. Si la page s'ouvre, le multijoueur passe, même sans internet.
-- **Version publiée** : WebRTC pair-à-pair via [PeerJS](https://peerjs.com/), mise en relation par le broker public gratuit `0.peerjs.com`.
+- **Version publiée** : chacun chez soi, sur n'importe quel réseau. Les navigateurs se relient directement (WebRTC via [PeerJS](https://peerjs.com/), mise en relation par le broker public `0.peerjs.com`). Si c'est impossible (données mobiles, box fermée), les messages passent au bout de 7 s par un serveur public, chiffrés avec le code de la partie.
+- **Limite du secours** : c'est le serveur MQTT de test de HiveMQ, gratuit et sans garantie. Pour ouvrir le jeu à beaucoup de monde, prendre un relais TURN à soi et l'ajouter aux `iceServers` de `peerClient.ts`.
 - **Topologie** : étoile hôte-autoritaire. Le joueur qui crée la partie est l'hôte, les autres se connectent à lui.
 
 ### Flux de jeu
 
-1. Un joueur clique **« Créer une partie »** → un **code à 6 caractères** est généré.
-2. Il partage le code aux autres joueurs.
-3. Les autres cliquent **« Rejoindre »**, saisissent le code, attendent dans le lobby.
-4. L'hôte clique **« Démarrer la course »** → tout le monde entre dans la simulation en même temps.
+1. Un joueur clique **« Créer une partie »**, puis **« Copier le lien »**, et envoie ce lien aux autres.
+2. Les autres ouvrent le lien : le code est déjà rempli, il reste à cliquer **« Rejoindre »**. On peut aussi coller le lien ou taper le code à 6 caractères dans « Rejoindre une partie ».
+3. L'hôte clique **« Démarrer la course »** → tout le monde entre dans la simulation en même temps.
+4. Le lien marche encore après le départ : le retardataire, ou celui qui a perdu le réseau, entre dans la partie en cours.
 5. Tout le monde voit la même rue : mêmes voitures, mêmes piétons, et les arrêts, les accidents et les poursuites des autres. Un passager monte dans le premier taxibe arrivé.
 6. Klaxon, chat et quitter sont dans le panel **« Multi »** en haut à droite.
 
@@ -62,6 +63,10 @@ Elles sont les mêmes en solo et à plusieurs.
 | **Depuis internet, dev temporaire (bis)** | Tunnel ngrok : `ngrok http 5173` |
 | **Déploiement permanent GitHub Pages** | `git push` sur `main` → le workflow déploie automatiquement sur `https://<user>.github.io/Taxibe/` |
 | **Déploiement permanent drag-and-drop** | `npm run build` puis dépose `dist/index.html` sur [Netlify Drop](https://app.netlify.com/drop), Vercel, Cloudflare Pages, etc. |
+
+## Autoradio Spotify
+
+En bas à droite (écran d'ordinateur) : le lecteur officiel de Spotify, avec une playlist malgache au départ. Colle le lien d'une autre playlist et clique « Mettre » : elle est retenue. Replier la radio ne coupe pas la musique. Sans être connecté à [open.spotify.com](https://open.spotify.com) dans le même navigateur, Spotify ne joue que des extraits.
 
 ## Carte réelle de Tana (bêta)
 
@@ -118,6 +123,7 @@ src/
     protocol.ts        # types de messages, constantes, helpers
     peerClient.ts      # session de jeu (hôte, invités)
     lan.ts             # relais par le serveur de dev, même Wi-Fi
+    relay.ts           # secours de la version publiée, par un serveur public, chiffré
     useSession.ts      # hook React
   components/
     MultiplayerMenu.tsx # menu principal + lobby + panel en jeu
@@ -136,8 +142,9 @@ Ouvre la console navigateur (**F12 → onglet Console**) : le client réseau aff
 
 | Symptôme | Cause probable | Remède |
 |---|---|---|
-| « Signalisation injoignable » | Pas d'internet ou `0.peerjs.com` injoignable | Vérifier la connexion internet (le broker est public et public, pas local) |
-| « Code de session introuvable » | Faute de frappe, ou l'hôte a quitté | Demander le code exact, vérifier que l'hôte est toujours dans le lobby |
-| « Hôte déconnecté » | L'hôte a fermé son onglet ou perdu internet | Un nouvel hôte doit créer une nouvelle partie |
-| Rien ne bouge chez l'autre joueur | Pare-feu strict (NAT symétrique) | Utiliser le même réseau, ou passer par un tunnel Cloudflare (STUN public utilisé par défaut, pas de TURN) |
+| « Serveur de jeu injoignable » | Pas d'internet, ou les deux serveurs publics en panne | Vérifier la connexion internet, réessayer plus tard |
+| « Partie introuvable pour l'instant, nouvel essai… » | L'hôte est sorti un instant de la page, ou le code est faux | Attendre : on entre dès que l'hôte revient, pendant 30 s |
+| « L'hôte ne répond pas » | Faute de frappe, ou l'hôte a quitté | Demander un nouveau lien, l'hôte doit garder la page ouverte |
+| « Hôte déconnecté » | L'hôte a fermé son onglet ou perdu internet | S'il est revenu, cliquer « Rejoindre » ; sinon, créer une nouvelle partie |
+| Les autres taxibe ont un peu de retard | La partie passe par le serveur de secours (environ une demi-seconde) | Se mettre sur le même Wi-Fi, ou changer de connexion |
 | Impossible d'accéder depuis le téléphone | Pare-feu Windows | PowerShell admin : `New-NetFirewallRule -DisplayName "Vite 5173" -Direction Inbound -LocalPort 5173 -Protocol TCP -Action Allow` |

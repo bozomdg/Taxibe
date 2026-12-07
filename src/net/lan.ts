@@ -124,15 +124,19 @@ export class LanPeer extends Emitter {
     if (m.k !== 'gone' && m.to !== this.id) return;
     if (m.k === 'open') return this.emit('open', this.id);
     if (m.k === 'connect') {
-      const incoming = this.link(m.from);
-      incoming.open = true;
-      this.emit('connection', incoming);
+      // Un invité qui insiste (réponse lente ou perdue) garde sa liaison
+      if (!this.conns.has(m.from)) {
+        const incoming = this.link(m.from);
+        incoming.open = true;
+        this.emit('connection', incoming);
+      }
       return this.channel.send(EVENT, { k: 'accept', from: this.id, to: m.from });
     }
     const conn = this.conns.get(m.from);
     if (!conn) return;
     if (m.k === 'data') return conn.emit('data', m.data);
     if (m.k === 'accept') {
+      if (conn.open) return;
       conn.open = true;
       return conn.emit('open');
     }

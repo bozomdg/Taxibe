@@ -13,6 +13,7 @@
 
 import Peer, { DataConnection, PeerOptions } from 'peerjs';
 import { LanPeer } from './lan';
+import { RelayChannel } from './relay';
 import {
   AnyMsg,
   ClientMsg,
@@ -92,12 +93,25 @@ const PEER_OPTIONS: PeerOptions = {
 };
 
 /** Page servie par `npm run dev` : ce serveur relaie la partie. Page publiée : liaison directe par PeerJS. */
-const createPeer = (id?: string): Peer =>
-  import.meta.hot
-    ? (new LanPeer(id ?? generateHostPeerId(), import.meta.hot) as unknown as Peer)
-    : id
-      ? new Peer(id, PEER_OPTIONS)
-      : new Peer(PEER_OPTIONS);
+const createPeer = (id: string): Peer =>
+  import.meta.hot ? (new LanPeer(id, import.meta.hot) as unknown as Peer) : new Peer(id, PEER_OPTIONS);
+
+/** Page publiée : secours quand la liaison directe échoue, voir relay.ts */
+const createRelay = (hostId: string, id: string): Peer => new LanPeer(id, new RelayChannel(hostId, id)) as unknown as Peer;
+
+/** Au-delà, la liaison directe n'aboutira plus : on passe au relais */
+const DIRECT_MS = 7000;
+/** Un invité insiste le temps que l'hôte revienne de l'appli où il vient d'envoyer le lien */
+const JOIN_MS = 30000;
+
+/** Téléphone éteint ou réseau perdu : WebRTC signale la coupure mais ne ferme jamais la liaison. On la ferme après 15 s. */
+const closeWhenLost = (conn: DataConnection) => {
+  let timer = 0;
+  conn.on('iceStateChanged', (state) => {
+    window.clearTimeout(timer);
+    if (state === 'disconnected') timer = window.setTimeout(() => conn.close(), 15000);
+  });
+};
 
 /** One place to log everything the net layer does. */
 function netLog(...args: unknown[]): void {
@@ -107,6 +121,8 @@ function netLog(...args: unknown[]): void {
 
 export class PeerClient {
   private peer: Peer | null = null;
+  /** Second way in, for guests who can't reach the host directly. */
+  private relay: Peer | null = null;
   private state: SessionState = { ...INITIAL_STATE };
   private listeners = new Set<SessionListener>();
 
@@ -165,8 +181,12 @@ export class PeerClient {
 
     try {
       netLog('host: opening peer id', hostId);
-      this.peer = createPeer(hostId);
-      await this.waitForOpen(this.peer);
+      const peer = (this.peer = createPeer(hostId));
+      const relay = (this.relay = import.meta.hot ? null : createRelay(hostId, hostId));
+      const relayOpen = relay ? this.waitForOpen(relay) : Promise.reject(new Error('Serveur de jeu injoignable.'));
+      relayOpen.catch(() => {});
+      await this.waitForOpen(peer).catch(() => relayOpen);
+      if (this.peer !== peer) return;
       netLog('host: broker open, waiting for peers');
 
       // Register the host itself as a player.
@@ -190,22 +210,28 @@ export class PeerClient {
         }
       });
 
-      this.peer.on('connection', (conn) => this.onIncomingConnection(conn));
-      this.peer.on('error', (err) => this.onPeerError(err));
+      for (const p of [peer, relay]) p?.on('connection', (conn) => this.onIncomingConnection(conn));
+      // Annuaire perdu (écran éteint, autre appli pour envoyer le lien) : on s'y réinscrit avec le même code
+      const signUp = () => window.setTimeout(() => this.peer === peer && peer.disconnected && !peer.destroyed && peer.reconnect(), 2000);
+      peer.on('disconnected', signUp);
+      if (peer.disconnected) signUp();
       this.startSnapshotLoop();
     } catch (err) {
       this.update({ phase: 'error', error: String((err as Error).message || err) });
+      this.teardown();
     }
   }
 
   async join(opts: { name: string; vehicleId: string; roomCode: string }): Promise<void> {
     this.teardown();
     const name = sanitizeName(opts.name) || 'Chauffeur';
+    const hostId = peerIdFromRoomCode(opts.roomCode);
+    const myId = generateHostPeerId();
 
     this.update({
       role: 'client',
       phase: 'connecting',
-      myId: null,
+      myId,
       roomCode: opts.roomCode.toUpperCase(),
       error: null,
       lobby: null,
@@ -214,27 +240,21 @@ export class PeerClient {
       chat: []
     });
 
-    try {
-      netLog('join: opening ephemeral peer id');
-      const peer = (this.peer = createPeer());
-      const myId = await this.waitForOpen(this.peer);
-      netLog('join: broker open, my id =', myId, '→ connecting to', opts.roomCode);
+    const waiting = () => this.state.myId === myId && this.state.phase === 'connecting';
 
-      this.update({ myId });
-
-      const conn = this.peer.connect(peerIdFromRoomCode(opts.roomCode), {
-        reliable: true,
-        metadata: { v: PROTOCOL_VERSION }
-      });
-
+    const greet = (conn: DataConnection) => {
       this.hostConn = conn;
-      // Quand deux appareils ne peuvent pas se joindre, WebRTC attend sans fin et sans erreur
-      window.setTimeout(() => {
-        if (this.peer !== peer || this.state.phase !== 'connecting') return;
-        this.update({ phase: 'error', error: 'L’hôte ne répond pas : réseau bloqué ou partie fermée.' });
-        this.teardown();
-      }, 20000);
-
+      closeWhenLost(conn);
+      // Une tentative abandonnée se ferme après coup : elle ne compte plus
+      const lost = (why: string) => {
+        netLog('join: data channel lost', why);
+        if (this.hostConn !== conn || useRelay()) return;
+        const { phase, lobby } = this.state;
+        this.onHostDisconnected(why);
+        // Au salon, l'hôte est souvent parti envoyer le lien dans une autre appli : on l'attend, avec le taxibe choisi
+        const me = lobby?.players.find((p) => p.id === myId);
+        if (phase === 'lobby') void this.join({ ...opts, vehicleId: me?.vehicleId ?? opts.vehicleId });
+      };
       conn.on('open', () => {
         netLog('join: data channel open → hello');
         this.sendToHost({
@@ -245,15 +265,46 @@ export class PeerClient {
           color: colorForId(myId)
         });
       });
-      conn.on('data', (data) => this.onMessageFromHost(data as AnyMsg));
-      conn.on('close', () => { netLog('join: data channel closed'); this.onHostDisconnected('closed'); });
-      conn.on('error', (err) => { netLog('join: data channel error', err); this.onHostDisconnected(String(err?.message || err)); });
+      conn.on('data', (data) => this.hostConn === conn && this.onMessageFromHost(data as AnyMsg));
+      conn.on('close', () => lost('closed'));
+      conn.on('error', (err) => lost(String(err?.message || err)));
+    };
 
-      this.peer.on('error', (err) => this.onPeerError(err));
-      this.startSnapshotLoop();
-    } catch (err) {
-      this.update({ phase: 'error', error: String((err as Error).message || err) });
-    }
+    netLog('join:', myId, '→ connecting to', opts.roomCode);
+    const peer = (this.peer = createPeer(myId));
+    peer.once('open', () => greet(peer.connect(hostId, { reliable: true, metadata: { v: PROTOCOL_VERSION } })));
+    // Ouvert d'avance, il est prêt si la liaison directe échoue ; refermé dès l'entrée sinon
+    const relay = (this.relay = import.meta.hot ? null : createRelay(hostId, myId));
+    relay?.on('error', (err) => this.peer === relay && this.onPeerError(err));
+
+    /** Liaison directe impossible (données mobiles, box fermée, hôte absent un instant) : relais. Faux si ce n'est plus le moment. */
+    const useRelay = (): boolean => {
+      if (!relay || this.peer !== peer || !waiting()) return false;
+      netLog('join: no direct link → relay');
+      this.peer = relay;
+      this.relay = null;
+      this.hostConn = null;
+      peer.destroy();
+      const knock = () => {
+        if (this.peer !== relay || !waiting() || this.hostConn?.open) return;
+        greet(relay.connect(hostId));
+        window.setTimeout(knock, 1500);
+      };
+      knock();
+      return true;
+    };
+    peer.on('error', (err) => {
+      if (this.peer !== peer) return;
+      if (!useRelay()) this.onPeerError(err);
+      else if (err.type === 'peer-unavailable') this.update({ error: 'Partie introuvable pour l’instant, nouvel essai…' });
+    });
+    window.setTimeout(() => !this.hostConn?.open && useRelay(), DIRECT_MS);
+    window.setTimeout(() => {
+      if (!waiting()) return;
+      this.update({ phase: 'error', error: 'L’hôte ne répond pas : code faux ou partie fermée.' });
+      this.teardown();
+    }, JOIN_MS);
+    this.startSnapshotLoop();
   }
 
   /** Host-only: set the active line (before start). */
@@ -339,11 +390,12 @@ export class PeerClient {
   // ------------------------------------------------------------------
   private onIncomingConnection(conn: DataConnection): void {
     netLog('host: incoming connection from', conn.peer);
+    closeWhenLost(conn);
     // Attach listeners immediately — PeerJS buffers data until 'open' but
     // we don't want to miss 'error' / 'close' during the handshake.
     conn.on('data', (data) => this.onMessageFromClient(conn, data as AnyMsg));
-    conn.on('close', () => { netLog('host: peer closed', conn.peer); this.onClientDisconnected(conn.peer); });
-    conn.on('error', (err) => { netLog('host: peer error', conn.peer, err); this.onClientDisconnected(conn.peer); });
+    conn.on('close', () => { netLog('host: peer closed', conn.peer); this.onClientDisconnected(conn); });
+    conn.on('error', (err) => { netLog('host: peer error', conn.peer, err); this.onClientDisconnected(conn); });
     conn.on('open', () => netLog('host: data channel open with', conn.peer));
   }
 
@@ -386,11 +438,6 @@ export class PeerClient {
     }
     if (this.profiles.size >= MAX_PLAYERS) {
       this.sendTo(conn, { t: 'reject', reason: 'full' });
-      setTimeout(() => conn.close(), 50);
-      return;
-    }
-    if (this.state.lobby?.phase === 'playing') {
-      this.sendTo(conn, { t: 'reject', reason: 'playing' });
       setTimeout(() => conn.close(), 50);
       return;
     }
@@ -458,8 +505,10 @@ export class PeerClient {
     return false;
   }
 
-  private onClientDisconnected(peerId: string): void {
-    if (!this.profiles.has(peerId)) return;
+  private onClientDisconnected(conn: DataConnection): void {
+    const peerId = conn.peer;
+    // Sa tentative directe se ferme alors qu'il joue par le relais : il reste
+    if (this.clientConns.get(peerId) !== conn) return;
     this.profiles.delete(peerId);
     this.clientConns.delete(peerId);
     this.eventBuckets.delete(peerId);
@@ -498,7 +547,10 @@ export class PeerClient {
     const m = msg as HostMsg;
     switch (m.t) {
       case 'welcome':
-        this.update({ phase: 'lobby', lobby: m.lobby, error: null });
+        this.relay?.destroy();
+        this.relay = null;
+        // Partie déjà lancée : on y entre tout de suite
+        this.update({ phase: m.lobby.phase, lobby: m.lobby, error: null });
         return;
       case 'reject':
         this.update({ phase: 'error', error: this.rejectReason(m.reason) });
@@ -644,39 +696,21 @@ export class PeerClient {
     });
   }
 
+  /** Échec d'une arrivée. Une fois entré, perdre l'annuaire ne gêne pas : les joueurs sont reliés sans lui. */
   private onPeerError(err: { type?: string; message?: string }): void {
     netLog('peer error', err);
-    const t = err?.type || '';
-    if (t === 'peer-unavailable') {
-      this.update({ phase: 'error', error: 'Code de session introuvable.' });
-      this.teardown();
-      return;
-    }
-    if (t === 'unavailable-id') {
-      this.update({ phase: 'error', error: 'Ce code est déjà pris, réessaie.' });
-      this.teardown();
-      return;
-    }
-    if (t === 'browser-incompatible') {
-      this.update({ phase: 'error', error: 'Ton navigateur ne supporte pas WebRTC.' });
-      this.teardown();
-      return;
-    }
-    if (t === 'network' || t === 'disconnected' || t === 'server-error' || t === 'socket-error' || t === 'socket-closed') {
-      this.update({ phase: 'error', error: `Signalisation injoignable (${t}). Vérifie ta connexion internet.` });
-      this.teardown();
-      return;
-    }
-    if (this.state.phase === 'connecting') {
-      this.update({ phase: 'error', error: err.message || t || 'Erreur de connexion.' });
-    }
+    if (this.state.phase !== 'connecting') return;
+    this.update({
+      phase: 'error',
+      error: err.type === 'peer-unavailable' ? 'Code de session introuvable.' : err.message || err.type || 'Erreur de connexion.'
+    });
+    this.teardown();
   }
 
   private rejectReason(r: string): string {
     switch (r) {
       case 'version': return 'Versions de protocole incompatibles.';
       case 'full': return 'La partie est pleine.';
-      case 'playing': return 'La partie a déjà commencé.';
       default: return 'Connexion refusée.';
     }
   }
@@ -686,8 +720,10 @@ export class PeerClient {
       window.clearInterval(this.snapshotTimer);
       this.snapshotTimer = null;
     }
-    this.hostConn?.close();
+    // Oubliée avant d'être fermée : sa fermeture ne doit pas relancer une arrivée
+    const conn = this.hostConn;
     this.hostConn = null;
+    conn?.close();
     this.clientConns.forEach((c) => c.close());
     this.clientConns.clear();
     this.profiles.clear();
@@ -695,12 +731,13 @@ export class PeerClient {
     this.latestHostSnapshotBatch = {};
     this.pendingLocalSnapshot = null;
     this.clockOffset = null;
+    const open = [this.peer, this.relay];
+    this.peer = this.relay = null;
     try {
-      this.peer?.destroy();
+      open.forEach((p) => p?.destroy());
     } catch {
       /* ignore */
     }
-    this.peer = null;
   }
 
   // ------------------------------------------------------------------

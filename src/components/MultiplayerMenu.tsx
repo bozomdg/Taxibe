@@ -25,7 +25,7 @@ import {
 } from '../data/madagascarData';
 import { peerClient } from '../net/peerClient';
 import { useSession } from '../net/useSession';
-import { isValidRoomCode, MAX_PLAYERS } from '../net/protocol';
+import { inviteLink, isValidRoomCode, MAX_PLAYERS, readRoomCode } from '../net/protocol';
 
 type MenuPage = 'root' | 'solo' | 'create' | 'join';
 
@@ -44,6 +44,12 @@ export interface MultiplayerMenuProps {
 }
 
 const LS_KEY = 'taxibe:mp:name';
+
+/** Page ouverte par un lien d'invitation : code de la partie, sinon vide */
+const INVITE = isValidRoomCode(readRoomCode(window.location.search)) ? readRoomCode(window.location.search) : '';
+
+/** Sur l'ordinateur qui sert la page, un lien vers localhost ne mènerait nulle part chez les autres : on donne le code */
+const IS_LOCAL = /^(localhost$|127\.|\[::1\])/.test(window.location.hostname);
 
 export function loadInitialName(): string {
   try {
@@ -70,12 +76,11 @@ export const MultiplayerMenu: React.FC<MultiplayerMenuProps> = ({
   onNameChange
 }) => {
   const session = useSession();
-  const [page, setPage] = useState<MenuPage>('root');
+  const [page, setPage] = useState<MenuPage>(INVITE ? 'join' : 'root');
   const [name, setName] = useState<string>(initialName || `Pilote-${Math.floor(Math.random() * 999)}`);
   const [lineId, setLineId] = useState<string>(TAXIBE_LINES[0].id);
   const [vehicleId, setVehicleId] = useState<string>(TAXIBE_VEHICLES[0].id);
-  const [joinCode, setJoinCode] = useState<string>('');
-  const [copied, setCopied] = useState(false);
+  const [joinCode, setJoinCode] = useState<string>(INVITE);
 
   useEffect(() => { onNameChange(name); persistName(name); }, [name, onNameChange]);
 
@@ -110,14 +115,6 @@ export const MultiplayerMenu: React.FC<MultiplayerMenuProps> = ({
   const handleStart = () => {
     peerClient.startGame();
   };
-  const handleCopy = async () => {
-    if (!session.roomCode) return;
-    try {
-      await navigator.clipboard.writeText(session.roomCode);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
-    } catch { /* ignore */ }
-  };
 
   // While in lobby the menu switches to the lobby view (host or client).
   const inLobby = session.phase === 'lobby' && session.lobby;
@@ -136,8 +133,6 @@ export const MultiplayerMenu: React.FC<MultiplayerMenuProps> = ({
           <LobbyView
             onLeave={handleLeave}
             onStart={handleStart}
-            onCopy={handleCopy}
-            copied={copied}
             lineId={lineId}
             setLineId={(id) => { setLineId(id); peerClient.setLine(id); }}
             vehicleId={vehicleId}
@@ -176,7 +171,7 @@ export const MultiplayerMenu: React.FC<MultiplayerMenuProps> = ({
             setLineId={setLineId}
             vehicleId={vehicleId}
             setVehicleId={setVehicleId}
-            onBack={() => setPage('root')}
+            onBack={handleLeave}
             onCreate={handleCreate}
             phase={session.phase}
             error={session.error}
@@ -184,11 +179,12 @@ export const MultiplayerMenu: React.FC<MultiplayerMenuProps> = ({
         ) : (
           <JoinView
             name={name}
+            setName={setName}
             vehicleId={vehicleId}
             setVehicleId={setVehicleId}
             joinCode={joinCode}
             setJoinCode={setJoinCode}
-            onBack={() => setPage('root')}
+            onBack={handleLeave}
             onJoin={handleJoin}
             phase={session.phase}
             error={session.error}
@@ -234,6 +230,30 @@ const NameInput: React.FC<{ name: string; setName: (s: string) => void }> = ({ n
   </label>
 );
 
+const CopyInvite: React.FC<{ code: string }> = ({ code }) => {
+  const [copied, setCopied] = useState(false);
+  const text = IS_LOCAL ? code : inviteLink(window.location.href, code);
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    } catch {
+      // Page en http (même Wi-Fi) : le navigateur interdit la copie automatique
+      window.prompt('À copier et à envoyer à tes amis :', text);
+    }
+  };
+  return (
+    <button
+      onClick={copy}
+      className="flex items-center gap-1.5 px-2.5 py-2 rounded-lg bg-white/10 hover:bg-white/20 text-xs font-bold text-white transition cursor-pointer"
+    >
+      {copied ? <Check className="w-4 h-4 text-[#34A853]" /> : <Copy className="w-4 h-4" />}
+      <span>{copied ? 'Copié' : IS_LOCAL ? 'Copier le code' : 'Copier le lien'}</span>
+    </button>
+  );
+};
+
 const RootView: React.FC<{
   onSolo: () => void;
   onCreate: () => void;
@@ -262,7 +282,7 @@ const RootView: React.FC<{
       >
         <div className="text-2xl mb-2">🏁</div>
         <div className="text-sm font-display font-bold text-white">Créer une partie</div>
-        <div className="text-xs text-[#D6C7B8] mt-1 leading-snug">Hôte la session, génère un code à partager.</div>
+        <div className="text-xs text-[#D6C7B8] mt-1 leading-snug">Tu crées la partie et tu envoies le lien à tes amis.</div>
       </button>
 
       <button
@@ -272,7 +292,7 @@ const RootView: React.FC<{
       >
         <div className="text-2xl mb-2">🤝</div>
         <div className="text-sm font-display font-bold text-white">Rejoindre une partie</div>
-        <div className="text-xs text-[#D6C7B8] mt-1 leading-snug">Entre un code à 6 caractères.</div>
+        <div className="text-xs text-[#D6C7B8] mt-1 leading-snug">Colle le lien reçu, ou tape le code à 6 caractères.</div>
       </button>
     </div>
 
@@ -295,8 +315,7 @@ const RootView: React.FC<{
     )}
 
     <div className="text-[11px] text-[#D6C7B8]/70 leading-relaxed">
-      Jusqu’à {MAX_PLAYERS} joueurs par session. Les connexions sont directes entre navigateurs
-      (WebRTC) — aucun serveur de jeu nécessaire.
+      Jusqu’à {MAX_PLAYERS} joueurs par partie, sur le même Wi-Fi ou chacun chez soi.
     </div>
   </div>
 );
@@ -378,7 +397,7 @@ const CreateView: React.FC<{
 }> = ({ name, lineId, setLineId, vehicleId, setVehicleId, onBack, onCreate, phase, error }) => (
   <div className="p-6 space-y-4">
     <div className="text-sm text-[#D6C7B8]">
-      En créant la partie tu deviens l’hôte. Les autres joueurs se connecteront à toi via le code à 6 caractères.
+      En créant la partie tu deviens l’hôte : tu auras un lien à envoyer aux autres. La partie s’arrête si tu fermes la page.
     </div>
     <LinePicker lineId={lineId} setLineId={setLineId} />
     <VehiclePicker vehicleId={vehicleId} setVehicleId={setVehicleId} />
@@ -395,22 +414,22 @@ const CreateView: React.FC<{
 );
 
 const JoinView: React.FC<{
-  name: string;
+  name: string; setName: (s: string) => void;
   vehicleId: string; setVehicleId: (id: string) => void;
   joinCode: string; setJoinCode: (s: string) => void;
   onBack: () => void; onJoin: () => void;
   phase: string; error: string | null;
-}> = ({ name, vehicleId, setVehicleId, joinCode, setJoinCode, onBack, onJoin, phase, error }) => {
+}> = ({ name, setName, vehicleId, setVehicleId, joinCode, setJoinCode, onBack, onJoin, phase, error }) => {
   const codeValid = isValidRoomCode(joinCode);
   return (
     <div className="p-6 space-y-4">
+      <NameInput name={name} setName={setName} />
       <label className="block">
-        <span className="text-[11px] font-mono-num uppercase tracking-wider text-[#D6C7B8]">Code de session</span>
+        <span className="text-[11px] font-mono-num uppercase tracking-wider text-[#D6C7B8]">Lien ou code de la partie</span>
         <input
           type="text"
           value={joinCode}
-          maxLength={6}
-          onChange={(e) => setJoinCode(e.target.value.toUpperCase())}
+          onChange={(e) => setJoinCode(readRoomCode(e.target.value))}
           placeholder="ABCDE2"
           className="mt-1 w-full px-3 py-3 rounded-xl bg-black/40 border border-white/15 text-white placeholder-white/30 text-center text-2xl font-mono-num tracking-[0.5em] focus:outline-none focus:border-[#F4A236]"
         />
@@ -423,7 +442,7 @@ const JoinView: React.FC<{
         rightLabel={phase === 'connecting' ? 'Connexion…' : `Rejoindre (${name || '…'})`}
         rightIcon={<LogIn className="w-4 h-4" />}
         onRight={onJoin}
-        rightDisabled={!codeValid || phase === 'connecting'}
+        rightDisabled={!name.trim() || !codeValid || phase === 'connecting'}
       />
     </div>
   );
@@ -432,13 +451,11 @@ const JoinView: React.FC<{
 const LobbyView: React.FC<{
   onLeave: () => void;
   onStart: () => void;
-  onCopy: () => void;
-  copied: boolean;
   lineId: string;
   setLineId: (id: string) => void;
   vehicleId: string;
   setVehicleId: (id: string) => void;
-}> = ({ onLeave, onStart, onCopy, copied, setLineId, setVehicleId }) => {
+}> = ({ onLeave, onStart, setLineId, setVehicleId }) => {
   const session = useSession();
   const lobby = session.lobby!;
   const isHost = session.role === 'host';
@@ -453,17 +470,13 @@ const LobbyView: React.FC<{
             <span className="text-3xl font-mono-num font-extrabold text-[#F4A236] tracking-[0.3em]">
               {session.roomCode}
             </span>
-            <button
-              onClick={onCopy}
-              className="p-2 rounded-lg bg-white/10 hover:bg-white/20 text-white transition cursor-pointer"
-              title="Copier le code"
-            >
-              {copied ? <Check className="w-4 h-4 text-[#34A853]" /> : <Copy className="w-4 h-4" />}
-            </button>
+            <CopyInvite code={session.roomCode!} />
           </div>
         </div>
         <div className="text-xs text-[#D6C7B8] leading-snug max-w-xs">
-          Partage ce code à tes amis pour qu’ils rejoignent la partie depuis leur navigateur.
+          {IS_LOCAL
+            ? 'Partage ce code à tes amis pour qu’ils rejoignent la partie depuis leur navigateur.'
+            : 'Envoie ce lien à tes amis : il ouvre directement cette partie, même après le départ. Ils peuvent aussi taper le code.'}
         </div>
       </div>
 
@@ -634,6 +647,9 @@ export const MultiplayerInGamePanel: React.FC<{ onReturnToMenu: () => void }> = 
             <div>
               <div className="text-[10px] font-mono-num uppercase text-[#D6C7B8]">Session</div>
               <div className="text-sm font-bold text-[#F4A236] tracking-[0.2em]">{session.roomCode}</div>
+            </div>
+            <div className="ml-auto mr-1">
+              <CopyInvite code={session.roomCode!} />
             </div>
             <button
               onClick={() => setOpen(false)}
