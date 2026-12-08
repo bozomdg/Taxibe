@@ -7,6 +7,23 @@ framework:
   version: 1.3.0
   last_upgraded: 2026-11-09
 
+engine:
+  name: "Web"
+  version: "7.3.7"
+  language: "TypeScript"
+
+naming:
+  classes: PascalCase
+  variables: camelCase
+  constants: SCREAMING_SNAKE
+  signals: on_event_name
+  files: "camelCase modules, PascalCase components"
+
+commands:
+  build: "npm run build"
+  run: "npm run dev"
+  smoke: "npm run build"
+
 # NOTE: this template ships with no `modes:` block, and the six knobs below must
 # never be added to one.
 #

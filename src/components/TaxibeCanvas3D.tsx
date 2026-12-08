@@ -5,6 +5,7 @@ import { TaxibeLine, TaxibeVehicleSpec } from '../data/madagascarData';
 import { soundEngine } from '../utils/soundEffects';
 import { createSkyDome } from '../engine/proceduralTextures';
 import { buildMalagasyTaxibe } from '../engine/malagasyBusModels';
+import { install, manual, sendKey } from '../hook';
 import {
   animatePersonBrace,
   animatePersonHail,
@@ -1469,8 +1470,9 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
     };
 
     // --- 9. MAIN GAME LOOP ---
-    const animate = (now: number) => {
-      animFrameId = requestAnimationFrame(animate);
+    /** touches envoyées par window.game.press, relâchées après un pas */
+    const pressed: string[] = [];
+    const frame = (now: number, draw = true) => {
       const dt = Math.min((now - lastTime) / 1000, 0.05);
       lastTime = now;
 
@@ -3383,10 +3385,47 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
         soundEngine.updateRainAmbience(0, false, true);
       }
 
-      composer.render();
+      if (draw) composer.render();
+      while (pressed.length) sendKey(pressed.pop()!, false);
+    };
+    const animate = (now: number) => {
+      animFrameId = requestAnimationFrame(animate);
+      frame(now);
     };
 
-    animFrameId = requestAnimationFrame(animate);
+    if (!manual) animFrameId = requestAnimationFrame(animate);
+
+    // Accès des essais automatiques (voir src/hook.ts)
+    const uninstallHook = install({
+      get scene() {
+        return isPausedRef.current ? 'paused' : 'driving';
+      },
+      get state() {
+        return {
+          z: phys.z,
+          laneOffset: phys.laneOffset,
+          speedKmh: phys.vForward * 3.6,
+          gear: phys.gear,
+          rpm: phys.rpm,
+          engineState: phys.drivetrain.engineState,
+          routeDir: phys.routeDir,
+          lap: lapCount,
+          passengers: passengersOnBoard,
+          ariary: ariaryEarned
+        };
+      },
+      press(code) {
+        sendKey(code, true);
+        pressed.push(code);
+      },
+      hold: sendKey,
+      step(n = 1, draw = true) {
+        for (let i = 0; i < n; i++) frame(lastTime + 1000 / 60, draw && i === n - 1);
+        if (n === 0 && draw) composer.render();
+        // en temps réel, la boucle reprend à l'heure de la page
+        if (!manual) lastTime = performance.now();
+      }
+    });
 
     const handleResize = () => {
       if (!container) return;
@@ -3404,6 +3443,7 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
     return () => {
       effectDisposed = true;
       cancelAnimationFrame(animFrameId);
+      uninstallHook();
       soundEngine.stopEngineHum();
       window.removeEventListener('keydown', handleKeyDown);
       window.removeEventListener('keyup', handleKeyUp);

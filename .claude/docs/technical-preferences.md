@@ -10,8 +10,8 @@
 
 ## Engine & Language
 
-- **Engine**: [TO BE CONFIGURED — run /setup-engine]
-- **Language**: [TO BE CONFIGURED]
+- **Engine**: Web
+- **Language**: TypeScript
 - **Rendering**: [TO BE CONFIGURED]
 - **Physics**: [TO BE CONFIGURED]
 
@@ -29,12 +29,12 @@
 
 ## Naming Conventions
 
-- **Classes**: [TO BE CONFIGURED]
-- **Variables**: [TO BE CONFIGURED]
-- **Signals/Events**: [TO BE CONFIGURED]
-- **Files**: [TO BE CONFIGURED]
-- **Scenes/Prefabs**: [TO BE CONFIGURED]
-- **Constants**: [TO BE CONFIGURED]
+- **Classes**: PascalCase (types and interfaces too)
+- **Variables**: camelCase (functions too)
+- **Signals/Events**: on<Event>
+- **Files**: camelCase.ts modules, PascalCase.tsx components
+- **Scenes/Prefabs**: none
+- **Constants**: SCREAMING_SNAKE
 
 ## Performance Budgets
 
