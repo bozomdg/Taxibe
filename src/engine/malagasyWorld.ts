@@ -9,7 +9,7 @@ import {
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import { lavakaBowl, RoadQuery } from './vehiclePhysics';
 import { ArticulatedPersonRig, createArticulatedPerson, type PersonRole } from './malagasyCharacters';
-import type { TanaSectors } from './tanaGeo';
+import { hasOpenGutter, quartierAt, type Quartier, type TanaSectors } from './tanaGeo';
 import {
   type Archetype,
   AWNING_TINTS,
@@ -140,16 +140,9 @@ function potholeBowl(ph: PotholeSpec, x: number, z: number): number {
   return lavakaBowl(ph.radius, ph.zPos, x - ph.worldX, z - ph.zPos);
 }
 
+/** Pétales de jacaranda ; fumées, poussière et sachets sont dans urbanPollution.ts. */
 export interface ParticleSystem {
-  update: (
-    dt: number,
-    exhaustWorldPos: THREE.Vector3,
-    isThrottle: boolean,
-    speedMs: number,
-    isDusty: boolean,
-    busWorldPos: THREE.Vector3,
-    hasJacarandas: boolean
-  ) => void;
+  update: (dt: number, busWorldPos: THREE.Vector3, hasJacarandas: boolean) => void;
 }
 
 /**
@@ -160,9 +153,10 @@ function buildPotholeDecals(
   worldGroup: THREE.Group,
   road: RoadQuery,
   potholeSpecs: PotholeSpec[],
-  isCobble: boolean,
+  cobbleAt: (z: number) => boolean,
   stopZs: number[],
-  routeLength: number
+  routeLength: number,
+  sectors?: TanaSectors
 ) {
   const HOLE_VARIANTS = 4;
   const REVEAL_VARIANTS = 2;
@@ -246,14 +240,16 @@ function buildPotholeDecals(
         const b = potholeBowl(ph, x, z);
         return road.getRoadY(z) + 0.04 - ph.depth * b + 0.012 + 0.04 * b;
       },
-      getMat('hole', variant, variant % 2 === 0)
+      // aux 67 Ha les trous restent pleins d'eau (canalisations bouchées)
+      getMat('hole', variant, variant % 2 === 0 || quartierAt(sectors, ph.zPos) === '67ha')
     );
   });
 
   // Asphalte arraché avec vieux pavés dessous (inutile sur la ligne déjà pavée)
-  if (!isCobble) {
+  {
     let n = 0;
     for (let z = 150; z < routeLength - 100; z += 97) {
+      if (cobbleAt(z)) continue;
       if (stopZs.some((sz) => Math.abs(sz - z) < 30)) continue;
       if (potholeSpecs.some((ph) => Math.abs(ph.zPos - z) < 8)) continue;
       const lat = ((z * 13) % 7) - 3.5;
@@ -288,10 +284,13 @@ function buildContinuousRoadAndTerrain(
   const roadHalfW = 6.2;
   const curbW = 1.05;
 
-  const isCobble = line.id === 'ligne-194';
+  const cobbleAt = (z: number) => line.id === 'ligne-194' || quartierAt(tana?.sectors, z) === '67ha';
   // bitume PBR (joints de goudron, fissures, poussière de latérite) + couleurs de sommets pour les creux de lavaka
-  const roadMat = matRoad(line.roadHex, isCobble).clone();
-  roadMat.vertexColors = true;
+  const roadMats = [false, true].map((cobble) => {
+    const m = matRoad(line.roadHex, cobble).clone();
+    m.vertexColors = true;
+    return m;
+  });
 
   // Grille fine de l'asphalte (25 verts en travers, 1 m en long) : assez
   // dense pour creuser de vrais bols de lavaka dans la chaussée, avec des
@@ -358,7 +357,15 @@ function buildContinuousRoadAndTerrain(
   roadGeo.setAttribute('color', new THREE.Float32BufferAttribute(roadVertCols, 3));
   roadGeo.setIndex(roadIdx);
   roadGeo.computeVertexNormals();
-  const roadMesh = new THREE.Mesh(roadGeo, roadMat);
+  const idxPerRow = (roadColsCount - 1) * 6;
+  let runStart = 0;
+  for (let i = 1; i <= roadRows; i++) {
+    const cobble = cobbleAt(zStart + runStart * roadStepZ);
+    if (i < roadRows && cobbleAt(zStart + i * roadStepZ) === cobble) continue;
+    roadGeo.addGroup(runStart * idxPerRow, (i - runStart) * idxPerRow, cobble ? 1 : 0);
+    runStart = i;
+  }
+  const roadMesh = new THREE.Mesh(roadGeo, roadMats);
   roadMesh.receiveShadow = true;
   worldGroup.add(roadMesh);
 
@@ -385,7 +392,8 @@ function buildContinuousRoadAndTerrain(
     const overHole = potholeSpecs.some(
       (ph) => Math.hypot(rx - ph.worldX, z - ph.zPos) < ph.radius * 1.6
     );
-    dummy.scale.setScalar(overHole ? 0.0001 : 1);
+    // ni marquage sur les pavés
+    dummy.scale.setScalar(overHole || cobbleAt(z) ? 0.0001 : 1);
     dummy.updateMatrix();
     dashMesh.setMatrixAt(i, dummy.matrix);
   }
@@ -397,7 +405,7 @@ function buildContinuousRoadAndTerrain(
   const stopZs = tana ? Object.values(tana.stopZ) : line.stops.map((s) => s.distanceMeters);
 
   // Décals de lavakas (trous visibles) et asphalte arraché avec pavés
-  buildPotholeDecals(worldGroup, road, potholeSpecs, isCobble, stopZs, routeLength);
+  buildPotholeDecals(worldGroup, road, potholeSpecs, cobbleAt, stopZs, routeLength, tana?.sectors);
 
   const zebraGeo = new THREE.PlaneGeometry(0.55, 2.2);
   const zebraCount = stopZs.length * 9;
@@ -650,6 +658,8 @@ function buildContinuousRoadAndTerrain(
           h = absOff > 85 ? Math.max(0, hillNoise + 10) : -0.9;
         } else if (line.id === 'kofmad-rn7' && z > 180 && z < 360) {
           h = -4.2;
+        } else if (absOff <= 14 && hasOpenGutter(tana?.sectors, z)) {
+          h = -0.12;
         } else if (line.hasRicePaddies && off < -12 && z > paddyStart && z < paddyEnd) {
           h = -1.8 - Math.min(3.8, (absOff - 14) * 0.055);
         } else {
@@ -966,7 +976,16 @@ export function buildMalagasyWorld(
   // la nappe d'asphalte (vrais creux) au lieu de poser des disques plats.
   const potholeSpecs: PotholeSpec[] = [];
   const potholeStep = Math.floor(82 / Math.max(0.35, line.potholeDensity));
-  for (let z = 110; z < routeLength - 80; z += potholeStep) {
+  // État de la chaussée par quartier (m entre deux lavaka) : 67 Ha et Ambanidia très dégradés,
+  // Ankatso presque intact. Les autres lignes gardent leur densité.
+  const stepByQuartier: Record<Quartier, number> = {
+    '67ha': 52, ampefiloha: 190, anosy: 210, ambohijatovo: 150, colline: 130, ambanidia: 55, ankatso: 320
+  };
+  const stepAt = (z: number) => {
+    const q = quartierAt(tana?.sectors, z);
+    return q ? stepByQuartier[q] : potholeStep;
+  };
+  for (let z = 110; z < routeLength - 80; z += stepAt(z)) {
     if (stopZs.some((sz) => Math.abs(sz - z) < 28)) continue;
     const laneOffset = ((z * 17) % 7.8) - 3.9;
     potholeSpecs.push({
@@ -1364,76 +1383,34 @@ export function buildMalagasyWorld(
     lastHitTime: 0
   }));
 
-  // Particle System
-  const MAX_PARTICLES = 90;
+  // Pétales de jacaranda
   const pGeo = new THREE.DodecahedronGeometry(0.18, 0);
-  const smokeMat = new THREE.MeshBasicMaterial({
-    color: 0x4b5563,
-    transparent: true,
-    opacity: 0.45
-  });
-  const dustMat = new THREE.MeshBasicMaterial({ color: 0xb45309, transparent: true, opacity: 0.5 });
   const petalMat = new THREE.MeshBasicMaterial({ color: 0xa78bfa, transparent: true, opacity: 0.8 });
+  const pool = Array.from({ length: 25 }, () => {
+    const mesh = new THREE.Mesh(pGeo, petalMat);
+    mesh.visible = false;
+    mesh.scale.set(0.5, 0.15, 0.5);
+    scene.add(mesh);
+    return { mesh, vel: new THREE.Vector3(), life: 0 };
+  });
 
-  interface Particle {
-    mesh: THREE.Mesh;
-    vel: THREE.Vector3;
-    life: number;
-    kind: 'smoke' | 'dust' | 'petal';
-  }
-  const pool: Particle[] = [];
-  for (let i = 0; i < MAX_PARTICLES; i++) {
-    const kind: Particle['kind'] = i < 40 ? 'smoke' : i < 65 ? 'dust' : 'petal';
-    const mat = kind === 'smoke' ? smokeMat : kind === 'dust' ? dustMat : petalMat;
-    const m = new THREE.Mesh(pGeo, mat);
-    m.visible = false;
-    scene.add(m);
-    pool.push({ mesh: m, vel: new THREE.Vector3(), life: 0, kind });
-  }
-
-  let emitAccum = 0;
   const particles: ParticleSystem = {
-    update(dt, exhaustWorldPos, isThrottle, speedMs, isDusty, busWorldPos, hasJacarandas) {
-      emitAccum += dt;
-      const shouldEmitSmoke = isThrottle && emitAccum > 0.055;
-      if (shouldEmitSmoke) emitAccum = 0;
-
+    update(dt, busWorldPos, hasJacarandas) {
       for (const p of pool) {
         if (p.life > 0) {
           p.life -= dt;
           p.mesh.position.addScaledVector(p.vel, dt);
-          if (p.kind === 'smoke') {
-            p.mesh.scale.addScalar(dt * 1.4);
-          } else if (p.kind === 'petal') {
-            p.vel.x += Math.sin(p.life * 5) * dt * 0.8;
-            p.mesh.rotation.x += dt * 2.5;
-            p.mesh.rotation.y += dt * 1.8;
-          }
+          p.vel.x += Math.sin(p.life * 5) * dt * 0.8;
+          p.mesh.rotation.x += dt * 2.5;
+          p.mesh.rotation.y += dt * 1.8;
           if (p.life <= 0) p.mesh.visible = false;
-        } else if (p.kind === 'smoke' && shouldEmitSmoke) {
-          p.life = 0.75 + Math.random() * 0.35;
-          p.mesh.position.copy(exhaustWorldPos);
-          p.mesh.scale.setScalar(0.55);
-          p.vel.set((Math.random() - 0.5) * 0.4, 0.8 + Math.random() * 0.4, -1.2);
-          p.mesh.visible = true;
-        } else if (p.kind === 'dust' && isDusty && speedMs > 2 && Math.random() < 0.25) {
-          p.life = 0.6 + Math.random() * 0.3;
-          p.mesh.position.set(
-            busWorldPos.x + (Math.random() - 0.5) * 1.8,
-            busWorldPos.y + 0.2,
-            busWorldPos.z - 1.5
-          );
-          p.mesh.scale.setScalar(0.9);
-          p.vel.set((Math.random() - 0.5) * 1.6, 1.1 + Math.random() * 0.7, -speedMs * 0.2);
-          p.mesh.visible = true;
-        } else if (p.kind === 'petal' && hasJacarandas && Math.random() < 0.06) {
+        } else if (hasJacarandas && Math.random() < 0.06) {
           p.life = 2.4 + Math.random() * 1.2;
           p.mesh.position.set(
             busWorldPos.x + (Math.random() - 0.5) * 26,
             busWorldPos.y + 6 + Math.random() * 4,
             busWorldPos.z + 8 + Math.random() * 24
           );
-          p.mesh.scale.set(0.5, 0.15, 0.5);
           p.vel.set((Math.random() - 0.5) * 1.2, -1.4 - Math.random() * 0.6, -0.5);
           p.mesh.visible = true;
         }

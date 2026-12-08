@@ -641,17 +641,12 @@ export function App() {
       {telemetry.worldEventMessage && (
         <div
           role="status"
-          className={`fixed top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 z-30 max-w-[min(620px,calc(100vw-32px))] rounded-2xl border px-5 py-3 text-center shadow-2xl backdrop-blur-md ${telemetry.worldEventType === 'accident'
-            ? 'border-red-400 bg-red-950/90 text-red-50'
-            : telemetry.worldEventType === 'police'
-              ? 'border-blue-400 bg-blue-950/90 text-blue-50'
-              : 'border-amber-300 bg-amber-950/90 text-amber-50'
+          className={`pointer-events-none fixed top-3 left-1/2 -translate-x-1/2 z-30 w-max max-w-[min(360px,calc(100vw-32px))] rounded-full border px-3.5 py-1 text-center text-xs font-semibold backdrop-blur-sm ${telemetry.worldEventType === 'accident'
+            ? 'border-red-400/60 bg-red-950/70 text-red-50'
+            : 'border-amber-300/60 bg-amber-950/70 text-amber-50'
             }`}
         >
-          <div className="text-[10px] font-bold uppercase tracking-[0.2em] opacity-80">
-            {telemetry.worldEventType === 'accident' ? 'Accident' : telemetry.worldEventType === 'police' ? 'Contrôle de police' : 'Passage piéton'}
-          </div>
-          <div className="mt-1 text-sm font-bold">{telemetry.worldEventMessage}</div>
+          {telemetry.worldEventMessage}
         </div>
       )}
 

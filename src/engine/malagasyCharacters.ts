@@ -33,6 +33,8 @@ export interface ArticulatedPersonRig {
   leftKnee: THREE.Group;
   rightKnee: THREE.Group;
   seated: boolean;
+  /** Sac, panier sobika, chapeau, parapluie : détachés et projetés lors d'un choc */
+  accessories: THREE.Object3D[];
 }
 
 /** Rayon (m) au-delà duquel les PNJ gardent une pose statique. */
@@ -351,15 +353,18 @@ export function createArticulatedPerson(config: PersonConfig | number, seatedArg
   }
 
   // --- Accessoires du quotidien ---
+  const accessories: THREE.Object3D[] = [];
   if (!lite && !seated) {
     if (role === 'student') {
       const pack = mesh(box(0.27, 0.36, 0.13), matPlain(pick([0x1f2937, 0x7f1d1d, 0x14532d, 0x1e3a8a], rand), 0.85), torso, [0, waistY + 0.27, -0.16], true);
       pack.rotation.x = -0.05;
-      mesh(box(0.2, 0.12, 0.05), matPlain(0x111827, 0.8), torso, [0, waistY + 0.16, -0.24]);
+      mesh(box(0.2, 0.12, 0.05), matPlain(0x111827, 0.8), pack, [0, -0.11, -0.08]);
+      accessories.push(pack);
       for (const sx of [-1, 1]) mesh(box(0.035, 0.4, 0.02), matPlain(0x111827, 0.8), torso, [sx * 0.1, waistY + 0.3, 0.1]);
     } else if (female && role !== 'market' && rand() < 0.5) {
       const bag = mesh(box(0.22, 0.17, 0.07), matPlain(pick([0x5b2b1a, 0x111111, 0x8a5a2b, 0x6d1f3a], rand), 0.6), torso, [0.2, hipY + 0.06, 0.02], true);
       bag.rotation.z = 0.08;
+      accessories.push(bag);
       mesh(box(0.02, 0.5, 0.012), matPlain(0x3a2a1c, 0.7), torso, [0.12, waistY + 0.32, 0.03]).rotation.z = 0.5;
     }
   }
@@ -370,24 +375,28 @@ export function createArticulatedPerson(config: PersonConfig | number, seatedArg
   torso.add(head);
   mesh(headSkinGeo(Math.floor(rand() * 3)), sMat, head, undefined, true);
   mesh(hairGeo(hairStyle === 'cap' || hairStyle === 'satroka' ? 'short' : hairStyle), hairMat(hair), head);
+  // chapeau / sobika porté sur la tête : un seul groupe, détachable d'un bloc
+  const hat = new THREE.Group();
+  head.add(hat);
   if (hairStyle === 'cap' || hairStyle === 'policeCap') {
     const capMat = matPlain(hairStyle === 'policeCap' ? 0x1e2a44 : pick(CAP_COLORS, rand), 0.85);
-    mesh(sharedGeo('capCrown', () => new THREE.SphereGeometry(0.11, 14, 8, 0, Math.PI * 2, 0, Math.PI * 0.5)), capMat, head, [0, 0.14, -0.005]).scale.set(0.98, 0.75, 1.05);
-    const visor = mesh(sharedGeo('capVisor', () => new THREE.CylinderGeometry(0.075, 0.075, 0.01, 12, 1, false, -Math.PI / 2, Math.PI)), hairStyle === 'policeCap' ? matPlain(0x0b0b0b, 0.3) : capMat, head, [0, 0.145, 0.07]);
+    mesh(sharedGeo('capCrown', () => new THREE.SphereGeometry(0.11, 14, 8, 0, Math.PI * 2, 0, Math.PI * 0.5)), capMat, hat, [0, 0.14, -0.005]).scale.set(0.98, 0.75, 1.05);
+    const visor = mesh(sharedGeo('capVisor', () => new THREE.CylinderGeometry(0.075, 0.075, 0.01, 12, 1, false, -Math.PI / 2, Math.PI)), hairStyle === 'policeCap' ? matPlain(0x0b0b0b, 0.3) : capMat, hat, [0, 0.145, 0.07]);
     visor.rotation.x = 0.12;
-    if (hairStyle === 'policeCap') mesh(box(0.05, 0.03, 0.01), matPlain(0xd4af37, 0.3, 0.8), head, [0, 0.19, 0.105]);
+    if (hairStyle === 'policeCap') mesh(box(0.05, 0.03, 0.01), matPlain(0xd4af37, 0.3, 0.8), hat, [0, 0.19, 0.105]);
   } else if (hairStyle === 'satroka') {
     const sm = strawMat();
-    mesh(cyl(0.2, 0.215, 0.012, 20), sm, head, [0, 0.17, 0]);
-    mesh(cyl(0.095, 0.112, 0.1, 14), sm, head, [0, 0.225, 0]);
-    mesh(cyl(0.114, 0.114, 0.022, 14), matPlain(0x2a1d14, 0.8), head, [0, 0.19, 0]);
+    mesh(cyl(0.2, 0.215, 0.012, 20), sm, hat, [0, 0.17, 0]);
+    mesh(cyl(0.095, 0.112, 0.1, 14), sm, hat, [0, 0.225, 0]);
+    mesh(cyl(0.114, 0.114, 0.022, 14), matPlain(0x2a1d14, 0.8), hat, [0, 0.19, 0]);
   }
   if (!lite && !seated && role === 'market' && female && rand() < 0.5) {
     // sobika porté sur la tête
-    const sob = mesh(cyl(0.16, 0.12, 0.16, 14), strawMat(), head, [0, 0.31, 0], true);
+    const sob = mesh(cyl(0.16, 0.12, 0.16, 14), strawMat(), hat, [0, 0.31, 0], true);
     sob.rotation.z = 0.04;
-    mesh(cyl(0.15, 0.15, 0.03, 14), matPlain(0xd84f2a, 0.8), head, [0, 0.4, 0]);
+    mesh(cyl(0.15, 0.15, 0.03, 14), matPlain(0xd84f2a, 0.8), hat, [0, 0.4, 0]);
   }
+  if (hat.children.length > 0) accessories.push(hat);
 
   // --- Bras (épaule → coude → main) ---
   const sleeveMat = topMat;
@@ -412,11 +421,13 @@ export function createArticulatedPerson(config: PersonConfig | number, seatedArg
     // sobika tenu à la main (panier tressé du marché)
     const sob = mesh(cyl(0.13, 0.1, 0.15, 14), strawMat(), R.elbow, [0, -0.33, 0.04], true);
     mesh(sharedGeo('sobHandle', () => new THREE.TorusGeometry(0.1, 0.008, 4, 12, Math.PI)), strawMat(), sob, [0, 0.075, 0]);
+    accessories.push(sob);
   } else if (!lite && !seated && rand() < 0.12) {
     // parapluie coloré
     const umb = new THREE.Group();
     umb.position.set(0, -0.24, 0.02);
     R.elbow.add(umb);
+    accessories.push(umb);
     mesh(cyl(0.008, 0.008, 0.85, 5), matPlain(0x222222, 0.5, 0.6), umb, [0, 0.4, 0]);
     const canopy = mesh(sharedGeo('umbrella', () => new THREE.ConeGeometry(0.55, 0.22, 8, 1, true)), matPlain(pick([0xd62828, 0x1d4ed8, 0xf59e0b, 0x15803d, 0x7c3aed], rand), 0.7, 0, { side: THREE.DoubleSide }), umb, [0, 0.82, 0], true);
     canopy.rotation.y = 0.3;
@@ -454,7 +465,8 @@ export function createArticulatedPerson(config: PersonConfig | number, seatedArg
     rightLeg: RL.hip,
     leftKnee: LL.knee,
     rightKnee: RL.knee,
-    seated
+    seated,
+    accessories
   };
   resetPersonPose(rig);
   return rig;
@@ -509,6 +521,25 @@ export function animatePersonHail(rig: ArticulatedPersonRig, t: number, lookYaw 
   rig.torso.rotation.z = 0.06;
 }
 
+/**
+ * Réflexe de protection face au taxibe qui arrive : pas bloqué, genoux fléchis,
+ * avant-bras levés devant le visage, regard vers le véhicule (`lookYaw`, repère local).
+ */
+export function animatePersonBrace(rig: ArticulatedPersonRig, lookYaw: number) {
+  if (rig.seated) return;
+  rig.body.position.set(0, -0.02, 0);
+  rig.torso.rotation.set(-0.05, THREE.MathUtils.clamp(lookYaw, -1.6, 1.6) * 0.3, 0);
+  rig.head.rotation.set(-0.08, THREE.MathUtils.clamp(lookYaw * 0.7, -1.1, 1.1), 0);
+  rig.leftArm.rotation.set(-1.35, 0, -0.3);
+  rig.rightArm.rotation.set(-1.35, 0, 0.3);
+  rig.leftElbow.rotation.x = -1.9;
+  rig.rightElbow.rotation.x = -1.9;
+  rig.leftLeg.rotation.set(-0.22, 0, 0.06);
+  rig.rightLeg.rotation.set(0.12, 0, -0.06);
+  rig.leftKnee.rotation.x = 0.42;
+  rig.rightKnee.rotation.x = 0.28;
+}
+
 /** Le receveur penché hors de la porte : main gauche sur la barre, grands gestes du bras droit. */
 export function animateReceveur(rig: ArticulatedPersonRig, t: number, calling: boolean) {
   rig.leftArm.rotation.set(-0.2, 0, 2.6);
@@ -543,17 +574,18 @@ export function resetPersonPose(rig: ArticulatedPersonRig) {
     rig.rightKnee.rotation.x = 1.45;
     rig.leftArm.rotation.set(-0.3, 0, 0.05);
     rig.rightArm.rotation.set(-0.3, 0, -0.05);
-    rig.leftElbow.rotation.x = -1.35;
-    rig.rightElbow.rotation.x = -1.35;
+    rig.leftElbow.rotation.set(-1.35, 0, 0);
+    rig.rightElbow.rotation.set(-1.35, 0, 0);
   } else {
     rig.leftLeg.rotation.set(0, 0, 0.02);
     rig.rightLeg.rotation.set(0, 0, -0.02);
-    rig.leftKnee.rotation.x = 0.03;
-    rig.rightKnee.rotation.x = 0.03;
+    rig.leftKnee.rotation.set(0.03, 0, 0);
+    rig.rightKnee.rotation.set(0.03, 0, 0);
     rig.leftArm.rotation.set(0, 0, 0.08);
     rig.rightArm.rotation.set(0, 0, -0.08);
-    rig.leftElbow.rotation.x = -0.15;
-    rig.rightElbow.rotation.x = -0.15;
+    // le ragdoll plie aussi les coudes dans le plan du corps (z) : remise à zéro complète
+    rig.leftElbow.rotation.set(-0.15, 0, 0);
+    rig.rightElbow.rotation.set(-0.15, 0, 0);
   }
 }
 

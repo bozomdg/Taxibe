@@ -153,6 +153,7 @@ const RAIN_FRAG = /* glsl */ `
 `;
 
 const _hsl = { h: 0, s: 0, l: 0 };
+const _haze = new THREE.Color();
 const _col = new THREE.Color();
 const _camPos = new THREE.Vector3();
 const WHITE = new THREE.Color(1, 1, 1);
@@ -174,6 +175,8 @@ export class WeatherSystem {
 
   private baseFog: BaseFog;
   private baseFogColor = new THREE.Color();
+  /** -1 : hauteurs dégagées, +1 : cuvette urbaine chargée */
+  private haze = 0;
   private ownsFog = false;
   private baseBackground: THREE.Color | null = null;
 
@@ -360,6 +363,11 @@ export class WeatherSystem {
   }
 
   /** Si ton cycle jour/nuit change la couleur du brouillard, appelle ceci à chaque changement. */
+  /** Brume locale (quartier / altitude), transition lente pour rester imperceptible. */
+  setLocalHaze(target: number, dt: number): void {
+    this.haze += (target - this.haze) * (1 - Math.exp(-dt * 0.25));
+  }
+
   setBaseFogColor(c: THREE.Color): void {
     this.baseFogColor.copy(c);
     if (this.baseBackground) this.baseBackground.copy(c);
@@ -506,13 +514,14 @@ export class WeatherSystem {
     if (!fog) return;
     const mul = this.state.fogMul;
     if (fog instanceof THREE.FogExp2 && this.baseFog.kind === 'exp2') {
-      fog.density = Math.min(0.022, this.baseFog.density * mul);
+      fog.density = Math.min(0.022, this.baseFog.density * mul * (1 + this.haze * (this.haze > 0 ? 0.18 : 0.22)));
     } else if (fog instanceof THREE.Fog && this.baseFog.kind === 'linear') {
       fog.near = Math.max(1, this.baseFog.near / mul);
       fog.far = Math.max(40, this.baseFog.far / mul);
     }
     this.computeSkyColor(this.baseFogColor, _col);
     fog.color.copy(_col);
+    if (this.haze > 0) fog.color.lerp(_haze.setHex(0xb3a186).multiplyScalar(this.state.sunMul * 0.5 + 0.5), this.haze * 0.2);
     if (this.baseBackground && this.scene.background instanceof THREE.Color) {
       this.computeSkyColor(this.baseBackground, _col);
       this.scene.background.copy(_col);

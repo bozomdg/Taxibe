@@ -6,6 +6,7 @@ import { soundEngine } from '../utils/soundEffects';
 import { createSkyDome } from '../engine/proceduralTextures';
 import { buildMalagasyTaxibe } from '../engine/malagasyBusModels';
 import {
+  animatePersonBrace,
   animatePersonHail,
   animatePersonIdle,
   animatePersonWalk,
@@ -16,10 +17,11 @@ import {
   resetPersonPose
 } from '../engine/malagasyCharacters';
 import { buildTrafficVehicle, TrafficVehicleRig, TrafficVehicleType } from '../engine/malagasyVehicles';
-import { makeObb2D, pointHitsObb2D, testObbOverlap } from '../engine/collision2d';
+import { makeObb2D, type Obb2D, pointHitsObb2D, testObbOverlap } from '../engine/collision2d';
 import { applyTimeOfDay, matCarGlass, matCarPaint, matLamp, matPlain } from '../engine/pbrMaterials';
 import { updateCockpitArms } from '../engine/cockpitModel';
 import { PedestrianRagdoll } from '../engine/pedestrianRagdoll';
+import { buildRoadSignage, type SignSpec } from '../engine/roadSigns';
 import {
   baseMassForVehicle,
   createInitialPhysicsState,
@@ -30,7 +32,17 @@ import {
   stepVehiclePhysics
 } from '../engine/vehiclePhysics';
 import { buildMalagasyWorld, StopVisual } from '../engine/malagasyWorld';
-import { getRouteFrame } from '../engine/tanaGeo';
+import {
+  createPedMind,
+  firstFrom,
+  hazeProfile,
+  newVehicleSample,
+  type PedMind,
+  posePedestrian,
+  thinkPedestrian,
+  UrbanPollution
+} from '../engine/urbanPollution';
+import { getRouteFrame, quartierAt } from '../engine/tanaGeo';
 import { buildTanaCity } from '../engine/tanaCity';
 import { shapeRoad, clearRoadsideObjects, buildRoadOverhaul } from '../engine/roadOverhaul';
 import { WeatherSystem, type WeatherKind } from '../engine/weather';
@@ -115,7 +127,7 @@ export interface TelemetryState {
   /** Aide affichée quand la souris survole un organe de l’habitacle */
   cockpitHint: string;
   worldEventMessage: string;
-  worldEventType: 'accident' | 'pedestrian' | 'police' | null;
+  worldEventType: 'accident' | 'pedestrian' | null;
   weatherKind: WeatherKind;
   weatherRain: number;
   headlightMode: 0 | 1 | 2;
@@ -234,10 +246,7 @@ interface PedestrianCrossing {
   startedAt: number | null;
   completed: boolean;
   hit: boolean;
-  hitAt: number;
-  fellDir: number;
-  hitPedX?: number;
-  ragdoll?: PedestrianRagdoll;
+  ragdoll: PedestrianRagdoll;
 }
 
 /** Foule sur les trottoirs + vendeurs ambulants (percutables comme les passants). */
@@ -253,12 +262,8 @@ interface SidewalkAgent {
   walkSpeed: number;
   phase: number;
   hit: boolean;
-  hitAt: number;
-  fellDir: number;
-  hitPedX?: number;
-  ragdoll?: PedestrianRagdoll;
-  /** Bac / panier du vendeur */
-  prop?: THREE.Object3D;
+  ragdoll: PedestrianRagdoll;
+  mind: PedMind;
 }
 
 interface GoreDebris {
@@ -517,6 +522,7 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
       shapedFlag.shaped = true;
     }
     const road: RoadQuery = routeFrame ? routeFrame.road : legacyRoad;
+    if (routeFrame) road.isCobble = (z) => quartierAt(routeFrame.sectors, z) === '67ha';
     const routeLength = routeFrame ? routeFrame.totalLength : ROUTE_LENGTH;
 
     // --- 4. BUILD MADAGASCAR SCENERY, LANDMARKS, STOPS & POTHOLES ---
@@ -775,7 +781,7 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
       const group = rig.group;
       group.visible = false;
       group.position.set(road.getRoadX(zPos) + direction * 8, road.getRoadY(zPos), zPos);
-      group.rotation.y = direction * Math.PI * 0.5;
+      group.rotation.y = -direction * Math.PI * 0.5;
       scene.add(group);
       return {
         zPos,
@@ -785,8 +791,7 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
         startedAt: null,
         completed: false,
         hit: false,
-        hitAt: 0,
-        fellDir: direction
+        ragdoll: new PedestrianRagdoll(rig)
       };
     });
 
@@ -801,7 +806,7 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
       rig.rightLeg.visible = true;
     };
 
-    const attachVendorProp = (rig: ArticulatedPersonRig, seed: number): THREE.Object3D => {
+    const attachVendorProp = (rig: ArticulatedPersonRig, seed: number) => {
       const prop = new THREE.Group();
       const basinColors = [0x2563eb, 0xdc2626, 0x16a34a, 0xf59e0b, 0xdb2777];
       const basin = new THREE.Mesh(
@@ -832,7 +837,7 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
       }
       prop.position.y = 0.28;
       rig.head.add(prop);
-      return prop;
+      rig.accessories.push(prop);
     };
 
     const sidewalkAgents: SidewalkAgent[] = [];
@@ -850,11 +855,10 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
       group.position.set(road.getRoadX(zPos) + homeX, road.getRoadY(zPos), zPos);
       group.rotation.y = i % 2 === 0 ? 0 : Math.PI;
       scene.add(group);
-
-      let prop: THREE.Object3D | undefined;
-      if (isVendor) prop = attachVendorProp(rig, i);
+      if (isVendor) attachVendorProp(rig, i);
 
       sidewalkAgents.push({
+        mind: createPedMind(100 + sidewalkAgents.length),
         kind,
         zPos,
         homeX,
@@ -864,9 +868,7 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
         walkSpeed: isVendor ? 0.55 + (i % 3) * 0.15 : 0.85 + (i % 4) * 0.22,
         phase: (i * 1.7) % (Math.PI * 2),
         hit: false,
-        hitAt: 0,
-        fellDir: side,
-        prop
+        ragdoll: new PedestrianRagdoll(rig)
       });
     }
 
@@ -942,12 +944,13 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
       const stripe = new THREE.Mesh(new THREE.BoxGeometry(2.08, 0.2, 2.2), matCarPaint(0x1e3a8a));
       stripe.position.set(0, 0.78, -0.38);
       group.add(stripe);
+      // gyrophare bleu discret : deux optiques qui clignotent en alternance
       const lightBar = new THREE.Group();
-      const redLight = new THREE.Mesh(new THREE.BoxGeometry(0.34, 0.16, 0.2), matLamp(0xdc2626, 2.4));
-      const blueLight = new THREE.Mesh(new THREE.BoxGeometry(0.34, 0.16, 0.2), matLamp(0x2563eb, 2.4));
-      redLight.position.x = -0.22;
-      blueLight.position.x = 0.22;
-      lightBar.add(redLight, blueLight);
+      const beaconL = new THREE.Mesh(new THREE.BoxGeometry(0.34, 0.16, 0.2), matLamp(0x2563eb, 1.6));
+      const beaconR = new THREE.Mesh(beaconL.geometry, beaconL.material);
+      beaconL.position.x = -0.22;
+      beaconR.position.x = 0.22;
+      lightBar.add(beaconL, beaconR);
       lightBar.position.set(0, 1.2, -0.15);
       group.add(lightBar);
       const windowMesh = new THREE.Mesh(
@@ -960,10 +963,25 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
       officer.group.scale.setScalar(0.88);
       officer.group.position.set(2.3, 0, 0.4);
       group.add(officer.group);
+      // gilet haute visibilité + bande réfléchissante
+      const vest = new THREE.Mesh(new THREE.CylinderGeometry(0.2, 0.175, 0.4, 14, 1, true), matPlain(0xd7f531, 0.6, 0, { side: THREE.DoubleSide }));
+      vest.scale.z = 0.68;
+      vest.position.y = 1.19;
+      const vestStripe = new THREE.Mesh(new THREE.CylinderGeometry(0.203, 0.192, 0.045, 14, 1, true), matPlain(0xe5e7eb, 0.25, 0.6));
+      vestStripe.scale.z = 0.69;
+      vestStripe.position.y = 1.12;
+      officer.torso.add(vest, vestStripe);
+      // cônes orange à bande blanche, alignés sur le bord de la voie
       const coneMat = matPlain(0xe0621c, 0.75);
-      [-4.0, -1.8, 1.8, 4.0].forEach((zOffset) => {
-        const cone = new THREE.Mesh(new THREE.ConeGeometry(0.22, 0.58, 8), coneMat);
+      const coneGeo = new THREE.ConeGeometry(0.22, 0.58, 8);
+      const bandGeo = new THREE.CylinderGeometry(0.068, 0.106, 0.1, 8, 1, true);
+      const bandMat = matPlain(0xf4f4f4, 0.5);
+      [-6.2, -4.0, -1.8, 1.8, 4.0, 6.2].forEach((zOffset) => {
+        const cone = new THREE.Mesh(coneGeo, coneMat);
         cone.position.set(3.8, 0.29, zOffset);
+        const band = new THREE.Mesh(bandGeo, bandMat);
+        band.position.y = 0.07;
+        cone.add(band);
         group.add(cone);
       });
       const side = -1;
@@ -972,6 +990,29 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
       scene.add(group);
       return { zPos, group, officer, lastControlAt: -Infinity };
     });
+
+    // --- SIGNALISATION 3D : panneaux en amont (90 m piétons, 110 m contrôles, zones 30/40) + passages cloutés ---
+    // Remplace les bandeaux d'alerte du HUD : la route se lit dans le décor.
+    const signs: SignSpec[] = [];
+    const signBothWays = (z: number, ahead: number, panels: SignSpec['panels']) =>
+      signs.push({ z: z - ahead, dir: 1, panels }, { z: z + ahead, dir: -1, panels });
+    pedestrianCrossings.forEach((c) => signBothWays(c.zPos, 90, ['pedestrian']));
+    // passages peints près des arrêts par malagasyWorld (arrêt + 11,5 m)
+    stopVisuals.forEach((sv) => signBothWays(sv.zPos + 11.5, 90, ['pedestrian']));
+    policeCheckpoints.forEach((cp, i) => signBothWays(cp.zPos, 110, ['danger', i % 2 ? 'halte' : 'police']));
+    stopVisuals.forEach((sv) => {
+      const campus = /ankatso|univ|campus/i.test(sv.name);
+      const market = /analakely|behoririka|andravoahangy|march|tsena|pochard/i.test(sv.name);
+      if (campus || market) signBothWays(sv.zPos, 220, campus ? ['limit30', 'children'] : ['limit40', 'pedestrian']);
+    });
+    const signage = buildRoadSignage(road, {
+      signs: signs.filter((s) => s.z > 5 && s.z < routeLength - 5 && (s.z < tunnelStart - 10 || s.z > tunnelEnd + 10)),
+      crosswalks: pedestrianCrossings.map((c) => c.zPos),
+      holes: potholes,
+      isGolden
+    });
+    scene.add(signage);
+    weather.registerMaterials(signage);
 
     // Foules d'arrêt regroupées par arrêt : masquées en bloc au-delà de 190 m (draw calls)
     const stopCrowds = stopVisuals.map((sv) => {
@@ -1213,51 +1254,78 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
     let uTurnStartLane = -2.6;
     let uTurnTargetLane = 2.6;
 
-    /** Applique le choc piéton/vendeur : ragdoll, sang, amendes. Frôlement léger ignoré. */
+    /** Applique le choc piéton/vendeur : projection biomécanique, sang, amendes. Frôlement léger ignoré. */
     const MIN_IMPACT_SPEED = 2.8;
     const activeRagdolls: PedestrianRagdoll[] = [];
+    // lieu du dernier choc : les passants à moins de 15 m s'arrêtent et regardent
+    const accidentPoint = { x: 0, z: 0 };
+    let accidentAt = -Infinity;
+    const impactOrigin = new THREE.Vector3();
+    const impactDir = new THREE.Vector3();
+
+    const wrapAngle = (a: number) => Math.atan2(Math.sin(a), Math.cos(a));
+    /** Un à-coup par pavé franchi (~7 pavés/m), lissé entre deux pavés : [-1, 1]. */
+    const cobbleNoise = (d: number, seed: number) => {
+      const i = Math.floor(d);
+      const f = d - i;
+      const h = (k: number) => {
+        const s = Math.sin(k * 12.9898 + seed * 78.233) * 43758.5453;
+        return (s - Math.floor(s)) * 2 - 1;
+      };
+      return h(i) + (h(i + 1) - h(i)) * f * f * (3 - 2 * f);
+    };
+
+    /** Piéton à moins de 6 m devant le pare-chocs, dans le cône frontal, taxibe à plus de 3 m/s. */
+    const busThreatens = (obb: Obb2D, vForward: number, px: number, pz: number) => {
+      if (Math.abs(vForward) <= 3) return false;
+      const dx = px - obb.cx;
+      const dz = pz - obb.cz;
+      const ahead = (dx * obb.fwdX + dz * obb.fwdZ) * Math.sign(vForward) - obb.halfLen;
+      const across = Math.abs(dx * obb.rightX + dz * obb.rightZ);
+      return ahead > 0 && ahead < 6 && across < obb.halfWidth + 0.4 + ahead * 0.25;
+    };
 
     const applyPedestrianImpact = (
       nowMs: number,
+      ragdoll: PedestrianRagdoll,
+      obb: Obb2D,
       worldX: number,
       worldZ: number,
       groundY: number,
-      pedLocalX: number,
-      rig: ArticulatedPersonRig,
-      group: THREE.Group,
-      setHitState: (fellDir: number, localX: number, ragdoll: PedestrianRagdoll) => void,
       label: string
     ): boolean => {
       const impactSpeed = Math.abs(phys.vForward);
       if (impactSpeed < MIN_IMPACT_SPEED) return false;
 
-      const dirX =
-        Math.sign(
-          (road.getRoadX(phys.z) + phys.laneOffset) - worldX ||
-          (phys.routeDir === 1 ? 0.3 : -0.3)
-        ) || 1;
-      const dirZ = Math.sign(phys.vForward * phys.routeDir || 1) || 1;
-      const impactDir = new THREE.Vector3(dirX * 0.65, 0.22, dirZ).normalize();
-      const origin = new THREE.Vector3(worldX, groundY, worldZ);
-
-      const ragdoll = new PedestrianRagdoll(
-        rig,
-        group,
-        impactDir,
-        impactSpeed,
-        nowMs
+      // Δx d'impact : décalage latéral du piéton par rapport au centre du pare-chocs
+      const offset = THREE.MathUtils.clamp(
+        ((worldX - obb.cx) * obb.rightX + (worldZ - obb.cz) * obb.rightZ) / obb.halfWidth,
+        -1,
+        1
       );
+      ragdoll.launch({
+        busVx: obb.fwdX * phys.vForward,
+        busVz: obb.fwdZ * phys.vForward,
+        rightX: obb.rightX,
+        rightZ: obb.rightZ,
+        offset
+      });
       activeRagdolls.push(ragdoll);
-      setHitState(dirX >= 0 ? 1 : -1, pedLocalX, ragdoll);
-      group.rotation.y = Math.atan2(impactDir.x, impactDir.z);
+      accidentAt = nowMs;
+      accidentPoint.x = worldX;
+      accidentPoint.z = worldZ;
 
-      spawnBloodSpray(origin, impactDir, Math.min(28, 10 + Math.round(impactSpeed * 1.4)), impactSpeed);
-      spawnBloodPool(origin.x, groundY, origin.z, 0.7 + impactSpeed * 0.06);
+      const s = Math.sign(phys.vForward);
+      impactDir.set(obb.fwdX * s, 0.22, obb.fwdZ * s);
+      impactOrigin.set(worldX, groundY, worldZ);
+      spawnBloodSpray(impactOrigin, impactDir, Math.min(28, 10 + Math.round(impactSpeed * 1.4)), impactSpeed);
+      spawnBloodPool(worldX, groundY, worldZ, 0.7 + impactSpeed * 0.06);
 
-      // Ralentissement minime : encaisse les multi-percussions sans freiner brutaement
-      if (impactSpeed > 7) {
-        phys.vForward *= 0.94;
-      }
+      // Taxibe : perte de quantité de mouvement (~70 kg projetés à ~1,2 v), secousse, choc sourd ∝ v
+      phys.vForward -= (s * impactSpeed * 70 * 1.2) / (2350 + passengersOnBoard * 72);
+      camShakeAmp = Math.max(camShakeAmp, 0.35 + impactSpeed * 0.05);
+      // vitesse 0 passée exprès : variante grave et sourde du choc de lavaka
+      soundEngine.playLavakaImpact(impactSpeed * 0.12, false, 0, 0);
       phys.suspensionHealth = Math.max(
         0,
         phys.suspensionHealth - Math.min(7, 1.5 + impactSpeed * 0.3)
@@ -1270,31 +1338,56 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
           Math.round((label === 'VENDEUR' ? 3200 : 1800) + impactSpeed * 260)
         );
         ariaryEarned = Math.max(0, ariaryEarned - fine);
-        worldEventMessage = `${label} PERCUTÉ à ${Math.round(impactSpeed * 3.6)} km/h — Amende ${fine.toLocaleString('fr-FR')} Ar.`;
+        worldEventMessage = `${label} PERCUTÉ · ${Math.round(impactSpeed * 3.6)} km/h · −${fine.toLocaleString('fr-FR')} Ar`;
         worldEventType = 'pedestrian';
-        worldEventTimer = 7;
+        worldEventTimer = 3.5;
       } else {
         worldEventMessage = `${label} PERCUTÉ !`;
         worldEventType = 'pedestrian';
-        worldEventTimer = 5;
+        worldEventTimer = 3;
       }
       receveurMessage =
         label === 'VENDEUR'
           ? 'MAIZINA! Nandray vendeur ianao! Loza izany!'
           : 'MAIZINA! Loza ve! Nandray olona ianao!';
       receveurMood = 'warn';
-      soundEngine.playLavakaHit();
       return true;
     };
 
     const ragdollWorld = {
-      groundY: (z: number) => road.getRoadY(z),
+      // chaussée (+0,04), bordure (+0,17) puis trottoir pavé (+0,26), comme malagasyWorld / roadOverhaul
+      groundY: (x: number, z: number) => {
+        const lat = Math.abs(x - road.getRoadX(z)) / Math.hypot(road.getRoadSlopeX(z), 1);
+        return road.getRoadY(z) + (lat > 7.2 ? 0.26 : lat > 6.15 ? 0.17 : 0.04);
+      },
       roadX: (z: number) => road.getRoadX(z)
     };
 
-    const detachRagdoll = (ragdoll: PedestrianRagdoll | undefined) => {
-      if (!ragdoll) return;
-      ragdoll.dispose();
+    // --- Pollution dynamique : fumées, poussière, éclaboussures, sachets, brume ---
+    const pollution = new UrbanPollution(scene, ragdollWorld, overhaul.zones, overhaul.smokeSources);
+    const hazeAt = hazeProfile(routeFrame?.sectors, road, routeLength);
+    const sample = newVehicleSample();
+    const exhaustOut = new THREE.Vector3();
+    // lavaka secs (hors 67 Ha, toujours en eau) : ils soulèvent la latérite
+    const dryHoles = potholes
+      .filter((p) => quartierAt(routeFrame?.sectors, p.zPos) !== '67ha')
+      .map((p) => ({ z: p.zPos, off: p.xPos, radius: p.radius }));
+    const overDryHole = (z: number, off: number) => {
+      for (let i = firstFrom(dryHoles, z - 1.5); i < dryHoles.length && dryHoles[i].z < z + 1.5; i++) {
+        if (Math.abs(dryHoles[i].off - off) < dryHoles[i].radius + 0.9) return true;
+      }
+      return false;
+    };
+    // encrassement des échappements par type (0 = pas de moteur)
+    const SOOT: Record<TrafficVehicleType, number> = {
+      mercedes307: 1, pickup: 0.9, sprinter: 0.8, bongo: 0.7, '2cv': 0.55, '4l': 0.45, scooter: 0.3, sarety: 0
+    };
+    let exhaustGear = phys.gear;
+    let shiftPuff = 0;
+    const gradeAt = (z: number, dir: number) => (dir * (road.getRoadY(z + 4) - road.getRoadY(z - 4))) / 8;
+
+    const releaseRagdoll = (ragdoll: PedestrianRagdoll) => {
+      ragdoll.release();
       const idx = activeRagdolls.indexOf(ragdoll);
       if (idx >= 0) activeRagdolls.splice(idx, 1);
     };
@@ -1331,6 +1424,8 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
     let animFrameId = 0;
     // Amplitude de secousse caméra (lavakas, trottoirs, collisions), amortie chaque frame.
     let camShakeAmp = 0;
+    /** trépidation des pavés, 0 → 1 selon la vitesse */
+    let cobbleRumble = 0;
 
     // --- Pédales analogiques « My Summer Car » : progressives au clavier -----
     let throttlePedal = 0;
@@ -1455,81 +1550,54 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
           taxibe.footprint.halfFront,
           taxibe.footprint.halfBack
         );
+        const witnessing = now - accidentAt < 6000;
         for (const crossing of pedestrianCrossings) {
-          const distance = Math.abs(phys.z - crossing.zPos);
-          if (crossing.completed && distance > 105) {
-            crossing.completed = false;
-            crossing.hit = false;
-          }
-          if (
-            !crossing.completed &&
-            !crossing.hit &&
-            crossing.startedAt === null &&
-            distance < 82
-          ) {
-            crossing.startedAt = now;
-            crossing.group.visible = true;
-            worldEventMessage = 'Passants sur le passage : ralentissez.';
-            worldEventType = 'pedestrian';
-            worldEventTimer = 3;
-          }
-          if (crossing.startedAt === null) continue;
-
-          const pedWorldX = road.getRoadX(crossing.zPos);
-          let pedestrianX = 0;
-
           if (crossing.hit) {
-            if (crossing.ragdoll) {
-              crossing.ragdoll.step(dt, ragdollWorld);
-              crossing.ragdoll.applyToRig();
-              crossing.group.visible = true;
-              pedestrianX = crossing.hitPedX ?? 0;
-            }
-            if (now - crossing.hitAt > 28000 && distance > 40) {
-              detachRagdoll(crossing.ragdoll);
-              crossing.ragdoll = undefined;
+            // zéro disparition : le corps reste au sol, recyclé seulement à plus de 250 m derrière le taxibe
+            crossing.ragdoll.step(dt, ragdollWorld);
+            if ((crossing.ragdoll.com.z - phys.z) * phys.routeDir < -250) {
+              releaseRagdoll(crossing.ragdoll);
+              crossing.hit = false;
               crossing.group.visible = false;
               crossing.startedAt = null;
               crossing.completed = true;
-              crossing.hit = false;
               revivePerson(crossing.rig);
-              crossing.group.rotation.set(0, 0, 0);
             }
             continue;
           }
+          const distance = Math.abs(phys.z - crossing.zPos);
+          if (crossing.completed && distance > 105) crossing.completed = false;
+          if (!crossing.completed && crossing.startedAt === null && distance < 82) {
+            crossing.startedAt = now;
+            crossing.group.visible = true;
+          }
+          if (crossing.startedAt === null) continue;
 
           const progress = THREE.MathUtils.clamp((now - crossing.startedAt) / 5200, 0, 1);
-          const startX = crossing.direction * 8;
-          const endX = -crossing.direction * 8;
-          pedestrianX = THREE.MathUtils.lerp(startX, endX, progress);
-          crossing.group.position.set(
-            pedWorldX + pedestrianX,
-            road.getRoadY(crossing.zPos) + 0.04,
-            crossing.zPos
-          );
-          crossing.group.rotation.y = crossing.direction * Math.PI * 0.5;
-          animatePersonWalk(crossing.rig, progress * Math.PI * 8, 0.72);
+          const pedX =
+            road.getRoadX(crossing.zPos) +
+            THREE.MathUtils.lerp(crossing.direction * 8, -crossing.direction * 8, progress);
+          const pedY = road.getRoadY(crossing.zPos) + 0.04;
+          crossing.group.position.set(pedX, pedY, crossing.zPos);
+          crossing.group.rotation.y = -crossing.direction * Math.PI * 0.5;
+          if (busThreatens(pedPlayerObb, phys.vForward, pedX, crossing.zPos)) {
+            // réflexe : pas bloqué (la traversée se met en pause), protection, regard vers le taxibe
+            crossing.startedAt += dt * 1000;
+            animatePersonBrace(
+              crossing.rig,
+              wrapAngle(Math.atan2(pedPlayerObb.cx - pedX, pedPlayerObb.cz - crossing.zPos) - crossing.group.rotation.y)
+            );
+          } else {
+            animatePersonWalk(crossing.rig, progress * 16 * 2.7, 0.7);
+          }
 
-          if (!uTurnActive && Math.abs(phys.vForward) > MIN_IMPACT_SPEED) {
-            if (pointHitsObb2D(pedWorldX + pedestrianX, crossing.zPos, pedPlayerObb, 0.28)) {
-              applyPedestrianImpact(
-                now,
-                pedWorldX + pedestrianX,
-                crossing.zPos,
-                road.getRoadY(crossing.zPos),
-                pedestrianX,
-                crossing.rig,
-                crossing.group,
-                (fellDir: number, localX: number, ragdoll: PedestrianRagdoll) => {
-                  crossing.hit = true;
-                  crossing.hitAt = now;
-                  crossing.fellDir = fellDir;
-                  crossing.hitPedX = localX;
-                  crossing.ragdoll = ragdoll;
-                },
-                'PASSANT'
-              );
-            }
+          if (
+            !uTurnActive &&
+            pointHitsObb2D(pedX, crossing.zPos, pedPlayerObb, 0.28) &&
+            applyPedestrianImpact(now, crossing.ragdoll, pedPlayerObb, pedX, crossing.zPos, pedY, 'PASSANT')
+          ) {
+            crossing.hit = true;
+            continue;
           }
 
           if (progress >= 1) {
@@ -1546,18 +1614,13 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
           const near = distZ < 140;
 
           if (agent.hit) {
-            if (agent.ragdoll) {
-              agent.ragdoll.step(dt, ragdollWorld);
-              agent.ragdoll.applyToRig();
-              agent.group.visible = true;
-            }
-            if (now - agent.hitAt > 30000 && distZ > 50) {
-              detachRagdoll(agent.ragdoll);
-              agent.ragdoll = undefined;
+            agent.ragdoll.step(dt, ragdollWorld);
+            if ((agent.ragdoll.com.z - phys.z) * phys.routeDir < -250) {
+              releaseRagdoll(agent.ragdoll);
               agent.group.visible = false;
               agent.hit = false;
+              agent.mind.dodge = 0;
               revivePerson(agent.rig);
-              agent.group.rotation.set(0, 0, 0);
               agent.zPos =
                 35 +
                 ((agent.zPos * 13 + 97) % Math.max(80, routeLength - 70));
@@ -1582,66 +1645,77 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
           }
           agent.group.visible = true;
 
-          // Marche le long du trottoir, rebondit aux bornes
-          agent.zPos += agent.dirZ * agent.walkSpeed * dt;
-          if (agent.zPos < 28) {
-            agent.zPos = 28;
-            agent.dirZ = 1;
-          } else if (agent.zPos > routeLength - 28) {
-            agent.zPos = routeLength - 28;
-            agent.dirZ = -1;
-          }
-          // Ligne droite sur le trottoir (plus de zigzag) — léger décalage fixe par agent
-          const liveX = agent.homeX;
-          const groundY = road.getRoadY(agent.zPos);
           // No Clip : rester dans la bande trottoir (hors chaussée, hors bâtiments)
-          const roadXHere = road.getRoadX(agent.zPos);
-          const minWalkX = agent.homeX >= 0 ? 6.35 : -9.2;
-          const maxWalkX = agent.homeX >= 0 ? 9.2 : -6.35;
-          const clampedX = THREE.MathUtils.clamp(liveX, minWalkX, maxWalkX);
-          agent.group.position.set(
-            roadXHere + clampedX,
-            groundY,
-            agent.zPos
+          const walkX = THREE.MathUtils.clamp(
+            agent.homeX,
+            agent.homeX >= 0 ? 6.35 : -9.2,
+            agent.homeX >= 0 ? 9.2 : -6.35
           );
-          agent.group.rotation.y = agent.dirZ > 0 ? 0 : Math.PI;
-          agent.phase += dt * (agent.kind === 'vendor' ? 4.2 : 6.0);
-          animatePersonWalk(agent.rig, agent.phase, agent.kind === 'vendor' ? 0.45 : 0.7);
+          const preX = road.getRoadX(agent.zPos) + walkX + agent.mind.dodge;
+          if (witnessing && Math.hypot(preX - accidentPoint.x, agent.zPos - accidentPoint.z) < 15) {
+            // témoin : s'arrête et se tourne vers l'accident
+            agent.group.rotation.y = Math.atan2(accidentPoint.x - preX, accidentPoint.z - agent.zPos);
+            animatePersonIdle(agent.rig, now / 1000 + agent.phase);
+          } else if (busThreatens(pedPlayerObb, phys.vForward, preX, agent.zPos)) {
+            animatePersonBrace(
+              agent.rig,
+              wrapAngle(Math.atan2(pedPlayerObb.cx - preX, pedPlayerObb.cz - agent.zPos) - agent.group.rotation.y)
+            );
+          } else {
+            // Marche le long du trottoir, rebondit aux bornes
+            const before = agent.mind.dodge;
+            const pos = agent.group.position;
+            const step =
+              agent.walkSpeed * dt *
+              thinkPedestrian(agent.mind, pollution.env, pos.x, pos.y, agent.zPos, walkX, agent.dirZ, dt);
+            agent.zPos += agent.dirZ * step;
+            if (agent.zPos < 28) {
+              agent.zPos = 28;
+              agent.dirZ = 1;
+            } else if (agent.zPos > routeLength - 28) {
+              agent.zPos = routeLength - 28;
+              agent.dirZ = -1;
+            }
+            const swerve = step > 0 ? THREE.MathUtils.clamp(Math.atan2(agent.mind.dodge - before, step), -0.5, 0.5) : 0;
+            agent.group.rotation.y = (agent.dirZ > 0 ? 0 : Math.PI) + swerve * agent.dirZ;
+            agent.phase += step * (agent.kind === 'vendor' ? 4 : 2.7);
+            animatePersonWalk(agent.rig, agent.phase, agent.kind === 'vendor' ? 0.45 : 0.7);
+            posePedestrian(agent.mind, agent.rig);
+          }
+          const agentX = road.getRoadX(agent.zPos) + walkX + agent.mind.dodge;
+          const groundY = ragdollWorld.groundY(agentX, agent.zPos);
+          agent.group.position.set(agentX, groundY, agent.zPos);
 
           // Impact si le taxibe monte sur le trottoir (seuil anti-frôlement)
-          if (!uTurnActive && Math.abs(phys.vForward) > MIN_IMPACT_SPEED) {
-            if (pointHitsObb2D(roadXHere + clampedX, agent.zPos, pedPlayerObb, 0.25)) {
-              applyPedestrianImpact(
-                now,
-                roadXHere + clampedX,
-                agent.zPos,
-                groundY,
-                clampedX,
-                agent.rig,
-                agent.group,
-                (fellDir: number, localX: number, ragdoll: PedestrianRagdoll) => {
-                  agent.hit = true;
-                  agent.hitAt = now;
-                  agent.fellDir = fellDir;
-                  agent.hitPedX = localX;
-                  agent.ragdoll = ragdoll;
-                },
-                agent.kind === 'vendor' ? 'VENDEUR' : 'PASSANT'
-              );
-            }
+          if (
+            !uTurnActive &&
+            pointHitsObb2D(agentX, agent.zPos, pedPlayerObb, 0.25) &&
+            applyPedestrianImpact(
+              now,
+              agent.ragdoll,
+              pedPlayerObb,
+              agentX,
+              agent.zPos,
+              groundY,
+              agent.kind === 'vendor' ? 'VENDEUR' : 'PASSANT'
+            )
+          ) {
+            agent.hit = true;
           }
         }
 
         policeCheckpoints.forEach((checkpoint) => {
+          // gyrophare bleu : les deux optiques alternent
           const lightBar = checkpoint.group.children[3];
-          if (lightBar) lightBar.visible = Math.sin(now * 0.012) > -0.2;
+          const blink = Math.sin(now * 0.012) > 0;
+          lightBar.children[0].visible = blink;
+          lightBar.children[1].visible = !blink;
           const dz = Math.abs(phys.z - checkpoint.zPos);
           checkpoint.group.visible = dz < 420;
           if (dz < PERSON_ANIM_RADIUS) {
-            // l'agent suit le taxibe du regard, et lève la main pendant un contrôle
+            // l'agent suit le taxibe du regard et lève la main : « ralentissez »
             const look = THREE.MathUtils.clamp((phys.z - checkpoint.zPos) * 0.03, -1, 1);
-            if (activePoliceCheckpoint === checkpoint) animatePersonHail(checkpoint.officer, now / 1000, look);
-            else animatePersonIdle(checkpoint.officer, now / 1000, look);
+            animatePersonHail(checkpoint.officer, now / 1000, look);
           }
         });
 
@@ -1653,18 +1727,14 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
           if (activePoliceCheckpoint) {
             activePoliceCheckpoint.lastControlAt = now;
             policeHoldTimer = 0;
-            worldEventMessage = 'Contrôle de police : garez-vous, ne repartez pas.';
-            worldEventType = 'police';
-            worldEventTimer = 8;
+            receveurMessage = 'Polisy ! Contrôle d’alcoolémie : arrête-toi sur le bas-côté.';
+            receveurMood = 'warn';
           }
         }
         if (activePoliceCheckpoint) {
           // Le contrôle de police coupe les gaz et force le frein.
           throttlePedal = 0;
           brakePedal = Math.max(brakePedal, Math.abs(phys.vForward) > 0.7 ? 0.9 : 0);
-          worldEventMessage = 'Contrôle de police : immobilisez le taxibe.';
-          worldEventType = 'police';
-          worldEventTimer = 1.1;
           if (Math.abs(phys.vForward) <= 0.7) {
             phys.vForward = 0;
             phys.vLateral = 0;
@@ -1674,15 +1744,10 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
               ariaryEarned = Math.max(0, ariaryEarned - fine);
               intoxication = Math.min(intoxication, 10);
               stress = Math.min(100, stress + 14);
-              worldEventMessage = `Contrôle terminé : vous êtes sobre. Amende ${fine.toLocaleString('fr-FR')} Ar.`;
-              worldEventType = 'police';
-              worldEventTimer = 6;
+              receveurMessage = `Contrôle terminé, amende ${fine.toLocaleString('fr-FR')} Ar. Mandeha !`;
+              receveurMood = 'go';
               activePoliceCheckpoint = null;
               policeHoldTimer = 0;
-            } else {
-              worldEventMessage = `Contrôle d’alcoolémie en cours… ${Math.ceil(4.5 - policeHoldTimer)} s`;
-              worldEventType = 'police';
-              worldEventTimer = 1;
             }
           }
         }
@@ -2019,24 +2084,9 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
         taxibe.root.rotation.y = totalYaw + drunkYaw;
         taxibe.root.rotation.x = activeRoadPitch;
 
-        // Interaction véhicule ↔ ragdolls actifs (rouler par-dessus / friction)
-        if (activeRagdolls.length > 0) {
-          const vehWorldX = rX + phys.laneOffset + drunkLateral;
-          const vehWorldZ = phys.z;
-          const yawWorld = totalYaw + drunkYaw;
-          const vehVx = Math.sin(yawWorld) * phys.vForward;
-          const vehVz = Math.cos(yawWorld) * phys.vForward;
-          for (const rd of activeRagdolls) {
-            rd.applyVehicleForce(
-              vehWorldX,
-              vehWorldZ,
-              vehVx,
-              vehVz,
-              1.2,
-              3.2,
-              dt
-            );
-          }
+        // Le taxibe qui continue pousse les corps restés devant lui
+        for (const rd of activeRagdolls) {
+          rd.push(pedPlayerObb, pedPlayerObb.fwdX * phys.vForward, pedPlayerObb.fwdZ * phys.vForward);
         }
 
         // Sprung chassis pitch, roll, heave
@@ -2045,8 +2095,19 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
         taxibe.chassis.rotation.z =
           phys.chassisRoll + Math.sin(now * 0.0012) * (intoxication / 100) * 0.055;
 
+        // Pavés : la caisse trépide à chaque pavé, plus fort avec la vitesse, rien à l'arrêt
+        const cobbleTarget = phys.surfaceType === 'cobble' ? Math.min(1, Math.abs(phys.vForward) / 11) : 0;
+        cobbleRumble += (cobbleTarget - cobbleRumble) * (1 - Math.exp(-8 * dt));
+        const cobbleD = phys.z * 7;
+        if (cobbleRumble > 0.01) {
+          taxibe.chassis.position.y += cobbleNoise(cobbleD, 1) * cobbleRumble * 0.011;
+          taxibe.chassis.rotation.z += cobbleNoise(cobbleD, 2) * cobbleRumble * 0.005;
+          taxibe.chassis.rotation.x += cobbleNoise(cobbleD, 3) * cobbleRumble * 0.003;
+        }
+
         // Rotate 3D Steering Wheel inside cockpit
-        taxibe.steeringWheel.rotation.z = -(phys.steerAngle + phys.steerKick) * 3.8;
+        taxibe.steeringWheel.rotation.z =
+          -(phys.steerAngle + phys.steerKick) * 3.8 + cobbleNoise(cobbleD, 4) * cobbleRumble * 0.025;
 
         // Aiguilles du combiné & compteur kilométrique réel
         const needleAngle = (fraction: number) =>
@@ -2340,21 +2401,41 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
           taxibe.wheelMeshes[w].position.y = phys.wheelTravel[w];
         }
 
-        // Update particles
+        // Échappement, poussière et sillage du taxibe du joueur
         exhaustWorldPos.copy(taxibe.exhaustLocalPos);
         taxibe.chassis.localToWorld(exhaustWorldPos);
-        particles.update(
-          dt,
-          exhaustWorldPos,
-          isThrottle || phys.rpm > 2000,
-          Math.abs(phys.vForward),
-          phys.surfaceType === 'laterite' || phys.isDrifting,
-          taxibe.root.position,
-          line.hasJacarandas
-        );
+        if (phys.gear !== exhaustGear) shiftPuff = 0.45;
+        exhaustGear = phys.gear;
+        shiftPuff = Math.max(0, shiftPuff - dt);
+        const running = phys.drivetrain.engineState === 'running';
+        sample.id = 0;
+        sample.x = taxibe.root.position.x;
+        sample.y = taxibe.root.position.y;
+        sample.z = phys.z;
+        sample.yaw = totalYaw;
+        sample.speed = Math.abs(phys.vForward);
+        sample.load = !isThrottle
+          ? 0.06
+          : THREE.MathUtils.clamp(
+              0.3 + Math.max(0, phys.longAccel) * 0.2 + Math.max(0, gradeAt(phys.z, phys.routeDir)) * 7 + (shiftPuff > 0 ? 0.7 : 0),
+              0,
+              1
+            );
+        sample.soot = running ? 0.85 : 0;
+        sample.mass = 2600;
+        sample.halfLen = taxibe.wheelBase * 0.5 + 1;
+        sample.halfWidth = taxibe.trackWidth * 0.5 + 0.1;
+        sample.ex = exhaustWorldPos.x;
+        sample.ey = exhaustWorldPos.y;
+        sample.ez = exhaustWorldPos.z;
+        sample.dusty =
+          weather.state.wetness < 0.3 &&
+          (phys.surfaceType === 'laterite' || phys.wheelHoleH[2] < -0.03 || phys.wheelHoleH[3] < -0.03);
+        pollution.vehicle(sample, dt);
+        particles.update(dt, taxibe.root.position, line.hasJacarandas);
 
         clouds.position.x = Math.sin(now * 0.00008) * 18;
-        overhaul.update(dt, phys.z);
+        overhaul.update(dt, phys.z, now - accidentAt < 6000 ? accidentPoint : null, pollution.env);
         worldUpdate(phys.z);
         cityUpdate?.(phys.z);
 
@@ -2679,6 +2760,35 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
             rig.legs[k].rotation.x = Math.sin(car.wheelPhase * 2.2 + (k % 2) * Math.PI + (k >> 1) * 1.6) * 0.42 * Math.min(1, car.currentSpeed);
           }
 
+          // Fumée, poussière, éclaboussures et sachets soulevés au passage
+          if (distNow < 120) {
+            const grade = gradeAt(car.zPos, car.dir);
+            sample.id = i + 1;
+            sample.x = rig.root.position.x;
+            sample.y = rig.root.position.y;
+            sample.z = car.zPos;
+            sample.yaw = rig.root.rotation.y;
+            sample.speed = car.currentSpeed;
+            // bouffée noire aux « passages de rapport » : tous les 4,5 m/s en accélération
+            sample.load =
+              car.accel > 0.5 && car.currentSpeed % 4.5 < 0.45
+                ? 1
+                : THREE.MathUtils.clamp(0.07 + Math.max(0, car.accel) * 0.4 + Math.max(0, grade) * 7, 0, 1);
+            sample.soot = distNow < 80 ? SOOT[rig.type] : 0;
+            sample.mass = car.mass;
+            sample.halfLen = (car.frontExtent + car.backExtent) * 0.5;
+            sample.halfWidth = car.halfWidth;
+            if (sample.soot > 0) {
+              rig.body.localToWorld(exhaustOut.set(car.halfWidth * 0.55, 0.34, -car.backExtent));
+              sample.ex = exhaustOut.x;
+              sample.ey = exhaustOut.y;
+              sample.ez = exhaustOut.z;
+            }
+            sample.dusty =
+              weather.state.wetness < 0.3 && (Math.abs(car.laneX) > 5.45 || overDryHole(car.zPos, car.laneX));
+            pollution.vehicle(sample, dt);
+          }
+
           // Feux stop (freinage progressif ou arrêt en file) et clignotants
           const braking = car.accel < -0.6 || (car.currentSpeed < 0.25 && gap < 14);
           rig.brakeMat.emissiveIntensity = braking ? 2.6 : isGolden ? 0.9 : 0.1;
@@ -2789,9 +2899,9 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
                     ariaryEarned = Math.max(0, ariaryEarned - repairCost);
                     phys.vForward *= impactKmh > 25 ? 0.35 : 0.68;
                     stress = Math.min(100, stress + 18);
-                    worldEventMessage = `ACCIDENT — choc à ${Math.round(impactKmh)} km/h. Dégâts au taxibe, réparation : ${repairCost.toLocaleString('fr-FR')} Ar.`;
+                    worldEventMessage = `ACCIDENT · ${Math.round(impactKmh)} km/h · −${repairCost.toLocaleString('fr-FR')} Ar`;
                     worldEventType = 'accident';
-                    worldEventTimer = 6;
+                    worldEventTimer = 3.5;
                     receveurMessage = 'Loza e! Accident ! Ralentis et garde tes distances !';
                   }
                   receveurMood = 'warn';
@@ -3136,6 +3246,15 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
           camera.rotation.z += Math.sin(hT * 2.4 + 0.5) * phys.shake * 0.006;
         }
 
+        // --- TRÉPIDATION DES PAVÉS (la tête du chauffeur encaisse plus que la vue extérieure) ---
+        if (cobbleRumble > 0.01) {
+          const k = cobbleRumble * (mode === 'cockpit' ? 1 : 0.45);
+          camera.position.y += cobbleNoise(cobbleD, 5) * k * 0.014;
+          camera.position.x += cobbleNoise(cobbleD, 6) * k * 0.006;
+          camera.rotation.z += cobbleNoise(cobbleD, 7) * k * 0.004;
+          camera.rotation.x += cobbleNoise(cobbleD, 8) * k * 0.003;
+        }
+
         // --- SECOUSSE CAMÉRA (choc lavaka / trottoir / collision) ---
         if (camShakeAmp > 0.001) {
           const sT = now * 0.055;
@@ -3147,6 +3266,9 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
         } else {
           camShakeAmp = 0;
         }
+
+        pollution.update(dt, phys.z, phys.routeDir, weather.state.wind, renderer.domElement.height * 0.5);
+        weather.setLocalHaze(hazeAt(phys.z), dt);
 
         // --- MÉTÉO (pluie 3D, ciel couvert, éclairs, ambiance sonore, gouttes pare-brise) ---
         weather.setNearFade(mode === 'cockpit' ? 1.05 : 2.5);
@@ -3302,7 +3424,7 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
         });
       }
       goreDebris.length = 0;
-      for (const rd of activeRagdolls) rd.dispose();
+      for (const rd of activeRagdolls) rd.release();
       activeRagdolls.length = 0;
       for (const p of bloodPools) {
         scene.remove(p.mesh);
@@ -3312,6 +3434,7 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
       bloodPoolGeo.dispose();
       bloodPoolMat.dispose();
       bloodDropGeo.dispose();
+      pollution.dispose();
       weather.dispose();
       weatherSystemRef.current = null;
       taxibe.windshieldRain.dispose();

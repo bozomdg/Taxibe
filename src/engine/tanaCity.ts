@@ -1,22 +1,28 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import type { TaxibeLine } from '../data/madagascarData';
-import { type RouteFrame, TANA_LANDMARKS } from './tanaGeo';
+import { quartierAt, type RouteFrame, TANA_LANDMARKS } from './tanaGeo';
 import {
   createRovaPalace,
   createMahamasinaStadium
 } from './malagasyWorld';
 import { makeTerrainSampler } from './roadOverhaul';
 import {
+  apartmentArchetype,
+  type Archetype,
   AWNING_TINTS,
   BRICK_TINTS,
   buildRetainingWallsAndStairs,
-  COMMERCIAL_COUNT,
+  campusArchetype,
+  campusPavilionArchetype,
   commercialArchetype,
   type CulledChunks,
   instantiateArchetypes,
   type Placement,
+  POPULAR_WALL_TINTS,
+  popularArchetype,
   STUCCO_TINTS,
+  TOLE_TINTS,
   TRANO_COUNT,
   tranoGasyArchetype
 } from './malagasyArchitecture';
@@ -29,7 +35,8 @@ import { matAwning, matBrick, matGlass, matRoofTile, matStone, matStucco, matVer
  * - Tunnel d'Ambohijatovo en pierre taillée
  * - Maisons traditionnelles en briques rouges à varangues en bois étagées sur collines
  * - Murs de soutènement en granit & escaliers publics des Hautes Terres
- * - Immeubles collectifs des 67 Ha, échoppes/gargotes, rues transversales & Rova
+ * - Ligne 119 : bâti par quartier (quartierAt), d'après des photos Wikimedia Commons —
+ *   tôle et murs peints aux 67 Ha, immeubles à Ampefiloha, brique du campus d'Ankatso
  */
 
 interface LandmarkPlacement {
@@ -496,10 +503,15 @@ function buildTanaUrbanFabric(
   // 1. Murs de soutènement en granit le long des rampes et collines
   const wallTransforms: { x: number; y: number; z: number; yaw: number; h: number }[] = [];
   const stairTransforms: { x: number; y: number; z: number; yaw: number; side: number }[] = [];
-  const tranoPlacements: Placement[][] = Array.from({ length: TRANO_COUNT }, () => []);
-  const shopPlacements: Placement[][] = Array.from({ length: COMMERCIAL_COUNT }, () => []);
+  const builtPlacements = new Map<Archetype, Placement[]>();
+  const build = (arch: Archetype, placement: Placement) => {
+    const list = builtPlacements.get(arch) ?? [];
+    list.push(placement);
+    builtPlacements.set(arch, list);
+  };
   const crowdSpots: { x: number; y: number; z: number; yaw: number }[] = [];
 
+  const pavilionZ = frame.totalLength - 150;
   for (let z = 30; z < frame.totalLength - 30; z += 14) {
     if (nearStop(z)) continue;
     if (
@@ -529,12 +541,14 @@ function buildTanaUrbanFabric(
       }
 
       // Murs de soutènement en pierre de Tana (bordure immédiate x = ±10.2m)
-      // Ligne 119 désormais orientée 67 Ha → Ankatso : les 67 Ha sont au début
-      // (`z < blocksFrom`), la colline et le campus à la fin (`z > lakeEnd`).
+      // Ligne 119 : murs par tronçons sur les seuls quartiers de colline ; ailleurs la rue
+      // reste ouverte sur les façades (comme sur les photos d'Ampefiloha et d'Ambohijatovo).
+      const q119 = quartierAt(S, z);
       const isHillSlope =
         line.id === 'ligne-194' ||
         (line.id === 'ligne-119'
-          ? (z > S.blocksFrom && z < S.lakeStart) || z > S.lakeEnd
+          ? (q119 === 'ambohijatovo' || q119 === 'colline' || q119 === 'ambanidia') &&
+            Math.floor(z / 84) % 3 === (side > 0 ? 0 : 1)
           : (z > S.avenueEnd && z < S.lakeStart) || z > S.blocksFrom);
       if (isHillSlope) {
         const wallH = line.id === 'ligne-194' ? 4.2 + ((z * 7) % 3) : 2.6;
@@ -563,13 +577,34 @@ function buildTanaUrbanFabric(
       const inAnalakelyArcades = line.id === 'ligne-119' && z < S.avenueEnd;
       if (!inAnalakelyArcades) {
         const tiers = line.id === 'ligne-194' ? 3 : 2;
-        const is67Ha = line.id === 'ligne-119' && z < S.blocksFrom;
         let lateral = 12.6;
         for (let tier = 0; tier < tiers; tier++) {
           const zz = z + (tier % 2) * 5.5;
+          const q = quartierAt(S, zz);
+          // Ankatso : un seul rang de bâtiments, le reste est laissé aux arbres,
+          // avec une trouée devant le pavillon
+          if (q === 'ankatso' && (tier > 0 || (side > 0 && Math.abs(zz - pavilionZ) < 20))) break;
           const pick = Math.floor(zz / 14) * 7 + tier * 3 + (side > 0 ? 1 : 0);
-          const commercial = tier === 0 && (is67Ha || nearBusyStop(zz));
-          const arch = commercial ? commercialArchetype(pick) : tranoGasyArchetype(pick);
+          const n = Math.abs(pick);
+          let arch: Archetype;
+          let tints: Record<string, number>;
+          let shop = false;
+          if (q === '67ha' && !(tier === 0 && n % 5 === 0)) {
+            arch = popularArchetype(n);
+            tints = { stucco: POPULAR_WALL_TINTS[n % POPULAR_WALL_TINTS.length], tole: TOLE_TINTS[n % TOLE_TINTS.length] };
+          } else if (q === 'ampefiloha' && n % 3 !== 0) {
+            arch = apartmentArchetype(n);
+            tints = { stucco: [0xffffff, 0xece8de, 0xdde2e6][n % 3], brick: BRICK_TINTS[n % BRICK_TINTS.length] };
+          } else if (q === 'ankatso') {
+            arch = campusArchetype();
+            tints = { brick: BRICK_TINTS[n % BRICK_TINTS.length] };
+          } else {
+            shop = tier === 0 && (q === '67ha' || q === 'ampefiloha' || q === 'ambohijatovo' || nearBusyStop(zz));
+            arch = shop ? commercialArchetype(pick) : tranoGasyArchetype(pick);
+            // Ambohijatovo : façades coloniales rose et crème
+            const stucco = q === 'ambohijatovo' ? [0xe0a39c, 0xf3e6cc, 0xedc7bd][n % 3] : STUCCO_TINTS[n % STUCCO_TINTS.length];
+            tints = shop ? { stucco, awning: AWNING_TINTS[n % AWNING_TINTS.length] } : { brick: BRICK_TINTS[n % BRICK_TINTS.length] };
+          }
           const off = lateral + arch.halfDepth + (((zz + tier * 19) % 5) / 5) * 1.6;
           lateral = off + arch.halfDepth + 3.5;
           const elevBoost = line.id === 'ligne-194' ? tier * 4.8 + ((zz * 3 + tier) % 3) * 0.7 : tier * 2.2;
@@ -579,23 +614,25 @@ function buildTanaUrbanFabric(
             y: p.y + elevBoost * 0.15 - 0.3,
             z: p.z,
             yaw: yaw + (side > 0 ? -Math.PI / 2 : Math.PI / 2),
-            tints: commercial
-              ? { stucco: STUCCO_TINTS[pick % STUCCO_TINTS.length], awning: AWNING_TINTS[pick % AWNING_TINTS.length] }
-              : { brick: BRICK_TINTS[pick % BRICK_TINTS.length] }
+            tints
           };
-          if (commercial) {
-            shopPlacements[pick % COMMERCIAL_COUNT].push(placement);
+          build(arch, placement);
+          if (shop) {
             // badauds devant les échoppes
-            for (let k = 0; k < 2 + (pick % 3); k++) {
+            for (let k = 0; k < 2 + (n % 3); k++) {
               const c = terrain(zz - 3 + k * 2.4, side * (11.9 + (k % 2) * 0.5));
               crowdSpots.push({ x: c.x, y: c.y, z: c.z, yaw: placement.yaw + (k % 2 ? 0.6 : -0.9) });
             }
-          } else {
-            tranoPlacements[pick % TRANO_COUNT].push(placement);
           }
         }
       }
     }
+  }
+
+  // Pavillon au toit en zigzag à l'entrée du campus d'Ankatso
+  if (line.id === 'ligne-119') {
+    const p = terrain(pavilionZ, 22);
+    build(campusPavilionArchetype(), { x: p.x, y: p.y - 0.3, z: p.z, yaw: Math.atan2(road.getRoadSlopeX(pavilionZ), 1) - Math.PI / 2 });
   }
 
   const dummy = new THREE.Object3D();
@@ -607,10 +644,7 @@ function buildTanaUrbanFabric(
 
   // Trano Gasy et immeubles commerçants, instanciés par tronçons de route
   culled.push(
-    instantiateArchetypes(group, [
-      ...tranoPlacements.map((placements, i) => ({ arch: tranoGasyArchetype(i), placements })),
-      ...shopPlacements.map((placements, i) => ({ arch: commercialArchetype(i), placements }))
-    ])
+    instantiateArchetypes(group, [...builtPlacements].map(([arch, placements]) => ({ arch, placements })))
   );
 
   // Foule d'arrière-plan devant les boutiques (silhouettes instanciées)
@@ -634,9 +668,11 @@ function buildTanaUrbanFabric(
   // 2. Échoppes & gargotes colorées au bord des trottoirs (vie de rue de Tana)
   const stallSpots: { x: number; y: number; z: number; yaw: number }[] = [];
   for (let z = 75; z < frame.totalLength - 60; z += 42) {
-    if (nearStop(z)) continue;
+    if (nearStop(z) || quartierAt(S, z) === 'ankatso') continue;
     if (line.id === 'ligne-119' && z > S.tunnelStart - 15 && z < S.tunnelEnd + 15) continue;
     const side = Math.floor(z / 42) % 2 === 0 ? 1 : -1;
+    // berge du lac dégagée
+    if (line.hasLakeAnosy && side === S.lakeSide && z > S.lakeStart && z < S.lakeEnd) continue;
     stallSpots.push({
       x: road.getRoadX(z) + side * 8.9,
       y: road.getRoadY(z) + 0.05,
@@ -807,9 +843,9 @@ export function buildTanaCity(
   }
 
   // ---------- 4. Jacarandas instanciés ----------
-  const treeSpots: { x: number; y: number; z: number; s: number }[] = [];
-  const pushTree = (x: number, y: number, z: number, s = 1) => {
-    if (treeSpots.length < 185) treeSpots.push({ x, y, z, s });
+  const treeSpots: { x: number; y: number; z: number; s: number; color?: number }[] = [];
+  const pushTree = (x: number, y: number, z: number, s = 1, color?: number) => {
+    if (treeSpots.length < 390) treeSpots.push({ x, y, z, s, color });
   };
   const nearStop = (z: number) =>
     Object.values(frame.stopZ).some((sz) => Math.abs(sz - z) < 20);
@@ -826,6 +862,13 @@ export function buildTanaCity(
       if (nearStop(z)) continue;
       pushTree(road.getRoadX(z) - 8.6, road.getRoadY(z) + 0.05, z + 12, 0.95);
     }
+    // Route du campus bordée d'arbres des deux côtés (verts, jaunis et jacarandas)
+    for (let z = frame.totalLength - 800; z < frame.totalLength - 20; z += 17) {
+      const i = Math.floor(z / 17);
+      // rien devant le pavillon
+      if (nearStop(z) || (i % 2 && Math.abs(z - (frame.totalLength - 150)) < 22)) continue;
+      pushTree(road.getRoadX(z) + (i % 2 ? 11.8 : -11.8), road.getRoadY(z), z, 0.9 + (i % 3) * 0.18, [0x4f7a3a, 0xb59a34, 0x8b5cf6, 0x3f6b34][i % 4]);
+    }
   } else if (line.id === 'ligne-194') {
     for (let z = S.campusFrom; z < frame.totalLength - 60; z += 48) {
       if (nearStop(z)) continue;
@@ -835,6 +878,12 @@ export function buildTanaCity(
 
   // ---------- 5. LAC ANOSY EN FORME DE CŒUR ----------
   if (line.hasLakeAnosy) {
+    // jacarandas de la berge, le long de la route
+    if (line.id === 'ligne-119') {
+      for (let z = S.lakeStart + 8; z < S.lakeEnd; z += 17) {
+        if (!nearStop(z)) pushTree(road.getRoadX(z) + S.lakeSide * 11.8, road.getRoadY(z) - 0.4, z, 0.95);
+      }
+    }
     const L = place('lacAnosy', 175);
     const waterY = road.getRoadY(L.z) - 0.5;
     const lakeRot = L.yaw;
@@ -853,9 +902,9 @@ export function buildTanaCity(
     const water = new THREE.Mesh(
       waterGeo,
       new THREE.MeshStandardMaterial({
-        color: 0x1e5288,
+        color: 0x3f5f48,
         roughness: 0.15,
-        metalness: 0.62
+        metalness: 0.55
       })
     );
     const lakeW = 205;
@@ -869,7 +918,7 @@ export function buildTanaCity(
     quayGeo.rotateX(-Math.PI / 2);
     const quay = new THREE.Mesh(
       quayGeo,
-      new THREE.MeshStandardMaterial({ color: 0x78716c, roughness: 0.9 })
+      new THREE.MeshStandardMaterial({ color: 0x75823f, roughness: 0.95 })
     );
     quay.scale.set(lakeW * 1.07, 1, lakeD * 1.07);
     quay.rotation.y = lakeRot;
@@ -934,7 +983,7 @@ export function buildTanaCity(
       dummy.updateMatrix();
       trunkMesh.setMatrixAt(i, dummy.matrix);
       crownMesh.setMatrixAt(i, dummy.matrix);
-      crownMesh.setColorAt(i, color.setHex(VIOLET_SHADES[i % VIOLET_SHADES.length]));
+      crownMesh.setColorAt(i, color.setHex(spot.color ?? VIOLET_SHADES[i % VIOLET_SHADES.length]));
     });
     trunkMesh.instanceMatrix.needsUpdate = true;
     crownMesh.instanceMatrix.needsUpdate = true;

@@ -76,6 +76,23 @@ const matLouver = () =>
     }
   }, { roughness: 0.8 });
 
+/** Tôle ondulée rouillée (teinte par instance). */
+const matTole = () =>
+  canvasMaterial('tole', 128, 128, (c, rand) => {
+    for (let x = 0; x < 128; x += 16) {
+      const g = c.createLinearGradient(x, 0, x + 16, 0);
+      g.addColorStop(0, '#9a9c9c');
+      g.addColorStop(0.5, '#e4e5e2');
+      g.addColorStop(1, '#8e9090');
+      c.fillStyle = g;
+      c.fillRect(x, 0, 16, 128);
+    }
+    for (let i = 0; i < 90; i++) {
+      c.fillStyle = `rgba(150,72,34,${0.12 + rand() * 0.35})`;
+      c.fillRect(rand() * 128, rand() * 128, 2 + rand() * 7, 3 + rand() * 22);
+    }
+  }, { roughness: 0.55, metalness: 0.35 });
+
 /** Matériau associé à chaque slot de géométrie. */
 export function slotMaterial(slot: string): THREE.Material {
   if (slot.startsWith('sign:')) return matShopSign(Number(slot.slice(5)));
@@ -108,12 +125,14 @@ export function slotMaterial(slot: string): THREE.Material {
       return matAwning();
     case 'concrete':
       return matConcrete();
+    case 'tole':
+      return matTole();
     default:
       return matVertexColor();
   }
 }
 
-const SHADOW_SLOTS = new Set(['brick', 'stone', 'roof', 'stucco', 'wood', 'concrete']);
+const SHADOW_SLOTS = new Set(['brick', 'stone', 'roof', 'stucco', 'wood', 'concrete', 'tole']);
 
 // ---------------------------------------------------------------------------
 // Primitives géométriques
@@ -492,6 +511,320 @@ export function commercialArchetype(idx: number): Archetype {
   const arch: Archetype = { key, slots: pb.build(), halfDepth: d / 2, halfWidth: w / 2 };
   archCache.set(key, arch);
   return arch;
+}
+
+// ---------------------------------------------------------------------------
+// BÂTI PAR QUARTIER DE LA LIGNE 119 (d'après photos Wikimedia Commons)
+// ---------------------------------------------------------------------------
+function cachedArchetype(key: string, w: number, d: number, build: (pb: PartBuilder) => void): Archetype {
+  let arch = archCache.get(key);
+  if (!arch) {
+    const pb = new PartBuilder();
+    build(pb);
+    arch = { key, slots: pb.build(), halfDepth: d / 2, halfWidth: w / 2 };
+    archCache.set(key, arch);
+  }
+  return arch;
+}
+
+const glassPane = (pb: PartBuilder, x: number, y: number, z: number, w: number, h: number, lit = false) =>
+  pb.add(lit ? 'glassLit' : 'glass', unitPlane(), [x, y, z], [0, 0, 0], [w, h, 1]);
+
+export const POPULAR_COUNT = 3;
+export const POPULAR_WALL_TINTS = [0x8fc4bd, 0xe6a8a2, 0xe8c27c, 0xa6bddb, 0xe3ddcd, 0xb2cba2];
+export const TOLE_TINTS = [0xd0d3d6, 0xb4694a, 0x8faa9a, 0x9a554b, 0xc9bfae];
+
+/** Maison basse des 67 Ha : murs peints, toit en tôle, volets, échoppe, palissade en tôle. */
+export function popularArchetype(idx: number): Archetype {
+  const v = ((idx % POPULAR_COUNT) + POPULAR_COUNT) % POPULAR_COUNT;
+  const w = [6.4, 5.2, 7.4][v];
+  const d = 5.4;
+  const H = [2.8, 5.1, 3.0][v];
+  return cachedArchetype(`popular:${v}`, w, d, (pb) => {
+    const zf = d / 2;
+    box(pb, 'stucco', w, H, d, 0, H / 2, 0, 0, 2.5);
+    box(pb, 'concrete', w + 0.06, 0.45, d + 0.06, 0, 0.22, 0, 0, 2.5);
+    const pitch = 0.38;
+    const rise = Math.tan(pitch) * zf;
+    const half = zf + 0.35;
+    for (const s of [-1, 1]) {
+      pb.add('tole', unitBox(), [0, H + rise - (Math.tan(pitch) * half) / 2 + 0.03, (s * half) / 2], [s * pitch, 0, 0], [w + 0.5, 0.05, half / Math.cos(pitch)], { uvTile: 1 });
+      const tri = [V((s * w) / 2, H, -zf), V((s * w) / 2, H, zf), V((s * w) / 2, H + rise, 0)];
+      pb.addMatrix('stucco', worldUV(polyGeo(s > 0 ? tri.reverse() : tri, 2.5), 2.5), new THREE.Matrix4());
+    }
+    const paint = [0x2f5d8a, 0x7a3b25, 0x2e6b52][v];
+    const shutteredWindow = (x: number, y: number) => {
+      glassPane(pb, x, y, zf + 0.012, 0.8, 0.95);
+      for (const s of [-1, 1]) box(pb, 'props', 0.4, 1.02, 0.05, x + s * 0.63, y, zf + 0.04, 0, undefined, paint);
+      box(pb, 'wood', 0.95, 0.07, 0.12, x, y - 0.52, zf + 0.05, 0, 1);
+    };
+    if (v === 2) {
+      // échoppe : comptoir sombre, auvent de tôle, enseigne peinte
+      box(pb, 'props', 3.0, 1.9, 0.05, -1.5, 1.25, zf + 0.01, 0, undefined, 0x1a1512);
+      box(pb, 'wood', 3.2, 0.12, 0.5, -1.5, 0.95, zf + 0.22, 0, 1);
+      pb.add('tole', unitBox(), [-1.5, 2.45, zf + 0.55], [0.22, 0, 0], [3.5, 0.04, 1.2], { uvTile: 1 });
+      pb.add('sign:1', unitPlane(), [-1.5, 2.85, zf + 0.04], [0, 0, 0], [3.0, 0.5, 1]);
+      box(pb, 'props', 0.9, 2.0, 0.06, 1.2, 1.0, zf + 0.03, 0, undefined, paint);
+      shutteredWindow(2.75, 1.55);
+    } else {
+      box(pb, 'props', 0.9, 2.0, 0.06, -w / 4, 1.0, zf + 0.03, 0, undefined, paint);
+      shutteredWindow(w / 5, 1.5);
+      if (v === 1) {
+        for (const x of [-1.25, 1.25]) shutteredWindow(x, 3.85);
+        box(pb, 'wood', w, 0.1, 0.7, 0, 2.75, zf + 0.35, 0, 1);
+        box(pb, 'wood', w, 0.07, 0.07, 0, 3.5, zf + 0.68, 0, 1);
+        for (let x = -w / 2 + 0.1; x < w / 2; x += 0.42) box(pb, 'wood', 0.05, 0.75, 0.05, x, 3.12, zf + 0.68, 0, 1);
+      }
+    }
+    box(pb, 'tole', 1.7, 1.9, 0.06, w / 2 + 0.85, 0.95, zf - 0.1, 0, 1);
+  });
+}
+
+export const APARTMENT_COUNT = 2;
+
+/** Immeuble d'Ampefiloha : étages en bandeaux, vitrines en pied, citerne sur toit plat. */
+export function apartmentArchetype(idx: number): Archetype {
+  const v = ((idx % APARTMENT_COUNT) + APARTMENT_COUNT) % APARTMENT_COUNT;
+  const w = 11;
+  const d = 8;
+  const floors = v === 0 ? 5 : 4;
+  const wall = v === 0 ? 'stucco' : 'brick';
+  return cachedArchetype(`apartment:${v}`, w, d, (pb) => {
+    const H = floors * FLOOR_H;
+    const zf = d / 2;
+    box(pb, wall, w, H, d, 0, H / 2, 0, 0, v === 0 ? 2.5 : 1.6);
+    for (let f = 1; f <= floors; f++) box(pb, 'concrete', w + 0.3, 0.2, d + 0.4, 0, f * FLOOR_H, 0, 0, 2.5);
+    for (let f = 1; f < floors; f++) {
+      for (let i = 0; i < 4; i++) {
+        const x = -3.9 + i * 2.6;
+        glassPane(pb, x, f * FLOOR_H + 1.55, zf + 0.012, 1.9, 1.4, (i + f) % 3 === 0);
+        box(pb, 'iron', 0.05, 1.45, 0.05, x, f * FLOOR_H + 1.55, zf + 0.03);
+      }
+    }
+    for (const x of [-2.7, 2.7]) glassPane(pb, x, 1.35, zf + 0.012, 4.4, 2.3, true);
+    box(pb, 'concrete', 0.5, FLOOR_H, 0.3, 0, FLOOR_H / 2, zf + 0.1, 0, 2.5);
+    pb.add(`sign:${v + 3}`, unitPlane(), [0, 2.72, zf + 0.22], [0, 0, 0], [9.6, 0.48, 1]);
+    for (const s of [-1, 1]) {
+      box(pb, wall, w, 0.8, 0.18, 0, H + 0.4, s * (zf - 0.09), 0, 2.5);
+      box(pb, wall, 0.18, 0.8, d, s * (w / 2 - 0.09), H + 0.4, 0, 0, 2.5);
+    }
+    pb.add('props', sharedGeo('tank', () => new THREE.CylinderGeometry(0.65, 0.65, 1.3, 14)), [-2.5, H + 0.85, -1.5], [0, 0, 0], [1, 1, 1], { color: 0x202020 });
+  });
+}
+
+/** Bâtiment de l'université d'Ankatso : brique, bandeaux de béton, brise-soleil, toit plat débordant. */
+export function campusArchetype(): Archetype {
+  const w = 12.6;
+  const d = 7;
+  return cachedArchetype('campus', w, d, (pb) => {
+    const zf = d / 2;
+    box(pb, 'brick', w, 6.2, d, 0, 3.1, 0, 0, 1.6);
+    box(pb, 'concrete', w + 0.4, 0.3, d + 0.9, 0, 3.15, 0, 0, 2.5);
+    box(pb, 'concrete', w + 0.8, 0.32, d + 1.4, 0, 6.35, 0, 0, 2.5);
+    for (let f = 0; f < 2; f++) {
+      for (let i = 0; i < 5; i++) {
+        const x = -4.8 + i * 2.4;
+        const y = 1.65 + f * 3.1;
+        glassPane(pb, x, y, zf + 0.012, 1.7, 1.5);
+        // châssis blancs : meneaux, traverse et appui
+        for (const dx of [-0.85, 0, 0.85]) box(pb, 'trim', 0.07, 1.55, 0.06, x + dx, y, zf + 0.04, 0, 2.5);
+        for (const dy of [-0.78, 0.35, 0.78]) box(pb, 'trim', 1.8, 0.07, 0.08, x, y + dy, zf + 0.05, 0, 2.5);
+      }
+    }
+    for (let i = 0; i < 6; i++) box(pb, 'brick', 0.3, 6.1, 0.55, -6 + i * 2.4, 3.05, zf + 0.28, 0, 1.6);
+  });
+}
+
+/** Pavillon au toit plissé en zigzag, repère du campus d'Ankatso. */
+export function campusPavilionArchetype(): Archetype {
+  const w = 13.5;
+  const d = 8;
+  return cachedArchetype('campusPavilion', w, d, (pb) => {
+    box(pb, 'brick', w - 1.5, 6.2, d - 1, 0, 3.1, 0, 0, 1.6);
+    for (const y of [3.15, 6.3]) box(pb, 'concrete', w, 0.3, d, 0, y, 0, 0, 2.5);
+    for (let i = 0; i < 5; i++) glassPane(pb, -4.6 + i * 2.3, 1.6, (d - 1) / 2 + 0.012, 1.5, 1.6);
+    glassPane(pb, 0, 7.8, (d - 2.4) / 2 + 0.012, w - 3, 2.4);
+    box(pb, 'concrete', w - 3, 2.7, d - 2.4, 0, 7.8, 0, 0, 2.5);
+    const seg = (w + 1) / 4;
+    const a = 0.3;
+    for (let i = 0; i < 4; i++) {
+      pb.add('concrete', unitBox(), [-(w + 1) / 2 + seg * (i + 0.5), 10, 0], [0, 0, i % 2 ? a : -a], [seg / Math.cos(a), 0.22, d + 1.4], { uvTile: 2.5 });
+    }
+    for (let i = 0; i <= 4; i += 2) {
+      box(pb, 'concrete', 0.22, 4.2, 0.22, -w / 2 + 0.3 + (i * (w - 0.6)) / 4, 8.4, d / 2 - 0.15, 0, 2.5);
+    }
+  });
+}
+
+// ---------------------------------------------------------------------------
+// POLLUTION DES TROTTOIRS
+// ---------------------------------------------------------------------------
+export const LITTER_COUNT = 4;
+// teintes ternies : boue et soleil, jamais de plastique neuf
+const BAG_COLORS = [0x1d1c1c, 0x2e4466, 0xbdb8ab, 0x8d5566, 0x232220, 0x45603f];
+const BOTTLE_COLORS = [0x8fa59e, 0x46603f, 0x6e4a2c, 0x9aaeb0];
+const PAPER_COLORS = [0xb9ae97, 0x8f7553, 0xc4bca9, 0x6f5c44];
+const CAN_COLORS = [0x7d3b34, 0x8d8b86, 0x3d5578, 0x9b7d38];
+
+/** Tache au contour déchiqueté. */
+const stainGeo = () =>
+  sharedGeo('litter:stain', () => {
+    const g = new THREE.CircleGeometry(1, 22);
+    const p = g.getAttribute('position');
+    for (let i = 1; i < p.count; i++) {
+      const a = Math.atan2(p.getY(i), p.getX(i));
+      const k = 1 + 0.3 * Math.sin(a * 3 + 1) + 0.18 * Math.sin(a * 7 + 2.4) + 0.12 * Math.sin(a * 11);
+      p.setXY(i, Math.cos(a) * k, Math.sin(a) * k);
+    }
+    return g.rotateX(-Math.PI / 2);
+  });
+
+/** Un déchet posé au sol (repère local du groupe, y = 0 au sol). */
+function addLitterPiece(pb: PartBuilder, rand: () => number, x: number, y: number, z: number, noPaper = false) {
+  const r = rand();
+  const yaw = rand() * Math.PI * 2;
+  const pick = (list: number[]) => list[Math.floor(rand() * list.length)];
+  if (r < 0.42) {
+    // sac plastique aplati
+    pb.add('props', sharedGeo('litter:bag', () => new THREE.IcosahedronGeometry(0.19, 0)), [x, y + 0.04, z], [0, yaw, 0], [1 + rand() * 0.8, 0.34, 0.75 + rand() * 0.6], { color: pick(BAG_COLORS) });
+  } else if (r < 0.66) {
+    // bouteille couchée
+    pb.add('props', sharedGeo('litter:bottle', () => new THREE.CylinderGeometry(0.034, 0.04, 0.26, 6)), [x, y + 0.036, z], [Math.PI / 2, yaw, 0], [1, 1, 1], { color: pick(BOTTLE_COLORS) });
+  } else if (r < 0.86 && !noPaper) {
+    // carton / papier journal
+    box(pb, 'props', 0.2 + rand() * 0.2, 0.01, 0.14 + rand() * 0.14, x, y + 0.006, z, yaw, undefined, pick(PAPER_COLORS));
+  } else {
+    // canette
+    pb.add('props', sharedGeo('litter:can', () => new THREE.CylinderGeometry(0.032, 0.032, 0.12, 6)), [x, y + 0.032, z], [Math.PI / 2, yaw, 0], [1, 1, 1], { color: pick(CAN_COLORS) });
+  }
+}
+
+/**
+ * Déchets épars sur ~1,5 m (sacs plastique, bouteilles, cartons, canettes).
+ * Variante `LITTER_COUNT` : bouteilles et sacs étirés dans le caniveau, le long de la route (+Z).
+ */
+export function litterArchetype(idx: number): Archetype {
+  const n = LITTER_COUNT + 1;
+  const v = ((idx % n) + n) % n;
+  const gutter = v === LITTER_COUNT;
+  return cachedArchetype(`litter:${v}`, 1.6, 1.6, (pb) => {
+    const rand = mulberry32(v * 131 + 7);
+    const count = gutter ? 6 : 6 + v * 2;
+    if (!gutter) {
+      // tache de crasse (eaux usées, huile) sous les déchets
+      pb.add('props', stainGeo(), [0, 0.004, 0], [0, rand() * 3, 0], [0.5 + rand() * 0.4, 1, 0.7 + rand() * 0.5], { color: 0x6a5845 });
+    }
+    for (let i = 0; i < count; i++) {
+      addLitterPiece(pb, rand, (rand() - 0.5) * (gutter ? 0.22 : 1.3), 0, (rand() - 0.5) * (gutter ? 2.4 : 1.5), gutter);
+    }
+  });
+}
+
+/** Boule cabossée : le bruit dépend de la position, les arêtes restent jointes. */
+const lumpy = (key: string, seed: number, amount: number) =>
+  sharedGeo(key, () => {
+    const g = new THREE.IcosahedronGeometry(1, 1);
+    const p = g.getAttribute('position');
+    for (let i = 0; i < p.count; i++) {
+      const x = p.getX(i);
+      const y = p.getY(i);
+      const z = p.getZ(i);
+      const k = 1 + amount * Math.sin(x * 5.1 + seed + z * 2.3) * Math.sin(y * 4.3 - z * 6.7 + seed * 2);
+      p.setXYZ(i, x * k, y * k, z * k);
+    }
+    g.computeVertexNormals();
+    return g;
+  });
+
+export const TRASH_PILE_COUNT = 4;
+
+/**
+ * Tas d'ordures : sacs éventrés, cartons mouillés, cagettes cassées, épluchures, bouteilles
+ * aplaties, canettes, papiers et boue organique. Variantes 2 et 3 : gros tas.
+ */
+export function createTrashPile(idx: number): Archetype {
+  const v = ((idx % TRASH_PILE_COUNT) + TRASH_PILE_COUNT) % TRASH_PILE_COUNT;
+  const big = v >= 2;
+  return cachedArchetype(`trashPile:${v}`, 1.6, 2.4, (pb) => {
+    const rand = mulberry32(v * 977 + 41);
+    const pick = (list: number[]) => list[Math.floor(rand() * list.length)];
+    const sx = big ? 0.68 : 0.5;
+    const sy = big ? 0.68 : 0.4;
+    const sz = big ? 1.05 : 0.72;
+    // point sur le dôme du tas (rr = 0 au sommet, 1 au pied)
+    const spot = (): [number, number, number] => {
+      const a = rand() * Math.PI * 2;
+      const rr = Math.sqrt(rand());
+      return [Math.cos(a) * sx * rr, sy * Math.sqrt(Math.max(0, 1 - rr * rr * 0.9)) * 0.85, Math.sin(a) * sz * rr];
+    };
+    const tilt = (): [number, number, number] => [(rand() - 0.5) * 0.9, rand() * 6.283, (rand() - 0.5) * 0.9];
+    // boue et matière organique à la base
+    pb.add('props', stainGeo(), [0, 0.005, 0], [0, rand() * 3, 0], [sx * 1.35, 1, sz * 1.3], { color: 0x3b2f22 });
+    pb.add('props', lumpy('trash:mud', 2.7, 0.22), [0, 0, 0], [0, rand() * 6, 0], [sx * 0.92, sy * 0.62, sz * 0.9], { color: 0x2e251a });
+    // sacs poubelle déformés, avec lambeaux déchirés
+    for (let i = 0; i < (big ? 8 : 4); i++) {
+      const [x, y, z] = spot();
+      const r = 0.15 + rand() * 0.15;
+      const color = pick([0x1b1a1b, 0x1e2739, 0x282724, 0x1b1a1b]);
+      pb.add('props', lumpy(`trash:bag${i % 3}`, 1 + (i % 3) * 1.9, 0.38), [x, y * 0.8 + r * 0.3, z], tilt(), [r * (1 + rand() * 0.5), r * 0.75, r], { color });
+      box(pb, 'props', r * 0.9, 0.008, r * 0.35, x + r * 0.8, y + 0.02, z, rand() * 6, undefined, color);
+    }
+    // cartons mouillés, écrasés et pliés
+    for (let i = 0; i < (big ? 6 : 3); i++) {
+      const [x, y, z] = spot();
+      const color = pick([0x6b533a, 0x4f3d2b, 0x7a6248]);
+      const rot = tilt();
+      const w = 0.22 + rand() * 0.22;
+      pb.add('props', unitBox(), [x, y + 0.03, z], rot, [w, 0.02, w * 0.7], { color });
+      pb.add('props', unitBox(), [x + w * 0.4, y + 0.06, z], [rot[0] + 0.7, rot[1], rot[2]], [w * 0.5, 0.014, w * 0.5], { color });
+    }
+    // cagette cassée : lattes disjointes
+    const [cx, , cz] = spot();
+    for (let i = 0; i < (big ? 7 : 4); i++) {
+      pb.add('props', unitBox(), [cx + (rand() - 0.5) * 0.25, 0.1 + sy * 0.5 + i * 0.022, cz + (rand() - 0.5) * 0.25],
+        [(rand() - 0.5) * 0.5, (i % 2) * 1.57 + (rand() - 0.5) * 0.4, (rand() - 0.5) * 0.5], [0.46, 0.014, 0.05], { color: pick([0x7a5b3c, 0x5c4630]) });
+    }
+    // épluchures de fruits et légumes
+    for (let i = 0; i < (big ? 14 : 8); i++) {
+      const [x, y, z] = spot();
+      pb.add('props', sharedGeo('trash:peel', () => new THREE.TorusGeometry(0.05, 0.012, 3, 6, Math.PI * 1.2).rotateX(-Math.PI / 2).scale(1, 0.4, 1)),
+        [x * 1.15, y + 0.015, z * 1.15], tilt(), [1, 1, 1], { color: pick([0x8a7a2e, 0x5f6b2c, 0x94561f, 0x4a3a1c]) });
+    }
+    // bouteilles aplaties, canettes, papiers gras (sur le tas puis éparpillés autour)
+    for (let i = 0; i < (big ? 20 : 11); i++) {
+      const [x, y, z] = spot();
+      addLitterPiece(pb, rand, x, y, z);
+    }
+    for (let i = 0; i < 7; i++) addLitterPiece(pb, rand, (rand() - 0.5) * sx * 3, 0, (rand() - 0.5) * sz * 3);
+  });
+}
+
+/** Section de 6 m de caniveau à ciel ouvert : moellons irréguliers, boue et déchets à demi noyés. */
+export function gutterArchetype(idx: number): Archetype {
+  const v = ((idx % 3) + 3) % 3;
+  return cachedArchetype(`gutter:${v}`, 0.9, 6, (pb) => {
+    const rand = mulberry32(v * 419 + 5);
+    const pick = (list: number[]) => list[Math.floor(rand() * list.length)];
+    // x local ±0,33 = les deux parois ; y = 0 au niveau de la chaussée
+    for (const s of [-1, 1]) {
+      for (let z = -3; z < 2.95; ) {
+        const len = Math.min(3 - z, 0.35 + rand() * 0.55);
+        if (rand() > 0.07) {
+          const h = 0.36 + rand() * 0.07;
+          pb.add('props', unitBox(), [s * (0.36 + (rand() - 0.5) * 0.04), h / 2 - 0.13, z + len / 2],
+            [(rand() - 0.5) * 0.08, (rand() - 0.5) * 0.12, (rand() - 0.5) * 0.14], [0.11 + rand() * 0.05, h, len * 0.94],
+            { color: pick([0x625a4c, 0x4f473a, 0x6e6454, 0x443c2c]) });
+        }
+        z += len;
+      }
+    }
+    for (let i = 0; i < 7; i++) {
+      pb.add('props', lumpy('trash:mud', 2.7, 0.22), [(rand() < 0.5 ? -1 : 1) * (0.2 + rand() * 0.08), -0.05, (rand() - 0.5) * 5.6], [0, rand() * 6, 0],
+        [0.09, 0.035 + rand() * 0.03, 0.2 + rand() * 0.25], { color: pick([0x3a2f1f, 0x2d2a1a]) });
+    }
+    // déchets à demi immergés (la surface de l'eau est à y = -0,03)
+    for (let i = 0; i < 9; i++) addLitterPiece(pb, rand, (rand() - 0.5) * 0.45, -0.055, (rand() - 0.5) * 5.8, true);
+  });
 }
 
 // ---------------------------------------------------------------------------

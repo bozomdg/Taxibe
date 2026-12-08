@@ -27,7 +27,27 @@ export interface GpsProjection {
   worldX: number;
 }
 
+/** Quartiers de la ligne 119 : pilotent chaussée, trottoirs, bâti et lavaka. */
+export type Quartier = '67ha' | 'ampefiloha' | 'anosy' | 'ambohijatovo' | 'colline' | 'ambanidia' | 'ankatso';
+
+export function quartierAt(s: TanaSectors | undefined, z: number): Quartier | undefined {
+  let q: Quartier | undefined;
+  for (const [from, name] of s?.quartiers ?? []) {
+    if (z < from) break;
+    q = name;
+  }
+  return q;
+}
+
+/** Quartiers bas à caniveaux ouverts (le terrain y reste plat jusqu'à 14 m de l'axe). */
+export function hasOpenGutter(sectors: TanaSectors | undefined, z: number): boolean {
+  const q = quartierAt(sectors, z);
+  return q === '67ha' || q === 'ambohijatovo';
+}
+
 export interface TanaSectors {
+  /** [z de début, quartier], triés — ligne 119 seulement */
+  quartiers?: [number, Quartier][];
   avenueStart: number;
   avenueEnd: number;
   tunnelStart: number;
@@ -407,6 +427,16 @@ class RouteFrameImpl implements RouteFrame {
         behoririkaStart: 0,
         behoririkaEnd: 0
       };
+      this.sectors.quartiers = [
+        [-Infinity, '67ha'],
+        [this.sectors.blocksFrom, 'ampefiloha'],
+        [this.sectors.lakeStart, 'anosy'],
+        [this.sectors.lakeEnd, 'ambohijatovo'],
+        [zAmbo + 500, 'colline'],
+        [sz('stop-ambanidia') - 500, 'ambanidia'],
+        [sz('stop-antsahabe') + 300, 'colline'],
+        [sz('stop-ankatso') - 800, 'ankatso']
+      ];
     } else {
       const zStade = sz('stop-mahamasina');
       const zAndohalo = sz('stop-andohalo');

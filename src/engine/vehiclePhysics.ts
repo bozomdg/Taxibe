@@ -138,6 +138,8 @@ export interface RoadQuery {
   getRoadY: (z: number) => number;
   getRoadSlopeX: (z: number) => number;
   getRoadCurvature: (z: number) => number;
+  /** tronçon pavé (quartier), en plus des lignes entièrement pavées */
+  isCobble?: (z: number) => boolean;
 }
 
 /** Réglages de boîte/pont par véhicule (rapports réels, pont court de taxibe). */
@@ -579,7 +581,7 @@ export function stepVehiclePhysics(
     const absLane = Math.abs(state.laneOffset);
     if (absLane > 5.45) {
       state.surfaceType = 'laterite';
-    } else if (isCobbleLine) {
+    } else if (isCobbleLine || road.isCobble?.(state.z)) {
       state.surfaceType = 'cobble';
     } else {
       state.surfaceType = 'asphalt';
