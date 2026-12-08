@@ -7,3 +7,13 @@ dist/
 !.env.example
 Apply patch.py
 *.crdownload
+
+# Claude Code Game Studios : fichiers locaux et temporaires
+.claude/settings.local.json
+.claude/worktrees/
+.claude/agent-memory/
+CLAUDE.local.md
+project.local.yaml
+production/session-logs/
+production/session-state/
+.scratch/
