@@ -14,6 +14,7 @@ import {
   matVertexColor,
   matWood,
   mulberry32,
+  nightGlow,
   PartBuilder,
   sharedGeo
 } from './pbrMaterials';
@@ -759,17 +760,15 @@ export function buildTrafficVehicle(type: TrafficVehicleType, seed: number, isGo
     body.add(driver.group);
   }
 
-  // halos de phares (Golden Hour)
+  // halos de phares, visibles lampes allumées (matériau partagé, piloté par applyTimeOfDay)
   const glows: THREE.Sprite[] = [];
-  if (isGolden) {
-    const glowMat = glowSpriteMaterial();
-    for (const p of t.headlights) {
-      const s = new THREE.Sprite(glowMat);
-      s.position.copy(p);
-      s.scale.setScalar(0.9);
-      body.add(s);
-      glows.push(s);
-    }
+  const glowMat = glowSpriteMaterial();
+  for (const p of t.headlights) {
+    const s = new THREE.Sprite(glowMat);
+    s.position.copy(p);
+    s.scale.setScalar(0.9);
+    body.add(s);
+    glows.push(s);
   }
 
   // pattes de zébus
@@ -827,14 +826,16 @@ export function buildTrafficVehicle(type: TrafficVehicleType, seed: number, isGo
 let glowMatCache: THREE.SpriteMaterial | null = null;
 function glowSpriteMaterial(): THREE.SpriteMaterial {
   if (!glowMatCache) {
-    glowMatCache = new THREE.SpriteMaterial({
-      map: glowTexture(),
-      color: 0xffe4b0,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-      transparent: true,
-      opacity: 0.85
-    });
+    glowMatCache = nightGlow(
+      new THREE.SpriteMaterial({
+        map: glowTexture(),
+        color: 0xffe4b0,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        transparent: true,
+        opacity: 0.85
+      })
+    );
   }
   return glowMatCache;
 }

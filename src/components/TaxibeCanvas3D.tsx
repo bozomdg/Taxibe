@@ -45,7 +45,7 @@ import {
 } from '../engine/urbanPollution';
 import { getRouteFrame, quartierAt } from '../engine/tanaGeo';
 import { buildTanaCity } from '../engine/tanaCity';
-import { shapeRoad, clearRoadsideObjects, buildRoadOverhaul } from '../engine/roadOverhaul';
+import { shapeRoad, clearRoadsideObjects, buildRoadOverhaul, makeTerrainSampler } from '../engine/roadOverhaul';
 import { WeatherSystem, type WeatherKind } from '../engine/weather';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
@@ -54,24 +54,35 @@ import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPa
 import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
 import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js';
 import {
+  blurPx,
   buy,
   consume,
   deathCause,
+  drowsyStep,
+  faint,
+  FATIGUE,
   FUEL_PRICE_PER_PERCENT,
   GESTURES,
   JERRYCAN_PERCENT,
   middleFinger,
+  newDrowsy,
   peeStep,
   pumpFuel,
   SHOP_ITEMS,
+  sleepHours,
+  sleepNeeds,
   startingInventory,
   startingNeeds,
+  tickFatigue,
   tickNeeds,
   wetSelf,
   type DeathCause,
   type ItemId
 } from '../engine/survival';
-import { carHitsWalker, WALK, walkStep, type Walker } from '../engine/onFoot';
+import { carHitsWalker, inZone, WALK, walkStep, type Walker } from '../engine/onFoot';
+import { addHours, advanceClock, CLOCK, dayKeys, dayLightAt, formatClock, isNight, newClock } from '../engine/gameClock';
+import { buildHome, carvePlot, chooseHomeZ, HOME, toWorld } from '../engine/home';
+import { writeSave, type SaveData } from '../engine/saveGame';
 import { createFirstPersonBody, updateFirstPersonBody, type Gesture } from '../engine/firstPersonBody';
 import { createEngineMode, type EngineTelemetry } from '../engine/engineMode';
 import { buyPart, effectsOf, newMaintenance, RECHARGE_PRICE, startedEvent, tickWear, type PartId } from '../engine/maintenance';
@@ -213,6 +224,11 @@ export interface TelemetryState {
   engine: EngineTelemetry;
   /** À portée du comptoir d'un garage de pièces */
   nearGarage: boolean;
+  /** Horloge du jeu (« Jour 1, 17:30 ») et fatigue du chauffeur (%) */
+  clock: string;
+  fatigue: number;
+  /** Distance (m, le long de la ligne) de la maison du chauffeur */
+  homeMeters: number;
 }
 
 interface TaxibeCanvas3DProps {
@@ -248,6 +264,8 @@ interface TaxibeCanvas3DProps {
   shopRequest?: { id: number; item: ItemId } | null;
   /** Achat d'une pièce (ou recharge de la batterie) demandé au garage */
   garageRequest?: { id: number; part: PartId | 'recharge' } | null;
+  /** Partie reprise depuis la sauvegarde (lue quand la scène se construit) */
+  resume?: SaveData | null;
 }
 
 interface TrafficCar {
@@ -404,9 +422,14 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
   assistMode,
   ps2Filter = false,
   shopRequest = null,
-  garageRequest = null
+  garageRequest = null,
+  resume = null
 }) => {
   const mountRef = useRef<HTMLDivElement | null>(null);
+  // sauvegarde à reprendre, lue quand la scène se construit ; App la remet à null dès qu'on change de ligne,
+  // de taxi-be ou d'heure de départ (la scène se reconstruit alors en nouvelle partie)
+  const resumeRef = useRef(resume);
+  resumeRef.current = resume;
 
   const cameraModeRef = useRef<CameraMode>(cameraMode);
   cameraModeRef.current = cameraMode;
@@ -496,6 +519,12 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
     // --- 1. SCENE, SKY DOME & RENDERER ---
     const scene = new THREE.Scene();
     const isGolden = timeOfDay === 'golden';
+    // Horloge du jeu (src/engine/gameClock.ts) : heure de départ du menu, ou celle de la sauvegarde reprise.
+    // shortcut: les reflets (PMREM) et quelques décors restent ceux de la lumière du menu, à refaire si la nuit les trahit.
+    const resumeSave = resumeRef.current?.lineId === line.id ? resumeRef.current : null;
+    const clock = resumeSave ? newClock(resumeSave.hour, resumeSave.day) : newClock(CLOCK.startHour[timeOfDay]);
+    const dayKeyframes = dayKeys({ top: line.skyTopHex, horizon: line.skyHorizonHex });
+    const daylight = dayLightAt(dayKeyframes, clock.hour, { ...dayKeyframes[0][1] });
     // brume = couleur exacte de l'horizon du dôme céleste (pas de couture ciel / décor)
     const fogColor = new THREE.Color(isGolden ? line.skyHorizonHex : '#DBEAFE');
     scene.background = fogColor;
@@ -747,6 +776,42 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
       }
     });
     weather.registerMaterials(scene);
+
+    // --- 6c. JOUR ET NUIT : ciel, brume, soleil (ou lune) et éclairage public suivent l'horloge ---
+    const skyU = (skyDome.material as THREE.ShaderMaterial).uniforms;
+    const _fogBase = new THREE.Color();
+    let lightsOn = -1;
+    const applyDaylight = () => {
+      const L = dayLightAt(dayKeyframes, clock.hour, daylight);
+      _fogBase.setHex(L.skyBottom);
+      weather.setBaseFogColor(_fogBase);
+      weather.setBaseFogDensity(L.fogDensity);
+      weather.setDaylight(L.daylight);
+      renderer.toneMappingExposure = L.exposure;
+      ambientLight.color.setHex(L.ambient);
+      weather.setBaseLightIntensity(ambientLight, L.ambientI);
+      hemiLight.color.setHex(L.hemiSky);
+      hemiLight.groundColor.setHex(L.hemiGround);
+      weather.setBaseLightIntensity(hemiLight, L.hemiI);
+      dirLight.color.setHex(L.sun);
+      weather.setBaseLightIntensity(dirLight, L.sunI);
+      sunOffset.set(L.sunX, L.sunY, L.sunZ);
+      sunDir.copy(sunOffset).normalize();
+      rimLight.color.setHex(L.rim);
+      rimLight.intensity = L.rimI;
+      (skyU.topColor.value as THREE.Color).setHex(L.skyTop);
+      (skyU.midColor.value as THREE.Color).setHex(L.skyMid);
+      (skyU.bottomColor.value as THREE.Color).setHex(L.skyBottom);
+      (skyU.uCloudLit.value as THREE.Color).setHex(L.cloudLit);
+      (skyU.uCloudShade.value as THREE.Color).setHex(L.cloudShade);
+      mountainBase[0].setHex(L.mountainFar).lerp(_fogBase, 0.35);
+      mountainBase[1].setHex(L.mountainNear).lerp(_fogBase, 0.25);
+      (sunMesh.material as THREE.MeshBasicMaterial).color.setHex(L.disc);
+      if (Math.abs(L.lightsOn - lightsOn) > 0.01) {
+        lightsOn = L.lightsOn;
+        applyTimeOfDay(lightsOn);
+      }
+    };
     const tunnelStart = routeFrame
       ? routeFrame.sectors.tunnelStart
       : line.id === 'ligne-119'
@@ -1149,8 +1214,33 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
       return g;
     });
 
-    // Éclairage selon l'heure : vitrines/fenêtres chaudes, lampadaires et phares allumés en Golden Hour
-    applyTimeOfDay(isGolden);
+    // Maison du chauffeur (src/engine/home.ts) : premier terrain plat loin des arrêts et des commerces,
+    // trottoir de droite ; le bâti de la ville posé sur la parcelle est retiré avant d'y bâtir.
+    const terrainAt = makeTerrainSampler(line, road, routeFrame?.sectors);
+    const homeAvoid: [number, number][] = [];
+    if (tunnelEnd > tunnelStart) homeAvoid.push([tunnelStart, tunnelEnd]);
+    if (routeFrame && line.hasLakeAnosy && routeFrame.sectors.lakeSide === HOME.side) {
+      homeAvoid.push([routeFrame.sectors.lakeStart, routeFrame.sectors.lakeEnd]);
+    }
+    const home = buildHome(
+      road,
+      chooseHomeZ({
+        routeLength,
+        stops: stopVisuals.map((s) => s.zPos),
+        services: [...shops, ...pumps, ...garages].map((s) => s.z),
+        avoid: homeAvoid,
+        // le terrain est une grille de rangées tous les 6 m : hauteur au-dessus de la chaussée de la rangée
+        groundH: (z, off) => terrainAt(z, off).y - road.getRoadY(-120 + Math.round((z + 120) / 6) * 6),
+        roadY: road.getRoadY
+      })
+    );
+    carvePlot(scene, home.frame);
+    scene.add(home.group);
+    /** sol sous un piéton : la dalle plate de la parcelle, sinon la chaussée */
+    const groundY = (x: number, z: number) => (inZone({ x, z }, home.zone) ? home.frame.y : road.getRoadY(z));
+
+    // Éclairage selon l'heure de l'horloge : ciel, soleil ou lune, vitrines, lampadaires et phares
+    applyDaylight();
     worldUpdate(40);
     cityUpdate?.(40);
 
@@ -1186,7 +1276,11 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
       // Espace = frein à main (comme dans My Summer Car).
       if (e.code === 'Space') e.preventDefault();
       // E devant le capot : ouvrir / refermer la vue moteur ; Tab : pièce suivante ; Espace maintenu : dévisser ou visser
-      if (onFoot && !dead && e.code === 'KeyE' && !e.repeat && (engineMode.view || engineMode.reach(walker.x, walker.z))) {
+      // E à la porte de la maison : l'ouvrir ou la fermer (avant le capot, si le taxi-be est garé devant)
+      if (onFoot && !dead && !engineMode.view && e.code === 'KeyE' && !e.repeat && home.nearDoor(walker.x, walker.z)) {
+        e.preventDefault();
+        pendingDoor = true;
+      } else if (onFoot && !dead && e.code === 'KeyE' && !e.repeat && (engineMode.view || engineMode.reach(walker.x, walker.z))) {
         e.preventDefault();
         engineMode.toggle();
       }
@@ -1343,6 +1437,50 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
     // boîte du taxi-be pour le chauffeur à pied : longueur réelle du modèle (nez compris) moins 30 cm de marge
     const busBoxHalfLen = (taxibe.footprint.halfFront + taxibe.footprint.halfBack) * 0.5 - 0.3;
     const busBoxOff = (taxibe.footprint.halfFront - taxibe.footprint.halfBack) * 0.5;
+
+    // Fatigue (src/engine/survival.ts) : paupières, flou, micro-sommeils ; le lit de la maison efface tout
+    const drowsy = newDrowsy();
+    let bedHold = 0;
+    let pendingDoor = false;
+    let nearBed = false;
+    let lastBlur = 0;
+    // paupières : deux bandeaux noirs qui se referment sur la vue
+    const lids = (['top', 'bottom'] as const).map((edge) => {
+      const lid = document.createElement('div');
+      lid.style.cssText = `position:absolute;left:0;right:0;${edge}:0;height:0;background:#000;pointer-events:none;z-index:5`;
+      container.appendChild(lid);
+      return lid;
+    });
+
+    // Reprise de la sauvegarde : réveil dans la maison, le taxi-be là où on l'a garé
+    if (resumeSave) {
+      ariaryEarned = resumeSave.money;
+      Object.assign(needs, resumeSave.needs);
+      ({ thirst, stress, intoxication } = needs);
+      Object.assign(inventory, resumeSave.inventory);
+      Object.assign(maint.parts, resumeSave.maint.parts);
+      Object.assign(maint.stock, resumeSave.maint.stock);
+      const b = resumeSave.bus;
+      phys.z = b.z;
+      phys.laneOffset = b.laneOffset;
+      phys.routeDir = b.routeDir;
+      phys.fuelPercent = b.fuel;
+      phys.suspensionHealth = b.suspension;
+      phys.drivetrain.battery = b.battery;
+      phys.drivetrain.engineHealth = b.engineHealth;
+      phys.drivetrain.clutchWear = b.clutchWear;
+      totalOdometerKm = b.odometerKm;
+      passengersOnBoard = 0;
+      onFoot = true;
+      const w = home.wakeSpot();
+      walker.x = w.x;
+      walker.z = w.z;
+      walker.yaw = w.yaw;
+      drowsy.lids = 1;
+      drowsy.closedLeft = 1;
+      receveurMessage = `Ligne ${line.number} : le taxi-be attend dehors, vide. Bonne journée !`;
+      cockpitMessage = `${formatClock(clock)} — réveil à la maison. E : ouvrir la porte, Entrée près de la portière : prendre le volant.`;
+    }
 
     // --- POSTE DE CONDUITE INTERACTIF (clic souris en vue première personne) ---
     const cockpitControls = taxibe.cockpitControls;
@@ -1669,7 +1807,7 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
     let brakePedal = 0;
     let clutchPedal = 1; // on démarre débrayé, comme dans une voiture froide
     let chokePull = 0;
-    let prevEngineHealth = 100;
+    let prevEngineHealth = phys.drivetrain.engineHealth; // une partie reprise avec un moteur mort ne le « détruit » pas une 2e fois
     let lastStallSoundAt = -Infinity;
     let lastGrindSoundAt = -Infinity;
     let lastChokeHintAt = -Infinity;
@@ -1720,17 +1858,20 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
         const tcRaw = touchControlsRef.current;
         // dehors ou mort : personne au volant, le frein à main reste serré
         const driving = !onFoot && !dead;
-        const tc = driving ? tcRaw : NO_TOUCH;
-        const dk = driving ? keys : NO_KEYS;
+        // micro-sommeil : yeux fermés, plus personne ne tient le volant ni les pédales (le taxi-be roule seul)
+        const awake = driving && drowsy.closedLeft === 0;
+        const tc = awake ? tcRaw : NO_TOUCH;
+        const dk = awake ? keys : NO_KEYS;
         const assistActive = assistModeRef.current;
         const wantThrottle = Boolean(
           dk['ArrowUp'] || dk['KeyW'] || dk['KeyZ'] || tc.throttle
         );
         const wantBrake = Boolean(dk['ArrowDown'] || dk['KeyS'] || tc.brake);
+        // fatigue : coups de volant involontaires
         const isLeft = Boolean(
-          dk['ArrowLeft'] || dk['KeyA'] || dk['KeyQ'] || tc.left
+          dk['ArrowLeft'] || dk['KeyA'] || dk['KeyQ'] || tc.left || (driving && drowsy.twitch === 1)
         );
-        const isRight = Boolean(dk['ArrowRight'] || dk['KeyD'] || dk['KeyRight'] || tc.right);
+        const isRight = Boolean(dk['ArrowRight'] || dk['KeyD'] || dk['KeyRight'] || tc.right || (driving && drowsy.twitch === -1));
         const isHandbrake = Boolean(
           dk['Space'] || dk['ShiftLeft'] || dk['ShiftRight'] || dk['KeyB'] || tc.handbrake || mouseHandbrake || !driving
         );
@@ -2211,6 +2352,72 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
         needs.stress = stress;
         needs.intoxication = intoxication;
         if (!dead) tickNeeds(needs, dt, { fast: !onFoot && phys.vForward > 12, walking: onFoot && walkerMoving });
+        // Horloge (1 h de jeu = 5 min) et fatigue : bâillements, vue floue, micro-sommeils au volant
+        if (!dead) {
+          const gameHours = advanceClock(clock, dt);
+          tickFatigue(needs, gameHours, { driving: !onFoot && Math.abs(phys.vForward) > 0.5, night: isNight(clock.hour) });
+          const tiredEvent = drowsyStep(drowsy, needs.fatigue, dt, Math.random);
+          if (tiredEvent === 'yawn') cockpitMessage = 'Tu bâilles… il serait temps de rentrer dormir.';
+          else if (tiredEvent === 'microsleep') cockpitMessage = onFoot ? 'Tes yeux se ferment tout seuls…' : 'Micro-sommeil : tes yeux se sont fermés au volant !';
+          else if (tiredEvent === 'asleep') cockpitMessage = onFoot ? 'Tu tiens à peine debout.' : 'Tu t’endors au volant ! Arrête-toi et rentre dormir.';
+          // à bout de forces, arrêté ou à pied : on s'effondre deux heures (au volant lancé, on lutte encore)
+          if (needs.fatigue >= 100 && (onFoot || Math.abs(phys.vForward) < 0.5)) {
+            addHours(clock, faint(needs));
+            drowsy.lids = 1;
+            drowsy.closedLeft = 3;
+            cockpitMessage = `Effondré de fatigue… réveil ${formatClock(clock)}.`;
+          }
+          // le lit : E maintenu, on dort jusqu'à être reposé et la partie est sauvegardée
+          if (onFoot && nearBed && keys['KeyE']) {
+            bedHold += dt;
+            if (bedHold >= 1.2) {
+              bedHold = -Infinity; // relâcher E avant de se recoucher
+              const hours = sleepHours(needs);
+              if (needs.fatigue < FATIGUE.minToSleep) cockpitMessage = 'Pas sommeil pour l’instant.';
+              else if (hours < 0.5) cockpitMessage = 'Trop faim ou trop soif pour dormir : mange et bois d’abord.';
+              else {
+                sleepNeeds(needs, hours);
+                addHours(clock, hours);
+                drowsy.lids = 1;
+                drowsy.closedLeft = 1;
+                const clamp = THREE.MathUtils.clamp;
+                const saved = writeSave(localStorage, {
+                  v: 1,
+                  lineId: line.id,
+                  vehicleId: vehicle.id,
+                  day: clock.day,
+                  hour: clock.hour,
+                  money: ariaryEarned,
+                  needs: { ...needs },
+                  inventory: { ...inventory },
+                  maint,
+                  // bornes de validSave : un arrondi (gasoil à -0,0001 %) ne doit pas rendre la sauvegarde illisible
+                  bus: {
+                    z: Math.max(0, phys.z),
+                    laneOffset: clamp(phys.laneOffset, -20, 20),
+                    routeDir: phys.routeDir,
+                    fuel: clamp(phys.fuelPercent, 0, 100),
+                    battery: clamp(phys.drivetrain.battery, 0, 100),
+                    engineHealth: clamp(phys.drivetrain.engineHealth, 0, 100),
+                    clutchWear: clamp(phys.drivetrain.clutchWear, 0, 1),
+                    suspension: clamp(phys.suspensionHealth, 0, 100),
+                    odometerKm: Math.max(0, totalOdometerKm)
+                  },
+                  savedAt: new Date().toISOString()
+                });
+                cockpitMessage = `${formatClock(clock)} — dormi ${hours.toFixed(1).replace('.', ',')} h. ${saved ? 'Partie sauvegardée.' : 'Sauvegarde impossible (navigateur).'}`;
+              }
+            }
+          } else bedHold = 0;
+        }
+        // paupières et vue floue (le DOM n'est touché que quand ils changent)
+        const lidHeight = `${Math.round(drowsy.lids * 50)}%`;
+        if (lids[0].style.height !== lidHeight) for (const lid of lids) lid.style.height = lidHeight;
+        const blur = Math.round(blurPx(needs.fatigue, drowsy) * 10) / 10;
+        if (blur !== lastBlur) {
+          lastBlur = blur;
+          renderer.domElement.style.filter = blur > 0 ? `blur(${blur}px)` : '';
+        }
         const wetMsg = dead ? null : wetSelf(needs);
         if (wetMsg) cockpitMessage = wetMsg;
         const prevGesture = gesture;
@@ -2438,10 +2645,16 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
         footPrompt = '';
         nearShop = false;
         nearGarage = false;
+        nearBed = false;
         walkerMoving = false;
+        if (pendingDoor) {
+          pendingDoor = false;
+          home.toggleDoor();
+        }
+        home.update(dt, Math.max(0, lightsOn));
         if (onFoot) {
-          // mort, ou penché sur le moteur : on ne marche plus
-          const frozen = dead || engineMode.view;
+          // mort, penché sur le moteur ou les yeux fermés : on ne marche plus
+          const frozen = dead || engineMode.view || drowsy.closedLeft > 0;
           const fk = frozen ? NO_KEYS : keys;
           const fwd =
             (fk['KeyW'] || fk['KeyZ'] || fk['ArrowUp'] || (!frozen && tcRaw.throttle) ? 1 : 0) -
@@ -2455,7 +2668,13 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
             { forward: fwd, strafe, turn, run: Boolean(fk['ShiftLeft'] || fk['ShiftRight']) },
             dt,
             road,
-            { zMin: 4, zMax: routeLength - 4, tunnel: tunnelEnd > tunnelStart ? [tunnelStart, tunnelEnd] : null },
+            {
+              zMin: 4,
+              zMax: routeLength - 4,
+              tunnel: tunnelEnd > tunnelStart ? [tunnelStart, tunnelEnd] : null,
+              zones: [home.zone],
+              walls: home.walls()
+            },
             {
               x: taxibe.root.position.x + Math.sin(taxibe.root.rotation.y) * busBoxOff,
               z: taxibe.root.position.z + Math.cos(taxibe.root.rotation.y) * busBoxOff,
@@ -2469,7 +2688,12 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
           const pump = pumps.find((p) => Math.hypot(walker.x - p.frontX, walker.z - p.frontZ) < WALK.pumpReach);
           const shop = shops.find((s) => Math.hypot(walker.x - s.frontX, walker.z - s.frontZ) < WALK.shopReach);
           const garage = garages.find((s) => Math.hypot(walker.x - s.frontX, walker.z - s.frontZ) < WALK.shopReach);
-          if (pump) {
+          nearBed = home.nearBed(walker.x, walker.z);
+          if (nearBed) {
+            footPrompt = needs.fatigue < FATIGUE.minToSleep ? 'Pas sommeil pour l’instant' : 'Maintiens E : dormir (la partie est sauvegardée)';
+          } else if (home.nearDoor(walker.x, walker.z)) {
+            footPrompt = home.doorOpen ? 'E : fermer la porte' : 'E : ouvrir la porte';
+          } else if (pump) {
             const busNear = Math.hypot(taxibe.root.position.x - pump.x, taxibe.root.position.z - pump.z) < WALK.pumpHose;
             if (!busNear) footPrompt = 'Gare le taxi-be près de la pompe pour faire le plein';
             else if (phys.fuelPercent >= 99.5) footPrompt = 'Réservoir plein';
@@ -3227,7 +3451,7 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
 
           // Feux stop (freinage progressif ou arrêt en file) et clignotants
           const braking = car.accel < -0.6 || (car.currentSpeed < 0.25 && gap < 14);
-          rig.brakeMat.emissiveIntensity = braking ? 2.6 : isGolden ? 0.9 : 0.1;
+          rig.brakeMat.emissiveIntensity = braking ? 2.6 : 0.1 + 0.8 * Math.max(0, lightsOn);
           rig.blinkLeft.emissiveIntensity = car.blink === 1 && blinkOn ? 2.4 : 0;
           rig.blinkRight.emissiveIntensity = car.blink === -1 && blinkOn ? 2.4 : 0;
 
@@ -3606,7 +3830,7 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
           const lean = Math.max(0, -walker.pitch) * 0.17;
           camera.position.set(
             walker.x + Math.sin(walker.yaw) * lean,
-            road.getRoadY(walker.z) + WALK.eyeHeight - lean * 0.35 + (walkerMoving ? Math.sin(walker.bob) * 0.035 : 0),
+            groundY(walker.x, walker.z) + WALK.eyeHeight - lean * 0.35 + (walkerMoving ? Math.sin(walker.bob) * 0.035 : 0),
             walker.z + Math.cos(walker.yaw) * lean
           );
           camera.rotation.set(
@@ -3741,7 +3965,7 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
           gesture,
           dt,
           time: now * 0.001,
-          groundAt: (z) => road.getRoadY(z)
+          groundAt: (z) => groundY(walker.x, z)
         });
 
         pollution.update(dt, focusZ, phys.routeDir, weather.state.wind, renderer.domElement.height * 0.5);
@@ -3753,6 +3977,7 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
           Math.sin(totalYaw) * phys.vForward,
           Math.cos(totalYaw) * phys.vForward
         );
+        applyDaylight(); // lumière de l'heure, que la météo assombrit ensuite
         weather.update(dt, camera);
 
         const skyUniforms = (skyDome.material as THREE.ShaderMaterial).uniforms;
@@ -3765,9 +3990,10 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
           (mountainsFar.material as THREE.MeshBasicMaterial).color.copy(mountainBase[0]).lerp(scene.fog.color, fogK);
           (mountainsNear.material as THREE.MeshBasicMaterial).color.copy(mountainBase[1]).lerp(scene.fog.color, fogK);
         }
-        sunMesh.visible = weather.state.overcast < 0.72;
+        // disque caché quand l'astre est trop faible : soleil sous l'horizon, lune pas encore levée
+        sunMesh.visible = weather.state.overcast < 0.72 && daylight.sunI >= 0.4;
         scene.environmentIntensity =
-          (isGolden ? 0.9 : 1.0) * (0.45 + 0.55 * weather.state.sunMul) +
+          daylight.env * (0.45 + 0.55 * weather.state.sunMul) +
           weather.state.flash * 0.55;
 
         const wsWorldZ = phys.z + 2.1 * phys.routeDir;
@@ -3877,7 +4103,10 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
             weatherRain: weather.state.rain,
             headlightMode,
             engine: engineMode.telemetry(),
-            nearGarage
+            nearGarage,
+            clock: formatClock(clock),
+            fatigue: Math.round(needs.fatigue),
+            homeMeters: Math.round(Math.abs(home.frame.z - focusZ))
           });
         }
       } else {
@@ -3936,7 +4165,18 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
           maint: JSON.parse(JSON.stringify(maint)),
           battery: phys.drivetrain.battery,
           money: ariaryEarned,
-          roadX: road.getRoadX(onFoot ? walker.z : phys.z)
+          roadX: road.getRoadX(onFoot ? walker.z : phys.z),
+          day: clock.day,
+          hour: clock.hour,
+          fatigue: needs.fatigue,
+          lids: drowsy.lids,
+          home: {
+            ...home.frame,
+            door: toWorld(home.frame, HOME.front, 0),
+            doorOpen: home.doorOpen,
+            nearBed,
+            wake: home.wakeSpot()
+          }
         };
       },
       press(code) {
@@ -4001,6 +4241,7 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
       bloodPoolMat.dispose();
       bloodDropGeo.dispose();
       pollution.dispose();
+      for (const lid of lids) lid.remove();
       weather.dispose();
       weatherSystemRef.current = null;
       taxibe.windshieldRain.dispose();

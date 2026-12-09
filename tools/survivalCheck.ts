@@ -5,13 +5,22 @@
  *   npx esbuild tools/survivalCheck.ts --bundle --platform=node --outfile=survivalCheck.cjs && node survivalCheck.cjs
  */
 import {
+  blurPx,
   buy,
   consume,
   deathCause,
+  drowsyStep,
+  faint,
+  FATIGUE,
   FUEL_PRICE_PER_PERCENT,
   GESTURES,
   middleFinger,
+  newDrowsy,
   peeStep,
+  sleepHours,
+  sleepNeeds,
+  SLEEP_RATES,
+  tickFatigue,
   wetSelf,
   NEEDS_RATES,
   pumpFuel,
@@ -149,6 +158,80 @@ const bounds = { zMin: 0, zMax: 1000, tunnel: [400, 460] as [number, number] };
   n.stress = 3;
   middleFinger(n);
   check('Doigt d’honneur : stress en moins, jamais sous 0', n.stress === 0);
+}
+
+// --- fatigue, sommeil ---
+{
+  const calm = startingNeeds();
+  tickFatigue(calm, 10, { driving: false, night: false });
+  check('Fatigue : +4,5 % par heure de jeu, de jour, sans conduire', Math.abs(calm.fatigue - (FATIGUE.start + 10 * FATIGUE.perGameHour)) < 1e-9, `${calm.fatigue}`);
+  const night = startingNeeds();
+  tickFatigue(night, 10, { driving: true, night: true });
+  check('Plus vite au volant et la nuit', night.fatigue > calm.fatigue, `${night.fatigue.toFixed(1)} %`);
+  const toSleep = (FATIGUE.asleepAt - FATIGUE.start) / (FATIGUE.perGameHour * FATIGUE.drivingMult * FATIGUE.nightMult);
+  check('Une nuit entière au volant suffit à s’endormir', toSleep > 5 && toSleep < 10, `${toSleep.toFixed(1)} h de jeu`);
+  tickFatigue(night, 100, { driving: true, night: true });
+  check('La fatigue plafonne à 100 % et ne tue pas', night.fatigue === 100 && deathCause(night) === null);
+}
+{
+  const n = startingNeeds();
+  n.fatigue = FATIGUE.minToSleep - 1;
+  check('Pas sommeil sous le seuil', sleepHours(n) === 0);
+  n.fatigue = 100;
+  n.hunger = 10;
+  n.thirst = 10;
+  const h = sleepHours(n);
+  check('Épuisé, on dort 8 h', Math.abs(h - 8) < 1e-9, `${h} h`);
+  sleepNeeds(n, h);
+  check('Au réveil : reposé, faim et soif montées doucement',
+    n.fatigue === 0 && n.hunger === 10 + 8 * SLEEP_RATES.hunger && n.thirst === 10 + 8 * SLEEP_RATES.thirst,
+    `faim ${n.hunger}, soif ${n.thirst}`);
+  const hungry = startingNeeds();
+  hungry.fatigue = 100;
+  hungry.hunger = 80;
+  hungry.thirst = 10;
+  const hh = sleepHours(hungry);
+  sleepNeeds(hungry, hh);
+  check('La faim réveille avant de tuer', Math.abs(hh - 6) < 1e-9 && deathCause(hungry) === null && hungry.hunger <= 95, `${hh} h, faim ${hungry.hunger}`);
+  const out = startingNeeds();
+  out.fatigue = 100;
+  const lost = faint(out);
+  check('S’effondrer de fatigue fait perdre 2 h', lost === FATIGUE.faintHours && out.fatigue === 100 - lost * FATIGUE.recoverPerHour);
+}
+{
+  // hasard déterministe (LCG) : le banc donne le même résultat à chaque passage
+  const seeded = (seed: number) => () => (seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) / 4294967296;
+  const run = (fatigue: number) => {
+    const rand = seeded(42);
+    const d = newDrowsy();
+    const ev = { yawn: 0, microsleep: 0, asleep: 0 };
+    let maxLids = 0;
+    let twitchSec = 0;
+    let closedSec = 0;
+    const dt = 1 / 60;
+    for (let i = 0; i < 600 * 60; i++) {
+      const e = drowsyStep(d, fatigue, dt, rand);
+      if (e) ev[e]++;
+      maxLids = Math.max(maxLids, d.lids);
+      if (d.twitch !== 0) twitchSec += dt;
+      if (d.closedLeft > 0) closedSec += dt;
+    }
+    return { ev, maxLids, twitchSec, closedSec, blur: blurPx(fatigue, d) };
+  };
+  const fresh = run(40);
+  check('Reposé : ni bâillement, ni paupières, ni flou', fresh.ev.yawn === 0 && fresh.maxLids === 0 && fresh.blur === 0);
+  const yawny = run(60);
+  check('Fatigué : on bâille, sans fermer les yeux', yawny.ev.yawn >= 10 && yawny.ev.microsleep === 0 && yawny.maxLids < 0.6 && yawny.twitchSec === 0,
+    `${yawny.ev.yawn} bâillements en 10 min`);
+  const blurry = run(75);
+  check('Très fatigué : vue floue et coups de volant', blurry.blur > 0 && blurry.twitchSec > 0 && blurry.ev.microsleep === 0, `${blurry.twitchSec.toFixed(1)} s de coups de volant`);
+  const dozing = run(90);
+  check('Épuisé : micro-sommeils, les yeux se ferment',
+    dozing.ev.microsleep >= 15 && dozing.ev.asleep === 0 && dozing.maxLids > 0.9 && dozing.closedSec / 600 < 0.15,
+    `${dozing.ev.microsleep} micro-sommeils, yeux fermés ${((dozing.closedSec / 600) * 100).toFixed(0)} % du temps`);
+  const asleep = run(97);
+  check('À bout : on s’endort au volant plus d’un tiers du temps', asleep.ev.asleep >= 40 && asleep.closedSec / 600 > 0.33,
+    `${asleep.ev.asleep} endormissements, yeux fermés ${((asleep.closedSec / 600) * 100).toFixed(0)} % du temps`);
 }
 
 console.log(`${ok}/${total} vérifications passées`);

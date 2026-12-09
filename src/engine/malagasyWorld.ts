@@ -35,6 +35,7 @@ import {
   matStucco,
   matVertexColor,
   matWood,
+  nightGlow,
   PartBuilder,
   sharedGeo,
   worldUV
@@ -627,21 +628,22 @@ function buildContinuousRoadAndTerrain(
       const lamp = streetlampSlots().get('lamp')!;
       const poleMesh = new THREE.InstancedMesh(iron, matIron(), lampSpots.length);
       const lampHeadMesh = new THREE.InstancedMesh(lamp, matLamp(0xffcf8a, 3.2), lampSpots.length);
-      // flaques de lumière chaude au sol (Golden Hour) — billboard additif, pas de PointLight
-      const pool = isGolden
-        ? new THREE.InstancedMesh(
-            sharedGeo('lampPool', () => new THREE.PlaneGeometry(7, 7).rotateX(-Math.PI / 2)),
-            new THREE.MeshBasicMaterial({
-              map: glowTexture(),
-              color: 0xffa94d,
-              transparent: true,
-              opacity: 0.5,
-              blending: THREE.AdditiveBlending,
-              depthWrite: false
-            }),
-            lampSpots.length
-          )
-        : null;
+      // flaques de lumière chaude au sol, lampes allumées (applyTimeOfDay) — billboard additif, pas de PointLight
+      const pool = new THREE.InstancedMesh(
+        sharedGeo('lampPool', () => new THREE.PlaneGeometry(7, 7).rotateX(-Math.PI / 2)),
+        nightGlow(
+          new THREE.MeshBasicMaterial({
+            map: glowTexture(),
+            color: 0xffa94d,
+            transparent: true,
+            opacity: 0.5,
+            blending: THREE.AdditiveBlending,
+            depthWrite: false,
+            visible: isGolden
+          })
+        ),
+        lampSpots.length
+      );
       lampSpots.forEach((lp, i) => {
         dummy.rotation.order = 'YXZ';
         // la crosse (-X local) pointe vers la chaussée
@@ -651,24 +653,22 @@ function buildContinuousRoadAndTerrain(
         dummy.updateMatrix();
         poleMesh.setMatrixAt(i, dummy.matrix);
         lampHeadMesh.setMatrixAt(i, dummy.matrix);
-        if (pool) {
-          dummy.rotation.set(0, 0, 0);
-          dummy.position.set(lp.x - lp.side * 1.7, lp.y + 0.12, lp.z);
-          dummy.updateMatrix();
-          pool.setMatrixAt(i, dummy.matrix);
-        }
+        dummy.rotation.set(0, 0, 0);
+        dummy.position.set(lp.x - lp.side * 1.7, lp.y + 0.12, lp.z);
+        dummy.updateMatrix();
+        pool.setMatrixAt(i, dummy.matrix);
       });
       poleMesh.instanceMatrix.needsUpdate = true;
       lampHeadMesh.instanceMatrix.needsUpdate = true;
       poleMesh.castShadow = true;
       worldGroup.add(poleMesh, lampHeadMesh);
-      if (isGolden) {
-        // halos « corona » autour des lanternes, façon GTA : un seul Points additif pour toute la ligne
-        const halo = new THREE.Points(
-          new THREE.BufferGeometry().setAttribute(
-            'position',
-            new THREE.Float32BufferAttribute(lampSpots.flatMap((lp) => [lp.x - lp.side * 1.45, lp.y + 6.52, lp.z]), 3)
-          ),
+      // halos « corona » autour des lanternes, façon GTA : un seul Points additif pour toute la ligne
+      const halo = new THREE.Points(
+        new THREE.BufferGeometry().setAttribute(
+          'position',
+          new THREE.Float32BufferAttribute(lampSpots.flatMap((lp) => [lp.x - lp.side * 1.45, lp.y + 6.52, lp.z]), 3)
+        ),
+        nightGlow(
           new THREE.PointsMaterial({
             map: glowTexture(),
             color: 0xffc27a,
@@ -676,17 +676,16 @@ function buildContinuousRoadAndTerrain(
             transparent: true,
             opacity: 0.85,
             blending: THREE.AdditiveBlending,
-            depthWrite: false
+            depthWrite: false,
+            visible: isGolden
           })
-        );
-        halo.renderOrder = 2;
-        worldGroup.add(halo);
-      }
-      if (pool) {
-        pool.instanceMatrix.needsUpdate = true;
-        pool.renderOrder = 2;
-        worldGroup.add(pool);
-      }
+        )
+      );
+      halo.renderOrder = 2;
+      worldGroup.add(halo);
+      pool.instanceMatrix.needsUpdate = true;
+      pool.renderOrder = 2;
+      worldGroup.add(pool);
     }
   }
 

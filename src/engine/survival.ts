@@ -87,9 +87,45 @@ export interface Needs {
   stress: number;
   intoxication: number;
   bladder: number;
+  /** 0 reposé … 100 épuisé (tickFatigue, sleepNeeds) */
+  fatigue: number;
 }
 
-export const startingNeeds = (): Needs => ({ hunger: 30, thirst: 38, stress: 32, intoxication: 0, bladder: 20 });
+/**
+ * Fatigue : elle monte avec les heures de jeu, plus vite au volant et la nuit. Bâillements dès
+ * yawnAt, vue floue et coups de volant dès blurAt, micro-sommeils dès microSleepAt, et au-delà
+ * d'asleepAt on s'endort au volant. Elle ne tue pas : à 100 %, à l'arrêt, on s'effondre.
+ */
+export const FATIGUE = {
+  /** points par heure de jeu : reposé → épuisé en ~22 h, ~13 h la nuit au volant */
+  perGameHour: 4.5,
+  drivingMult: 1.3,
+  nightMult: 1.5,
+  start: 30,
+  yawnAt: 55,
+  blurAt: 70,
+  microSleepAt: 85,
+  asleepAt: 95,
+  /** fatigue effacée par heure de sommeil (8 h effacent 100 %) */
+  recoverPerHour: 12.5,
+  /** en dessous, on n'a pas sommeil */
+  minToSleep: 25,
+  maxSleepHours: 10,
+  /** heures perdues quand on s'effondre */
+  faintHours: 2
+} as const;
+
+/** Ce qui change par heure de sommeil (on a moins faim et soif en dormant qu'éveillé). */
+export const SLEEP_RATES = { hunger: 2.5, thirst: 3, bladder: 4, stress: -4, intoxication: -12 } as const;
+
+export const startingNeeds = (): Needs => ({
+  hunger: 30,
+  thirst: 38,
+  stress: 32,
+  intoxication: 0,
+  bladder: 20,
+  fatigue: FATIGUE.start
+});
 
 const clamp100 = (v: number) => Math.min(100, Math.max(0, v));
 
@@ -101,6 +137,123 @@ export function tickNeeds(n: Needs, dt: number, opts: { fast: boolean; walking: 
   n.intoxication = clamp100(n.intoxication - dt * NEEDS_RATES.intoxicationDecay);
   n.bladder = clamp100(n.bladder + dt * NEEDS_RATES.bladderPerSec);
   if (n.bladder >= NEEDS_RATES.warnAt) n.stress = clamp100(n.stress + dt * NEEDS_RATES.stressBladderUrgent);
+}
+
+/** Fait monter la fatigue de `gameHours` heures de jeu. */
+export function tickFatigue(n: Needs, gameHours: number, opts: { driving: boolean; night: boolean }): void {
+  const mult = (opts.driving ? FATIGUE.drivingMult : 1) * (opts.night ? FATIGUE.nightMult : 1);
+  n.fatigue = clamp100(n.fatigue + gameHours * FATIGUE.perGameHour * mult);
+}
+
+/**
+ * Heures de sommeil d'une nuit au lit : de quoi effacer la fatigue, mais on se réveille
+ * avant que la faim ou la soif n'atteignent 95 %. 0 si l'on n'a pas sommeil.
+ */
+export function sleepHours(n: Needs): number {
+  if (n.fatigue < FATIGUE.minToSleep) return 0;
+  return Math.max(
+    0,
+    Math.min(
+      n.fatigue / FATIGUE.recoverPerHour,
+      FATIGUE.maxSleepHours,
+      (95 - n.hunger) / SLEEP_RATES.hunger,
+      (95 - n.thirst) / SLEEP_RATES.thirst
+    )
+  );
+}
+
+/** Dort `hours` heures : la fatigue s'efface, faim, soif et vessie montent lentement. */
+export function sleepNeeds(n: Needs, hours: number): void {
+  n.fatigue = clamp100(n.fatigue - hours * FATIGUE.recoverPerHour);
+  n.hunger = clamp100(n.hunger + hours * SLEEP_RATES.hunger);
+  n.thirst = clamp100(n.thirst + hours * SLEEP_RATES.thirst);
+  n.bladder = clamp100(n.bladder + hours * SLEEP_RATES.bladder);
+  n.stress = clamp100(n.stress + hours * SLEEP_RATES.stress);
+  n.intoxication = clamp100(n.intoxication + hours * SLEEP_RATES.intoxication);
+}
+
+/** Effets de la fatigue en cours : paupières, bâillement, micro-sommeil, coup de volant. */
+export interface Drowsy {
+  /** 0 yeux ouverts … 1 fermés */
+  lids: number;
+  /** secondes d'yeux fermés restantes (micro-sommeil ou endormissement) */
+  closedLeft: number;
+  nextLapse: number;
+  yawnLeft: number;
+  nextYawn: number;
+  /** coup de volant involontaire : -1 droite, 1 gauche, 0 aucun */
+  twitch: -1 | 0 | 1;
+  twitchLeft: number;
+  nextTwitch: number;
+}
+
+export const newDrowsy = (): Drowsy => ({
+  lids: 0,
+  closedLeft: 0,
+  nextLapse: 6,
+  yawnLeft: 0,
+  nextYawn: 8,
+  twitch: 0,
+  twitchLeft: 0,
+  nextTwitch: 10
+});
+
+/** Avance les effets de fatigue de dt secondes ; renvoie l'événement à annoncer, ou null. */
+export function drowsyStep(
+  d: Drowsy,
+  fatigue: number,
+  dt: number,
+  rand: () => number
+): 'yawn' | 'microsleep' | 'asleep' | null {
+  let event: 'yawn' | 'microsleep' | 'asleep' | null = null;
+  d.closedLeft = Math.max(0, d.closedLeft - dt);
+  d.yawnLeft = Math.max(0, d.yawnLeft - dt);
+  d.twitchLeft = Math.max(0, d.twitchLeft - dt);
+  if (d.twitchLeft === 0) d.twitch = 0;
+  // plus on est fatigué, plus c'est fréquent (k : 0 au seuil, 1 à 100 %)
+  if (fatigue >= FATIGUE.yawnAt) {
+    d.nextYawn -= dt;
+    if (d.nextYawn <= 0 && d.closedLeft === 0) {
+      const k = (fatigue - FATIGUE.yawnAt) / (100 - FATIGUE.yawnAt);
+      d.yawnLeft = 2.2;
+      d.nextYawn = (20 + rand() * 30) * (1 - 0.6 * k);
+      event = 'yawn';
+    }
+  } else d.nextYawn = 8;
+  if (fatigue >= FATIGUE.blurAt) {
+    d.nextTwitch -= dt;
+    if (d.nextTwitch <= 0) {
+      d.twitch = rand() < 0.5 ? -1 : 1;
+      d.twitchLeft = 0.25 + rand() * 0.35;
+      d.nextTwitch = 7 + rand() * 14;
+    }
+  } else d.nextTwitch = 10;
+  if (fatigue >= FATIGUE.microSleepAt) {
+    d.nextLapse -= dt;
+    if (d.nextLapse <= 0) {
+      const deep = fatigue >= FATIGUE.asleepAt;
+      d.closedLeft = deep ? 2.5 + rand() * 1.5 : 0.6 + rand() * 0.8;
+      d.nextLapse = deep ? 5 + rand() * 6 : 10 + rand() * 16;
+      event = deep ? 'asleep' : 'microsleep';
+    }
+  } else d.nextLapse = 6;
+  const heavy = fatigue >= FATIGUE.blurAt ? 0.1 + ((fatigue - FATIGUE.blurAt) / (100 - FATIGUE.blurAt)) * 0.15 : 0;
+  const target = d.closedLeft > 0 ? 1 : d.yawnLeft > 0 ? 0.5 : heavy;
+  // les yeux se ferment vite et se rouvrent lentement
+  d.lids += (target - d.lids) * (1 - Math.exp(-(target > d.lids ? 9 : 3) * dt));
+  return event;
+}
+
+/** Flou de la vue (px) dû à la fatigue ; les larmes d'un bâillement brouillent un peu plus. */
+export function blurPx(fatigue: number, d: Drowsy): number {
+  const tired = fatigue >= FATIGUE.blurAt ? ((fatigue - FATIGUE.blurAt) / (100 - FATIGUE.blurAt)) * 2.4 : 0;
+  return tired + (d.yawnLeft > 0 ? 0.8 : 0);
+}
+
+/** On s'effondre de fatigue : quelques heures perdues au sol. Renvoie les heures écoulées. */
+export function faint(n: Needs): number {
+  sleepNeeds(n, FATIGUE.faintHours);
+  return FATIGUE.faintHours;
 }
 
 /** Vessie pleine : on se fait dessus (vessie vidée, gros stress). Renvoie le message, ou null. */

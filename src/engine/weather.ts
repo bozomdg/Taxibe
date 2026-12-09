@@ -177,6 +177,7 @@ export class WeatherSystem {
   private baseFogColor = new THREE.Color();
   /** -1 : hauteurs dégagées, +1 : cuvette urbaine chargée */
   private haze = 0;
+  private daylight = 1;
   private ownsFog = false;
   private baseBackground: THREE.Color | null = null;
 
@@ -373,6 +374,16 @@ export class WeatherSystem {
     if (this.baseBackground) this.baseBackground.copy(c);
   }
 
+  /** Densité de base du brouillard exponentiel (cycle jour/nuit : brume de l'aube). */
+  setBaseFogDensity(density: number): void {
+    if (this.baseFog.kind === 'exp2') this.baseFog.density = density;
+  }
+
+  /** 0 nuit … 1 jour : la nuit, le voile de brume urbaine et la pluie ne s'éclaircissent plus. */
+  setDaylight(k: number): void {
+    this.daylight = k;
+  }
+
   /** Si ton cycle jour/nuit change l'intensité des lumières, appelle ceci avec la nouvelle base. */
   setBaseLightIntensity(light: THREE.Light, intensity: number): void {
     this.baseIntensity.set(light, intensity);
@@ -521,7 +532,9 @@ export class WeatherSystem {
     }
     this.computeSkyColor(this.baseFogColor, _col);
     fog.color.copy(_col);
-    if (this.haze > 0) fog.color.lerp(_haze.setHex(0xb3a186).multiplyScalar(this.state.sunMul * 0.5 + 0.5), this.haze * 0.2);
+    if (this.haze > 0) {
+      fog.color.lerp(_haze.setHex(0xb3a186).multiplyScalar((this.state.sunMul * 0.5 + 0.5) * this.daylight), this.haze * 0.2);
+    }
     if (this.baseBackground && this.scene.background instanceof THREE.Color) {
       this.computeSkyColor(this.baseBackground, _col);
       this.scene.background.copy(_col);
@@ -569,6 +582,7 @@ export class WeatherSystem {
     u.uLen.value = 0.75 + Math.min(0.65, Math.hypot(vx, vz) * 0.045);
     u.uIntensity.value = s.rain;
     this.computeSkyColor(this.baseFogColor, _col);
-    (u.uColor.value as THREE.Color).copy(_col).lerp(WHITE, 0.55);
+    // la nuit, les gouttes ne sont plus des traînées blanches (seuls les phares les éclairent)
+    (u.uColor.value as THREE.Color).copy(_col).lerp(WHITE, 0.2 + 0.35 * this.daylight);
   }
 }

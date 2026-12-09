@@ -1,7 +1,9 @@
 /**
  * Le chauffeur à pied (sortie du taxi-be, façon My Summer Car) : marche en vue subjective
- * dans la rue de la ligne, entre les façades, sans traverser le taxi-be ; les voitures qui
- * roulent le renversent. Logique pure, testée par tools/onFootCheck.ts.
+ * dans la rue de la ligne, entre les façades, sans traverser le taxi-be ; on peut aussi entrer
+ * dans une parcelle hors de la rue (la cour et la maison, src/engine/home.ts) dont les murs
+ * arrêtent le pas ; les voitures qui roulent le renversent. Logique pure, testée par
+ * tools/survivalCheck.ts.
  */
 import type { RoadQuery } from './vehiclePhysics';
 
@@ -19,6 +21,8 @@ export const WALK = {
   tunnelCorridor: 4.4,
   /** marge autour de la caisse du taxi-be */
   busPad: 0.35,
+  /** rayon du chauffeur contre les murs d'une maison */
+  wallPad: 0.25,
   /** portée des interactions (m) */
   doorReach: 2.6,
   shopReach: 2.4,
@@ -57,10 +61,56 @@ export interface FootInput {
   run: boolean;
 }
 
+/**
+ * Parcelle hors de la rue où l'on peut marcher : un rectangle dans le repère de la route
+ * pris au droit de la parcelle (a : distance à l'axe côté `side`, l : le long de la route).
+ */
+export interface WalkZone {
+  /** point de l'axe de la route au droit de la parcelle, et cap de la route */
+  x: number;
+  z: number;
+  yaw: number;
+  side: -1 | 1;
+  /** de near (bord du trottoir marchable) à far (fond de la parcelle) */
+  near: number;
+  far: number;
+  halfLen: number;
+}
+
 export interface WalkBounds {
   zMin: number;
   zMax: number;
   tunnel: [number, number] | null;
+  zones?: WalkZone[];
+  /** murs et meubles (boîtes orientées, comme la caisse du taxi-be) */
+  walls?: BusBox[];
+}
+
+/** (a, l) d'un point dans le repère d'une parcelle. */
+export function zoneLocal(p: { x: number; z: number }, zn: WalkZone): { a: number; l: number } {
+  const dx = p.x - zn.x;
+  const dz = p.z - zn.z;
+  const c = Math.cos(zn.yaw);
+  const s = Math.sin(zn.yaw);
+  return { a: zn.side * (dx * c - dz * s), l: dx * s + dz * c };
+}
+
+/** Le point est-il dans la parcelle (au-delà du trottoir) ? */
+export function inZone(p: { x: number; z: number }, zn: WalkZone): boolean {
+  const { a, l } = zoneLocal(p, zn);
+  return a > zn.near && a <= zn.far && Math.abs(l) <= zn.halfLen;
+}
+
+/** Ramène dans la parcelle par le fond et les côtés ; le côté rue reste ouvert. */
+function clampToZone(p: { x: number; z: number }, zn: WalkZone): void {
+  const r = zoneLocal(p, zn);
+  const a = Math.min(r.a, zn.far);
+  const l = Math.min(zn.halfLen, Math.max(-zn.halfLen, r.l));
+  const lx = zn.side * a;
+  const c = Math.cos(zn.yaw);
+  const s = Math.sin(zn.yaw);
+  p.x = zn.x + lx * c + l * s;
+  p.z = zn.z - lx * s + l * c;
 }
 
 /** Repousse un point hors de la caisse orientée du taxi-be ; vrai s'il était dedans. */
@@ -84,8 +134,9 @@ export function pushOutOfBox(p: { x: number; z: number }, b: BusBox, pad: number
   return true;
 }
 
-/** Un pas de marche : déplacement, bornes de la rue, collision avec le taxi-be. */
+/** Un pas de marche : déplacement, bornes de la rue (ou de la parcelle), murs, collision avec le taxi-be. */
 export function walkStep(w: Walker, input: FootInput, dt: number, road: RoadQuery, bounds: WalkBounds, bus: BusBox): void {
+  const from = { x: w.x, z: w.z };
   w.yaw += input.turn * WALK.turnRate * dt;
   const fx = Math.sin(w.yaw);
   const fz = Math.cos(w.yaw);
@@ -103,10 +154,19 @@ export function walkStep(w: Walker, input: FootInput, dt: number, road: RoadQuer
   if (len > 0.01) w.bob += speed * dt * 4.2;
 
   w.z = Math.min(bounds.zMax, Math.max(bounds.zMin, w.z));
-  const inTunnel = bounds.tunnel !== null && w.z > bounds.tunnel[0] && w.z < bounds.tunnel[1];
-  const half = inTunnel ? WALK.tunnelCorridor : WALK.corridor;
-  const cx = road.getRoadX(w.z);
-  w.x = Math.min(cx + half, Math.max(cx - half, w.x));
+  const zones = bounds.zones ?? [];
+  if (!zones.some((zn) => inZone(w, zn))) {
+    // sorti d'une parcelle par le fond ou un côté : on y reste ; sinon, la rue entre les façades
+    const was = zones.find((zn) => inZone(from, zn));
+    if (was) clampToZone(w, was);
+    else {
+      const inTunnel = bounds.tunnel !== null && w.z > bounds.tunnel[0] && w.z < bounds.tunnel[1];
+      const half = inTunnel ? WALK.tunnelCorridor : WALK.corridor;
+      const cx = road.getRoadX(w.z);
+      w.x = Math.min(cx + half, Math.max(cx - half, w.x));
+    }
+  }
+  for (const b of bounds.walls ?? []) pushOutOfBox(w, b, WALK.wallPad);
   pushOutOfBox(w, bus);
 }
 

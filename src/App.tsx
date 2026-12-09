@@ -1,4 +1,4 @@
-import { useState, useCallback, useEffect, useRef } from 'react';
+import { useState, useCallback, useEffect, useMemo, useRef } from 'react';
 import {
   Volume2,
   VolumeX,
@@ -35,7 +35,9 @@ import { TaxibeRadio } from './components/TaxibeRadio';
 import { GpsTracker } from './components/GpsTracker';
 import { DrivingControlsCard } from './components/DrivingControlsCard';
 import { sendKey } from './hook';
-import { DEATH_TEXT, NEEDS_RATES, SHOP_ITEMS, type ItemId } from './engine/survival';
+import { DEATH_TEXT, FATIGUE, NEEDS_RATES, SHOP_ITEMS, type ItemId } from './engine/survival';
+import { formatClock } from './engine/gameClock';
+import { readSave, type SaveData } from './engine/saveGame';
 import { NO_ENGINE } from './engine/engineMode';
 import { PARTS, RECHARGE_PRICE, type PartId } from './engine/maintenance';
 import { WEATHER_LABELS, type WeatherKind } from './engine/weather';
@@ -142,6 +144,14 @@ function driveWarningsOf(telemetry: TelemetryState): DriveWarning[] {
     out.push({
       text: `Envie pressante (${telemetry.bladder} %) : ${telemetry.onFoot ? 'maintiens U pour faire pipi' : 'arrête-toi, sors (Entrée) et maintiens U'}`,
       level: telemetry.bladder >= NEEDS_RATES.dangerAt ? 'danger' : 'warn'
+    });
+  }
+  if (telemetry.fatigue >= FATIGUE.blurAt) {
+    out.push({
+      text: `Épuisé (${telemetry.fatigue} %) : ${
+        telemetry.homeMeters < 20 ? 'va te coucher (E maintenu près du lit)' : `rentre dormir, ta maison est à ${telemetry.homeMeters} m`
+      }`,
+      level: telemetry.fatigue >= FATIGUE.microSleepAt ? 'danger' : 'warn'
     });
   }
   const rank = { danger: 0, warn: 1, info: 2 };
@@ -357,7 +367,10 @@ export function App() {
     weatherRain: 0,
     headlightMode: 0,
     engine: NO_ENGINE,
-    nearGarage: false
+    nearGarage: false,
+    clock: 'Jour 1, 17:30',
+    fatigue: FATIGUE.start,
+    homeMeters: 0
   });
 
   const handleTelemetryUpdate = useCallback((newState: TelemetryState) => {
@@ -373,10 +386,25 @@ export function App() {
     if (!telemetry.nearGarage) setPartsShopOpen(false);
   }, [telemetry.nearGarage]);
   const partsShopVisible = partsShopOpen && telemetry.nearGarage && !telemetry.deathCause;
-  const restart = () => {
+  // partie reprise de la sauvegarde (lue au montage du canvas) ; null : nouvelle partie
+  const [resume, setResume] = useState<SaveData | null>(null);
+  /** Nouvelle partie (canvas remonté), ou reprise de `from`. */
+  const restart = (from: SaveData | null = null) => {
     setShopOpen(false);
+    setResume(from);
     setTelemetry((t) => ({ ...t, deathCause: null, onFoot: false, footPrompt: '', nearShop: false }));
     setRunId((r) => r + 1);
+  };
+  // sauvegarde relue à chaque ouverture du menu (elle s'écrit quand on se couche)
+  const save = useMemo(() => (panel ? readSave(localStorage) : null), [panel]);
+  const saveLine = save && TAXIBE_LINES.find((l) => l.id === save.lineId);
+  const saveVehicle = save && TAXIBE_VEHICLES.find((v) => v.id === save.vehicleId);
+  const continueSave = () => {
+    if (!save || !saveLine || !saveVehicle) return;
+    setSelectedLine(saveLine);
+    setSelectedVehicle(saveVehicle);
+    setPanel(null);
+    restart(save);
   };
   const toggleFoot = () => {
     sendKey('Enter', true);
@@ -458,6 +486,7 @@ export function App() {
         ps2Filter={ps2Filter}
         shopRequest={shopRequest}
         garageRequest={partsRequest}
+        resume={resume}
       />
 
       {/* À pied : point de visée et ce qu'on peut faire ici */}
@@ -613,7 +642,7 @@ export function App() {
           <p className="text-3xl font-extrabold">Fin de service</p>
           <p className="max-w-md text-base">{DEATH_TEXT[telemetry.deathCause]}</p>
           <p className="text-sm text-[#C9BCAD] tabular-nums">Recette perdue : {telemetry.ariaryEarned.toLocaleString('fr-FR')} Ar</p>
-          <button data-act="restart" onClick={restart} className="cursor-pointer rounded-md bg-[#F4A236] px-4 py-2 font-bold text-[#221812]">
+          <button data-act="restart" onClick={() => restart()} className="cursor-pointer rounded-md bg-[#F4A236] px-4 py-2 font-bold text-[#221812]">
             Recommencer
           </button>
         </div>
@@ -725,6 +754,9 @@ export function App() {
           {/* Recette, places, et les commandes d'écran */}
           <div className="pointer-events-auto col-start-3 row-start-1 flex flex-col items-end gap-2">
             <div className="hud flex items-baseline gap-4 whitespace-nowrap px-3 py-1.5 tabular-nums">
+              <span className="text-sm font-semibold text-[#F4EDE1]" title="Heure (1 h de jeu = 5 min)">
+                {telemetry.clock}
+              </span>
               <span className="text-lg font-bold text-[#F4A236]" title="Recette (versement)">
                 {telemetry.ariaryEarned.toLocaleString('fr-FR')} Ar
               </span>
@@ -779,6 +811,11 @@ export function App() {
           </nav>
           <div className="min-h-0 overflow-y-auto p-3">
             <div hidden={panel !== 'reglages'} className="space-y-3">
+              {save && saveLine && saveVehicle && (
+                <button data-act="continue" onClick={continueSave} className={`w-full ${choice(false)}`}>
+                  Continuer la partie sauvegardée : {formatClock(save)}, {saveLine.number}
+                </button>
+              )}
               <button
                 onClick={() => {
                   setPanel(null);
@@ -796,10 +833,26 @@ export function App() {
                 </div>
               </fieldset>
               <fieldset>
-                <legend className="mb-1 text-xs text-[#C9BCAD]">Lumière</legend>
+                <legend className="mb-1 text-xs text-[#C9BCAD]">Heure de départ (nouvelle partie)</legend>
                 <div className="flex gap-1">
-                  <button data-act="golden" onClick={() => setTimeOfDay('golden')} className={choice(timeOfDay === 'golden')}>Coucher de soleil</button>
-                  <button data-act="midday" onClick={() => setTimeOfDay('midday')} className={choice(timeOfDay === 'midday')}>Midi</button>
+                  {(
+                    [
+                      ['golden', '17 h 30, coucher de soleil'],
+                      ['midday', 'Midi']
+                    ] as const
+                  ).map(([id, label]) => (
+                    <button
+                      key={id}
+                      data-act={id}
+                      onClick={() => {
+                        setResume(null);
+                        setTimeOfDay(id);
+                      }}
+                      className={choice(timeOfDay === id)}
+                    >
+                      {label}
+                    </button>
+                  ))}
                 </div>
               </fieldset>
               <fieldset>
@@ -851,7 +904,8 @@ export function App() {
               <div className="border-t border-white/10 pt-3">
                 <div className="text-xs text-[#C9BCAD] tabular-nums">
                   Chauffeur : faim {telemetry.hunger} %, soif {telemetry.thirst} %, vessie {telemetry.bladder} %, stress{' '}
-                  {telemetry.stress} %, ivresse {telemetry.intoxication} %. À pied : U pipi, G doigt d’honneur (stress −).
+                  {telemetry.stress} %, ivresse {telemetry.intoxication} %, fatigue {telemetry.fatigue} % (maison à{' '}
+                  {telemetry.homeMeters} m). À pied : U pipi, G doigt d’honneur (stress −).
                 </div>
                 <div className="mt-2 flex flex-wrap gap-1">
                   {(
@@ -1016,21 +1070,22 @@ export function App() {
                   {assistMode ? 'Assistée' : 'Manuelle'}
                 </button>
               </div>
-              <div className="mt-1.5 grid grid-cols-3 gap-3 text-[11px] text-[#C9BCAD]">
+              <div className="mt-1.5 grid grid-cols-2 gap-x-3 gap-y-1 text-[11px] text-[#C9BCAD]">
                 {(
                   [
-                    ['Faim', telemetry.hunger, 'à 100 %, le chauffeur meurt'],
-                    ['Soif', telemetry.thirst, 'à 100 %, le chauffeur meurt'],
-                    ['Vessie', telemetry.bladder, 'à pied, U pour faire pipi ; à 100 %, on se fait dessus']
+                    ['Faim', telemetry.hunger, 'à 100 %, le chauffeur meurt', NEEDS_RATES.warnAt],
+                    ['Soif', telemetry.thirst, 'à 100 %, le chauffeur meurt', NEEDS_RATES.warnAt],
+                    ['Vessie', telemetry.bladder, 'à pied, U pour faire pipi ; à 100 %, on se fait dessus', NEEDS_RATES.warnAt],
+                    ['Fatigue', telemetry.fatigue, 'monte avec les heures, plus vite au volant et la nuit ; dors dans ton lit (E maintenu)', FATIGUE.blurAt]
                   ] as const
-                ).map(([label, value, hint]) => (
+                ).map(([label, value, hint, warnAt]) => (
                   <div key={label} title={`${label} : ${value} % (${hint})`}>
                     <div className="flex justify-between">
                       <span>{label}</span>
-                      <span className={value >= NEEDS_RATES.warnAt ? 'font-bold text-[#FF8A8D]' : 'text-[#F4EDE1]'}>{value} %</span>
+                      <span className={value >= warnAt ? 'font-bold text-[#FF8A8D]' : 'text-[#F4EDE1]'}>{value} %</span>
                     </div>
                     <div className="mt-0.5 h-1 overflow-hidden rounded-full bg-black/50">
-                      <div className="h-full" style={{ width: `${value}%`, backgroundColor: value >= NEEDS_RATES.warnAt ? '#E5484D' : '#C9A26B' }} />
+                      <div className="h-full" style={{ width: `${value}%`, backgroundColor: value >= warnAt ? '#E5484D' : '#C9A26B' }} />
                     </div>
                   </div>
                 ))}
@@ -1050,9 +1105,15 @@ export function App() {
         isOpen={isGarageOpen}
         onClose={() => setIsGarageOpen(false)}
         selectedLine={selectedLine}
-        onSelectLine={(line) => setSelectedLine(line)}
+        onSelectLine={(line) => {
+          setResume(null);
+          setSelectedLine(line);
+        }}
         selectedVehicle={selectedVehicle}
-        onSelectVehicle={(v) => setSelectedVehicle(v)}
+        onSelectVehicle={(v) => {
+          setResume(null);
+          setSelectedVehicle(v);
+        }}
       />
     </div>
   );

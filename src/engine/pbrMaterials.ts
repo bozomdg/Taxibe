@@ -727,7 +727,7 @@ export const matCarGlass = () =>
     })
   );
 
-/** Optiques (lampadaires, phares) allumées en Golden Hour. */
+/** Optiques (lampadaires, phares) allumées la nuit et au coucher du soleil (applyTimeOfDay). */
 export const matLamp = (hex: number, intensity = 2.2) =>
   cached(`lamp:${hex}:${intensity}`, () => {
     const m = new THREE.MeshStandardMaterial({ color: hex, emissive: hex, emissiveIntensity: 0.15, roughness: 0.2 });
@@ -735,11 +735,31 @@ export const matLamp = (hex: number, intensity = 2.2) =>
     return m;
   });
 
-/** Active / éteint l'éclairage artificiel (fenêtres, échoppes, lampadaires, phares). */
-export function applyTimeOfDay(isGolden: boolean) {
+/** Halos additifs qui n'existent que lampes allumées (flaques de lumière, coronas, phares du trafic). */
+// shortcut: jamais vidée, chaque relance de partie y ajoute les 2 halos neufs de malagasyWorld, les mettre en cache si l'on relance souvent.
+const nightGlows: { mat: THREE.Material; opacity: number }[] = [];
+
+/** Inscrit un halo : son opacité suit l'éclairage public (applyTimeOfDay). */
+export function nightGlow<M extends THREE.Material>(mat: M): M {
+  if (!nightGlows.some((g) => g.mat === mat)) nightGlows.push({ mat, opacity: mat.opacity });
+  return mat;
+}
+
+/**
+ * Allume (1) ou éteint (0) l'éclairage artificiel : fenêtres, échoppes, lampadaires, halos.
+ * L'horloge du jeu (gameClock.ts) passe par les valeurs intermédiaires à l'aube et au crépuscule.
+ */
+export function applyTimeOfDay(lightsOn: number) {
+  const k = Math.min(1, Math.max(0, lightsOn));
   for (const { mat, intensity } of litMaterials) {
+    // optique de lampe éteinte : reste un peu visible ; vitre éteinte : rien
     const lamp = mat.color.getHex() === mat.emissive.getHex();
-    mat.emissiveIntensity = isGolden ? intensity : lamp ? 0.15 : 0;
+    const off = lamp ? 0.15 : 0;
+    mat.emissiveIntensity = off + (intensity - off) * k;
+  }
+  for (const { mat, opacity } of nightGlows) {
+    mat.opacity = opacity * k;
+    mat.visible = k > 0.02;
   }
 }
 
