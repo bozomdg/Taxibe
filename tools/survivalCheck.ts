@@ -9,6 +9,10 @@ import {
   consume,
   deathCause,
   FUEL_PRICE_PER_PERCENT,
+  GESTURES,
+  middleFinger,
+  peeStep,
+  wetSelf,
   NEEDS_RATES,
   pumpFuel,
   SHOP_ITEMS,
@@ -119,6 +123,32 @@ const bounds = { zMin: 0, zMax: 1000, tunnel: [400, 460] as [number, number] };
   check('Une voiture lancée renverse le piéton', carHitsWalker(0.3, 10.5, 0, 10, 1, 2, 2, 0.9, 8));
   check('Une voiture à l’arrêt ne tue pas', !carHitsWalker(0.3, 10.5, 0, 10, 1, 2, 2, 0.9, 0.5));
   check('Le piéton sur le trottoir est épargné', !carHitsWalker(6, 10, 3, 10, -1, 2, 2, 0.9, 8));
+}
+
+// --- vessie, pipi, doigt d'honneur ---
+{
+  const n = startingNeeds();
+  const inv = startingInventory();
+  const b0 = n.bladder;
+  consume('rano', inv, n);
+  check('Boire remplit la vessie', n.bladder > b0, `${b0} → ${n.bladder}`);
+  n.bladder = 99.9;
+  const s0 = n.stress;
+  tickNeeds(n, 10, { fast: false, walking: false });
+  check('Vessie pleine : l’envie stresse', n.stress > s0 + 10 * NEEDS_RATES.stressCalm);
+  const msg = wetSelf(n);
+  check('À 100 %, on se fait dessus (vessie vidée, stress en plus)', msg !== null && n.bladder === 0 && n.stress >= s0 + GESTURES.wetStress);
+  check('Sinon, rien', wetSelf(n) === null);
+  n.bladder = 70;
+  n.stress = 50;
+  let t = 0;
+  while (peeStep(n, 0.1)) t += 0.1;
+  check('Pipi : la vessie se vide en quelques secondes', n.bladder === 0 && t > 3 && t < 8, `${t.toFixed(1)} s`);
+  check('Pipi détend', n.stress < 50);
+  check('Vessie vide : plus de pipi', !peeStep(n, 0.1));
+  n.stress = 3;
+  middleFinger(n);
+  check('Doigt d’honneur : stress en moins, jamais sous 0', n.stress === 0);
 }
 
 console.log(`${ok}/${total} vérifications passées`);

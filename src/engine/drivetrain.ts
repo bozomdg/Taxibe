@@ -28,6 +28,10 @@ export type GearLabel = 'R' | 'N' | '1' | '2' | '3' | '4' | '5';
 export const GEAR_ORDER: GearPosition[] = [-1, 0, 1, 2, 3, 4, 5];
 /** Température ambiante (Antananarivo, hautes terres) : moteur froid au démarrage. */
 export const AMBIENT_TEMP_C = 28;
+const NEUTRAL_FX: DrivetrainFx = {
+  powerMult: 1, crankStrength: 1, startDelay: 0, heatMult: 1, coolMult: 1, chargePerSec: 0,
+  drainPerSec: 0, healthWearPerSec: 0, clutchMult: 1, noRun: false, starve: false
+};
 
 export interface DrivetrainSpec {
   /** Ralenti cible à chaud (tr/min) */
@@ -62,7 +66,50 @@ export interface DrivetrainSpec {
   tankLiters: number;
 }
 
+/**
+ * Effets de l'entretien (src/engine/maintenance.ts) sur la chaîne cinématique.
+ * Valeurs neutres = comportement d'origine : un état sans `fx` roule comme avant.
+ */
+export interface DrivetrainFx {
+  /** 0..1.1 : multiplie le couple moteur (injecteurs, filtres…) */
+  powerMult: number;
+  /** 0..1 : batterie × démarreur ; sous 0,2 le moteur ne se lance plus */
+  crankStrength: number;
+  /** secondes de lancement en plus avant que le moteur parte */
+  startDelay: number;
+  /** multiplie la chaleur produite / l'évacuation de chaleur */
+  heatMult: number;
+  coolMult: number;
+  /** % de batterie rendus par seconde à 1 500 tr/min (alternateur) et consommés moteur tournant */
+  chargePerSec: number;
+  drainPerSec: number;
+  /** points de santé perdus par seconde moteur tournant (huile usée, filtre à air absent…) */
+  healthWearPerSec: number;
+  /** multiplie le couple que l'embrayage transmet (0 = embrayage absent) */
+  clutchMult: number;
+  /** pièce vitale absente : le moteur lance mais ne démarre pas, et cale s'il tournait */
+  noRun: boolean;
+  /** filtre à gazole colmaté : le moteur manque de carburant */
+  starve: boolean;
+}
+
+export const neutralFx = (): DrivetrainFx => ({
+  powerMult: 1,
+  crankStrength: 1,
+  startDelay: 0,
+  heatMult: 1,
+  coolMult: 1,
+  chargePerSec: 0,
+  drainPerSec: 0,
+  healthWearPerSec: 0,
+  clutchMult: 1,
+  noRun: false,
+  starve: false
+});
+
 export interface DrivetrainState {
+  /** posé chaque image par l'entretien ; absent = neutre */
+  fx?: DrivetrainFx;
   engineState: EngineState;
   rpm: number;
   gearIndex: GearPosition;
@@ -158,6 +205,7 @@ export interface DrivetrainStepResult {
 
 export function createDrivetrainState(): DrivetrainState {
   return {
+    fx: neutralFx(),
     engineState: 'off',
     rpm: 0,
     gearIndex: 0,
@@ -251,6 +299,7 @@ function engineTorqueAt(
     healthMult *
     coldMult *
     overheatMult *
+    (state.fx?.powerMult ?? 1) *
     chokeBoost *
     (1 - 0.55 * flooding) *
     (0.26 + 0.74 * THREE.MathUtils.clamp(throttle, 0, 1));
@@ -378,9 +427,15 @@ export function stepDrivetrain(
   state.choke = THREE.MathUtils.clamp(inputs.choke, 0, 1);
   state.grindTimer = Math.max(0, state.grindTimer - dt);
 
+  const fx = state.fx ?? NEUTRAL_FX;
+  // filtre à gazole colmaté : même effet qu'un réservoir qui se vide
+  fuelAvailable = fuelAvailable && !fx.starve;
+  // démarreur / batterie faibles : le moteur est lancé plus mollement
+  const crankScale = 0.45 + 0.55 * THREE.MathUtils.clamp(fx.crankStrength, 0, 1);
+
   const ratio = totalRatioFor(spec, state.gearIndex);
   const engagement = clutchEngagementOfPedal(state.clutchPedal);
-  const capacity = spec.clutchCapacityNm * (1 - 0.5 * state.clutchWear);
+  const capacity = spec.clutchCapacityNm * (1 - 0.5 * state.clutchWear) * fx.clutchMult;
 
   // 1. Contact / démarreur -------------------------------------------------
   const keyHeld = inputs.key;
@@ -394,7 +449,7 @@ export function stepDrivetrain(
       state.ignitionHoldTimer = 0;
     }
   } else if (keyHeld && state.engineState !== 'cranking') {
-    if (state.battery < 4) {
+    if (state.battery < 4 || fx.crankStrength < 0.2) {
       events.flatBattery = true;
     } else if (!fuelAvailable) {
       events.noFuel = true;
@@ -450,7 +505,7 @@ export function stepDrivetrain(
 
   // 4. Dynamique du vilebrequin -------------------------------------------
   if (state.engineState === 'cranking') {
-    const crankTarget = (spec.starterRpm * Math.PI) / 30;
+    const crankTarget = (spec.starterRpm * crankScale * Math.PI) / 30;
     // Démarreur : moteur électrique raide qui entraîne le vilebrequin.
     crankTorque = (crankTarget - engOmega) * 9 - frictionTorque(state.rpm, spec) * 0.5;
   }
@@ -472,10 +527,10 @@ export function stepDrivetrain(
     } else if (needsChoke) {
       events.needsChoke = true;
       if (state.crankTimer > 1.6) state.crankTimer = 0; // ça ne prendra pas : tirez le starter
-    } else if (state.rpm > spec.starterRpm * 0.85) {
-      const needed = 0.45 + (state.flooded ? 0.9 : 0) * (1 - 0.6 * throttle);
+    } else if (state.rpm > spec.starterRpm * crankScale * 0.85) {
+      const needed = 0.45 + fx.startDelay + (state.flooded ? 0.9 : 0) * (1 - 0.6 * throttle);
       const floodedOkToStart = !state.flooded || throttle > 0.6;
-      if (state.crankTimer >= needed && floodedOkToStart) {
+      if (state.crankTimer >= needed && floodedOkToStart && !fx.noRun) {
         state.engineState = 'running';
         state.crankTimer = 0;
         state.runTimer = 0;
@@ -499,6 +554,12 @@ export function stepDrivetrain(
   }
 
   // 5. Calage --------------------------------------------------------------
+  if (state.engineState === 'running' && fx.noRun) {
+    // injecteurs, batterie… démontés moteur tournant : il s'arrête net
+    state.engineState = 'stalled';
+    state.stallTimer = 0;
+    events.stalled = true;
+  }
   if (state.engineState === 'running') {
     state.runTimer += dt;
     const stallRpm =
@@ -580,10 +641,17 @@ export function stepDrivetrain(
   // Charge (passagers, galerie de toit) : le moteur chauffe plus vite à plein régime.
   const heat = engineOn
     ? (0.5 + 1.5 * throttle * (0.35 + 0.65 * rpmNorm) + 0.5 * rpmNorm) *
-      (1 + THREE.MathUtils.clamp(loadNorm, 0, 1) * 0.3)
+      (1 + THREE.MathUtils.clamp(loadNorm, 0, 1) * 0.3) *
+      fx.heatMult
     : 0;
   const airflow = THREE.MathUtils.clamp(Math.abs(wheelOmega * spec.wheelRadius) / 13, 0, 1);
-  const cooling = (0.016 + 0.011 * airflow) * Math.max(0, state.coolantTemp - AMBIENT_TEMP_C);
+  const cooling = (0.016 + 0.011 * airflow) * Math.max(0, state.coolantTemp - AMBIENT_TEMP_C) * fx.coolMult;
+  if (engineOn) {
+    // alternateur : recharge selon le régime ; moteur tournant l'allumage et les phares tirent sur la batterie
+    const charge = fx.chargePerSec * THREE.MathUtils.clamp(state.rpm / 1500, 0, 1);
+    state.battery = THREE.MathUtils.clamp(state.battery + (charge - fx.drainPerSec) * dt, 0, 100);
+    state.engineHealth = Math.max(0, state.engineHealth - fx.healthWearPerSec * dt);
+  }
   state.coolantTemp = THREE.MathUtils.clamp(state.coolantTemp + (heat - cooling) * dt, AMBIENT_TEMP_C, 132);
 
   if (rpmNorm > 1) {

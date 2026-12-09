@@ -195,6 +195,44 @@ const matPumpSign = () =>
     c.fillText('GASOIL', 128, 50);
   }, { roughness: 0.7 });
 
+/** Garage de pièces à côté d'une station : tôle, pneus empilés, bidons, établi avec un moteur ; tout en couleurs de sommets. */
+const garageGeo = () =>
+  sharedGeo('garage', () => {
+    const pb = new PartBuilder();
+    const add = (g: THREE.BufferGeometry, pos: [number, number, number], color: number, rot: [number, number, number] = [0, 0, 0]) =>
+      pb.add('g', g, pos, rot, [1, 1, 1], { color });
+    // l'atelier est peu profond : le chauffeur à pied se tient à ~1 m devant les poteaux, pas dessous
+    add(new THREE.BoxGeometry(2.0, 0.1, 3.4), [0.55, 0.05, 0], 0x8d8a84);
+    add(new THREE.BoxGeometry(0.12, 2.4, 3.4), [1.5, 1.25, 0], 0x9aa3a8);
+    for (const sz of [-1, 1]) add(new THREE.BoxGeometry(1.75, 2.4, 0.1), [0.62, 1.25, sz * 1.65], 0x8f989d);
+    add(new THREE.BoxGeometry(2.2, 0.06, 3.9), [0.6, 2.55, 0], 0x7a3f2b, [0, 0, 0.1]);
+    for (const sz of [-1, 1]) add(new THREE.CylinderGeometry(0.05, 0.05, 2.5, 6), [-0.25, 1.25, sz * 1.7], 0x3a3a3a);
+    // pneus empilés, bidons, établi et un moteur d'occasion dessus
+    for (const [pz, n] of [[0.9, 4], [1.3, 3], [-1.15, 3]] as const) {
+      for (let k = 0; k < n; k++) add(new THREE.CylinderGeometry(0.34, 0.34, 0.22, 10), [0.4, 0.21 + k * 0.22, pz], 0x1b1b1d);
+    }
+    add(new THREE.CylinderGeometry(0.27, 0.27, 0.8, 9), [1.1, 0.5, -1.2], 0x2f6db5);
+    add(new THREE.CylinderGeometry(0.27, 0.27, 0.8, 9), [1.1, 0.5, -0.6], 0xc62f25);
+    add(new THREE.BoxGeometry(0.7, 0.9, 1.5), [1.0, 0.55, 0.2], 0x7b5a3c);
+    add(new THREE.BoxGeometry(0.5, 0.36, 0.8), [1.0, 1.2, 0.2], 0x74787a);
+    add(new THREE.BoxGeometry(0.46, 0.08, 0.7), [1.0, 1.42, 0.2], 0xc2c6c9);
+    return pb.build().get('g')!;
+  });
+
+/** Panneau « GARAGE · PIÈCES » au-dessus de l'atelier. */
+const matGarageSign = () =>
+  canvasMaterial('garageSign', 512, 96, (c) => {
+    c.fillStyle = '#1d4f91';
+    c.fillRect(0, 0, 512, 96);
+    c.fillStyle = '#fff6e0';
+    c.fillRect(8, 8, 496, 80);
+    c.fillStyle = '#1d4f91';
+    c.font = 'bold 46px "Trebuchet MS", sans-serif';
+    c.textAlign = 'center';
+    c.textBaseline = 'middle';
+    c.fillText('GARAGE · PIÈCES', 256, 50);
+  }, { roughness: 0.7 });
+
 export interface PotholeVisual {
   zPos: number;
   xPos: number;
@@ -1086,6 +1124,8 @@ export function buildMalagasyWorld(
   /** épiceries et stations GASOIL de la ligne (chauffeur à pied) */
   shops: ServicePoint[];
   pumps: ServicePoint[];
+  /** garages de pièces (un à côté de chaque station) */
+  garages: ServicePoint[];
   /** masque les tronçons de bâti lointains (à appeler avec la position z du joueur) */
   update: (playerZ: number) => void;
 } {
@@ -1521,6 +1561,17 @@ export function buildMalagasyWorld(
     if (i % 3 === 1) pumps.push(servicePoint(z, side * 7.55));
     else shops.push(servicePoint(z, side * 7.95));
   }
+  // un garage de pièces à côté de chaque station, du même côté de la rue, à ±14 m (hors lampadaire)
+  const garages: ServicePoint[] = [];
+  pumps.forEach((p) => {
+    const gz = [14, -14, 20, -20]
+      .map((d) => p.z + d)
+      .find((z) => {
+        const lamp = (((z - 45) % 48) + 48) % 48;
+        return z > 6 && z < routeLength - 6 && lamp > 3 && lamp < 45;
+      });
+    if (gz !== undefined) garages.push(servicePoint(gz, Math.sign(p.x - p.frontX) * 7.95));
+  });
   const spDummy = new THREE.Object3D();
   const placeAll = (mesh: THREE.InstancedMesh, list: ServicePoint[]) => {
     list.forEach((sp, i) => {
@@ -1550,6 +1601,17 @@ export function buildMalagasyWorld(
       pumps.length
     );
     placeAll(sign, pumps);
+  }
+  if (garages.length > 0) {
+    placeAll(new THREE.InstancedMesh(garageGeo(), matVertexColor(0.6), garages.length), garages);
+    placeAll(
+      new THREE.InstancedMesh(
+        sharedGeo('garageSignBoard', () => new THREE.BoxGeometry(0.08, 0.5, 2.4).translate(-0.62, 2.95, 0)),
+        matGarageSign(),
+        garages.length
+      ),
+      garages
+    );
   }
 
   // Lavaka (Potholes) — les creux sont creusés directement dans la géométrie
@@ -1597,5 +1659,5 @@ export function buildMalagasyWorld(
     }
   };
 
-  return { stopVisuals, potholes, particles, clouds, shops, pumps, update: houseChunks.update };
+  return { stopVisuals, potholes, particles, clouds, shops, pumps, garages, update: houseChunks.update };
 }

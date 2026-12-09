@@ -13,6 +13,10 @@ export const NEEDS_RATES = {
   stressDrivingFast: 0.16,
   stressCalm: 0.035,
   intoxicationDecay: 0.22,
+  /** la vessie se remplit seule (pleine en ~45 min), et surtout quand on boit (BLADDER_FROM_DRINK) */
+  bladderPerSec: 0.037,
+  /** vessie au-delà de warnAt : l'envie stresse */
+  stressBladderUrgent: 0.12,
   /** au-delà de ce seuil, la jauge est affichée en alerte */
   warnAt: 80,
   dangerAt: 92
@@ -24,6 +28,22 @@ export const FUEL_PRICE_PER_PERCENT = 150;
 export const PUMP_RATE_PERCENT = 6;
 /** Contenu d'un bidon versé dans le réservoir. */
 export const JERRYCAN_PERCENT = 15;
+
+/** Ce que chaque boisson ajoute à la vessie (%). */
+export const BLADDER_FROM_DRINK = { rano: 22, beer: 28, toka: 16 } as const;
+
+/** Pipi (touche U maintenue, à pied) et doigt d'honneur (touche G). */
+export const GESTURES = {
+  /** % de vessie vidé par seconde : une vessie pleine en ~7 s */
+  peeRatePerSec: 14,
+  /** soulagement pendant qu'on fait pipi */
+  peeStressPerSec: 1.6,
+  /** vessie à 100 % : on se fait dessus */
+  wetStress: 30,
+  fingerStress: 6,
+  /** secondes entre deux doigts d'honneur qui comptent */
+  fingerCooldown: 1.4
+} as const;
 
 export type ItemId = 'vary' | 'mofo' | 'rano' | 'beer' | 'toka' | 'cigarettes' | 'jerrycan';
 
@@ -66,9 +86,10 @@ export interface Needs {
   thirst: number;
   stress: number;
   intoxication: number;
+  bladder: number;
 }
 
-export const startingNeeds = (): Needs => ({ hunger: 30, thirst: 38, stress: 32, intoxication: 0 });
+export const startingNeeds = (): Needs => ({ hunger: 30, thirst: 38, stress: 32, intoxication: 0, bladder: 20 });
 
 const clamp100 = (v: number) => Math.min(100, Math.max(0, v));
 
@@ -78,6 +99,29 @@ export function tickNeeds(n: Needs, dt: number, opts: { fast: boolean; walking: 
   n.thirst = clamp100(n.thirst + dt * (NEEDS_RATES.thirstPerSec + (opts.walking ? NEEDS_RATES.thirstWalkingBonus : 0)));
   n.stress = clamp100(n.stress + dt * (opts.fast ? NEEDS_RATES.stressDrivingFast : NEEDS_RATES.stressCalm));
   n.intoxication = clamp100(n.intoxication - dt * NEEDS_RATES.intoxicationDecay);
+  n.bladder = clamp100(n.bladder + dt * NEEDS_RATES.bladderPerSec);
+  if (n.bladder >= NEEDS_RATES.warnAt) n.stress = clamp100(n.stress + dt * NEEDS_RATES.stressBladderUrgent);
+}
+
+/** Vessie pleine : on se fait dessus (vessie vidée, gros stress). Renvoie le message, ou null. */
+export function wetSelf(n: Needs): string | null {
+  if (n.bladder < 100) return null;
+  n.bladder = 0;
+  n.stress = clamp100(n.stress + GESTURES.wetStress);
+  return 'Trop tard… tu t’es fait dessus. La honte, et le stress qui monte.';
+}
+
+/** Pipi pendant dt : vide la vessie et détend. Faux quand la vessie est vide. */
+export function peeStep(n: Needs, dt: number): boolean {
+  if (n.bladder <= 0) return false;
+  n.bladder = clamp100(n.bladder - dt * GESTURES.peeRatePerSec);
+  n.stress = clamp100(n.stress - dt * GESTURES.peeStressPerSec);
+  return n.bladder > 0;
+}
+
+/** Doigt d'honneur : un peu de stress en moins. */
+export function middleFinger(n: Needs): void {
+  n.stress = clamp100(n.stress - GESTURES.fingerStress);
 }
 
 export type DeathCause = 'faim' | 'soif' | 'renverse';
@@ -125,14 +169,17 @@ export function consume(id: Exclude<ItemId, 'vary' | 'jerrycan'>, inv: Inventory
       return 'Mofo gasy mangé : la faim recule.';
     case 'rano':
       n.thirst = clamp100(n.thirst - 40);
+      n.bladder = clamp100(n.bladder + BLADDER_FROM_DRINK.rano);
       return 'Une bonne rasade d’eau : la soif diminue.';
     case 'beer':
       n.thirst = clamp100(n.thirst - 34);
+      n.bladder = clamp100(n.bladder + BLADDER_FROM_DRINK.beer);
       n.stress = clamp100(n.stress - 8);
       n.intoxication = clamp100(n.intoxication + 19);
       return 'Bière : gorgée prise. La soif diminue.';
     case 'toka':
       n.thirst = clamp100(n.thirst - 23);
+      n.bladder = clamp100(n.bladder + BLADDER_FROM_DRINK.toka);
       n.stress = clamp100(n.stress - 13);
       n.intoxication = clamp100(n.intoxication + 48);
       return 'Toka gasy : gorgée prise. L’ivresse monte plus vite.';

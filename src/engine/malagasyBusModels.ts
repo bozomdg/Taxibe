@@ -10,6 +10,7 @@ import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeom
 import { ArticulatedPersonRig, createArticulatedPerson } from './malagasyCharacters';
 import { buildCockpitModel, buildWipers, type CockpitArms } from './cockpitModel';
 import { createWindshieldRain, type WindshieldRainSystem } from './windshieldRain';
+import { buildEngineBay, type EngineBayRig } from './engineBay';
 export type { CockpitArms } from './cockpitModel';
 
 export interface TaxibeModelRig {
@@ -81,6 +82,13 @@ export interface TaxibeModelRig {
   wheelRadius: number;
   wheelBase: number;
   trackWidth: number;
+  /** Charnière du capot : rotation.x = -hoodOpenAngle l'ouvre */
+  hoodPivot: THREE.Group;
+  hoodOpenAngle: number;
+  /** Baie moteur (pièces remplaçables, caméra, rayon) ; invisible tant que le capot est fermé */
+  engineBay: EngineBayRig;
+  /** Où l'on se tient pour ouvrir le capot (repère caisse) */
+  hoodLatch: THREE.Vector3;
 }
 
 /**
@@ -571,7 +579,10 @@ export function buildMalagasyTaxibe(
   const trackWidth = bodyW - 0.16;
   const zFrontAxle = wheelBase * 0.5 + 0.18;
   const zRearAxle = -wheelBase * 0.5 + 0.05;
-  const zFront = bodyL * 0.5;
+  // nez allongé : la baie moteur y tient (le Bongo, cabine avancée, en reçoit davantage)
+  const noseExtra = isBongo ? 0.5 : 0.28;
+  const zFrontBase = bodyL * 0.5;
+  const zFront = zFrontBase + noseExtra;
   const zRear = -bodyL * 0.5;
 
   const whiteBodyMat = new THREE.MeshStandardMaterial({
@@ -644,7 +655,7 @@ export function buildMalagasyTaxibe(
   // --- A. COQUE PRINCIPALE ---
   const topW = halfW - 0.07;
   const botW = halfW - 0.04;
-  const cabFrontZ = isBongo ? zFront - 0.58 : zFront - 1.02;
+  const cabFrontZ = isBongo ? zFrontBase - 0.58 : zFrontBase - 1.02;
   const hoodTipY = isBongo ? floorY + 0.68 : floorY + 0.66;
   const cowlY = isBongo ? floorY + 0.86 : floorY + 0.88;
 
@@ -678,26 +689,6 @@ export function buildMalagasyTaxibe(
       yMid: floorY + 0.45,
       yRoofEdge: cowlY,
       yRoofCrown: cowlY + 0.02
-    },
-    {
-      z: zFront - 0.06,
-      halfWBot: botW * 0.95,
-      halfWMid: halfW * 0.96,
-      halfWTop: halfW * 0.93,
-      yBot: floorY + 0.02,
-      yMid: floorY + 0.42,
-      yRoofEdge: hoodTipY + 0.04,
-      yRoofCrown: hoodTipY + 0.06
-    },
-    {
-      z: zFront,
-      halfWBot: botW * 0.9,
-      halfWMid: halfW * 0.91,
-      halfWTop: halfW * 0.88,
-      yBot: floorY + 0.05,
-      yMid: floorY + 0.38,
-      yRoofEdge: hoodTipY,
-      yRoofCrown: hoodTipY + 0.02
     }
   ];
 
@@ -751,10 +742,23 @@ export function buildMalagasyTaxibe(
     return geo;
   })();
 
+  // capot articulé : tout ce qui le compose est exprimé dans le repère de la charnière (bord arrière, au bas du pare-brise)
+  const hoodPivot = new THREE.Group();
+  hoodPivot.name = 'hoodPivot';
+  hoodPivot.position.set(0, cowlY, hoodBackZ);
+  chassis.add(hoodPivot);
+  const hoodHere = (o: THREE.Object3D) => {
+    o.position.y -= cowlY;
+    o.position.z -= hoodBackZ;
+    hoodPivot.add(o);
+  };
+  hoodGeo.translate(0, -cowlY, -hoodBackZ);
   const hood = new THREE.Mesh(hoodGeo, whiteBodyMat);
   hood.castShadow = true;
   hood.receiveShadow = true;
-  chassis.add(hood);
+  hoodPivot.add(hood);
+  // doublure grise, vue d'en dessous quand le capot est levé
+  hoodPivot.add(new THREE.Mesh(hoodGeo, new THREE.MeshStandardMaterial({ color: 0x8c9094, roughness: 0.75, metalness: 0.3, side: THREE.BackSide })));
 
   [-0.11, 0.11].forEach((sx) => {
     const segs = 14;
@@ -771,7 +775,7 @@ export function buildMalagasyTaxibe(
       );
       seg.position.set(sx, (y0 + y1) * 0.5 + 0.008, (z0 + z1) * 0.5);
       seg.rotation.x = Math.atan2(y1 - y0, z1 - z0);
-      chassis.add(seg);
+      hoodHere(seg);
     }
   });
 
@@ -785,8 +789,75 @@ export function buildMalagasyTaxibe(
       hoodSurfaceY(side * hoodHalfW, (hoodBackZ + hoodFrontZ) * 0.5) + 0.004,
       (hoodBackZ + hoodFrontZ) * 0.5
     );
-    chassis.add(seam);
+    hoodHere(seam);
   });
+
+  // --- nez : tôles extérieures, dessus d'aile, face avant et parois intérieures de la baie ---
+  // (la coque lofée ci-dessus s'arrête au pare-feu : ses faces sont tournées vers l'intérieur, vues du dehors
+  // elle laissait voir la paroi opposée, d'où le grand triangle sombre sous le capot)
+  type P3 = [number, number, number];
+  const quadGeo = (quads: P3[][]) => {
+    const pos: number[] = [];
+    quads.forEach(([a, b, c, d]) => [a, b, c, a, c, d].forEach((p) => pos.push(p[0], p[1], p[2])));
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+    geo.computeVertexNormals();
+    return geo;
+  };
+  const zFirewall = cabFrontZ + 0.42;
+  const zWall0 = cabFrontZ + 0.35; // là où s'arrête le panneau latéral texturé
+  const zPanel = zFront - 0.03; // derrière la calandre
+  const sill = floorY + 0.04;
+  const innerW = isBongo ? 0.88 : 0.95;
+  const wallW = (z: number) => THREE.MathUtils.lerp(halfW, halfW * 0.95, THREE.MathUtils.smoothstep(z, zWall0 + 0.4, zFront));
+  const edgeY = (x: number, z: number) =>
+    hoodSurfaceY(THREE.MathUtils.clamp(x, -hoodHalfW, hoodHalfW), THREE.MathUtils.clamp(z, hoodBackZ, hoodFrontZ)) - 0.012;
+  const outerQ: P3[][] = [];
+  const innerQ: P3[][] = [];
+  const NZ = 8;
+  [-1, 1].forEach((s) => {
+    for (let i = 0; i < NZ; i++) {
+      const za = zWall0 + ((zPanel - zWall0) * i) / NZ;
+      const zb = zWall0 + ((zPanel - zWall0) * (i + 1)) / NZ;
+      const [wa, wb] = [wallW(za), wallW(zb)];
+      const [ya, yb] = [edgeY(hoodHalfW, za), edgeY(hoodHalfW, zb)];
+      outerQ.push([[s * wa, sill, za], [s * wa, ya, za], [s * wb, yb, zb], [s * wb, sill, zb]]);
+      if (zb <= zFirewall) continue;
+      const zi = Math.max(za, zFirewall);
+      const yi = edgeY(hoodHalfW, zi);
+      // dessus d'aile (le capot repose dessus) et paroi intérieure grise
+      outerQ.push([[s * wa, yi, zi], [s * innerW, yi, zi], [s * innerW, yb, zb], [s * wb, yb, zb]]);
+      innerQ.push([[s * innerW, yi, zi], [s * innerW, floorY - 0.02, zi], [s * innerW, floorY - 0.02, zb], [s * innerW, yb, zb]]);
+    }
+  });
+  const frontW = wallW(zPanel);
+  const NX = 6;
+  for (let i = 0; i < NX; i++) {
+    const xa = -frontW + (2 * frontW * i) / NX;
+    const xb = -frontW + (2 * frontW * (i + 1)) / NX;
+    outerQ.push([[xa, sill, zPanel], [xb, sill, zPanel], [xb, edgeY(xb, hoodFrontZ), zPanel], [xa, edgeY(xa, hoodFrontZ), zPanel]]);
+  }
+  const noseSkin = new THREE.Mesh(
+    quadGeo(outerQ),
+    new THREE.MeshStandardMaterial({ color: 0x1d7ec2, roughness: 0.4, metalness: 0.1, side: THREE.DoubleSide })
+  );
+  noseSkin.castShadow = true;
+  noseSkin.receiveShadow = true;
+  chassis.add(noseSkin);
+  chassis.add(
+    new THREE.Mesh(quadGeo(innerQ), new THREE.MeshStandardMaterial({ color: 0x34373b, roughness: 0.85, metalness: 0.2, side: THREE.DoubleSide }))
+  );
+
+  // baie moteur : cachée tant que le capot est fermé (≈ 50 appels de dessin économisés)
+  // shortcut: le Bongo (cabine avancée) reçoit un nez long et un moteur à l'échelle 0.8, pas une vraie cabine basculante
+  const engineBay = buildEngineBay({ zFirewall, zFront, halfInner: innerW, floorY, scale: isBongo ? 0.8 : 1 });
+  engineBay.group.visible = false;
+  chassis.add(engineBay.group);
+  // la lampe de la baie reste visible en permanence (intensité 0) : si le nombre de lumières changeait à l'ouverture du capot,
+  // Three.js recompilerait tous les matériaux de la scène d'un coup
+  chassis.add(engineBay.light);
+  const hoodOpenAngle = 1.2;
+  const hoodLatch = new THREE.Vector3(0, hoodTipY, zFront);
 
   const roofCapStations: HullStation[] = [
     {
@@ -1607,6 +1678,10 @@ export function buildMalagasyTaxibe(
     exhaustLocalPos: new THREE.Vector3(halfW * 0.6, floorY - 0.1, zRear - 0.35),
     wheelRadius,
     wheelBase,
-    trackWidth
+    trackWidth,
+    hoodPivot,
+    hoodOpenAngle,
+    engineBay,
+    hoodLatch
   };
 }

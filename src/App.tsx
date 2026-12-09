@@ -36,6 +36,8 @@ import { GpsTracker } from './components/GpsTracker';
 import { DrivingControlsCard } from './components/DrivingControlsCard';
 import { sendKey } from './hook';
 import { DEATH_TEXT, NEEDS_RATES, SHOP_ITEMS, type ItemId } from './engine/survival';
+import { NO_ENGINE } from './engine/engineMode';
+import { PARTS, RECHARGE_PRICE, type PartId } from './engine/maintenance';
 import { WEATHER_LABELS, type WeatherKind } from './engine/weather';
 
 interface DriveWarning {
@@ -116,6 +118,7 @@ function driveWarningsOf(telemetry: TelemetryState): DriveWarning[] {
       level: 'info'
     });
   }
+  telemetry.engine.warnings.forEach((text) => out.push({ text, level: 'warn' }));
   if (telemetry.fuelPercent <= 4) {
     out.push({ text: 'Panne sèche imminente', level: 'danger' });
   } else if (telemetry.fuelPercent <= 15) {
@@ -134,6 +137,12 @@ function driveWarningsOf(telemetry: TelemetryState): DriveWarning[] {
     } else if (value >= NEEDS_RATES.warnAt) {
       out.push({ text: `Tu as ${label} (${value} %) : ${fix}`, level: 'warn' });
     }
+  }
+  if (telemetry.bladder >= NEEDS_RATES.warnAt) {
+    out.push({
+      text: `Envie pressante (${telemetry.bladder} %) : ${telemetry.onFoot ? 'maintiens U pour faire pipi' : 'arrête-toi, sors (Entrée) et maintiens U'}`,
+      level: telemetry.bladder >= NEEDS_RATES.dangerAt ? 'danger' : 'warn'
+    });
   }
   const rank = { danger: 0, warn: 1, info: 2 };
   return out.sort((a, b) => rank[a.level] - rank[b.level]);
@@ -219,6 +228,11 @@ export function App() {
   const [shopOpen, setShopOpen] = useState(false);
   const [shopRequest, setShopRequest] = useState<{ id: number; item: ItemId } | null>(null);
   const buyItem = (item: ItemId) => setShopRequest((c) => ({ id: (c?.id ?? 0) + 1, item }));
+  // garage de pièces (F au comptoir) : achat d'une pièce ou recharge de la batterie
+  const [partsShopOpen, setPartsShopOpen] = useState(false);
+  const [partsRequest, setPartsRequest] = useState<{ id: number; part: PartId | 'recharge' } | null>(null);
+  const buyPartItem = (part: PartId | 'recharge') => setPartsRequest((c) => ({ id: (c?.id ?? 0) + 1, part }));
+  const nearGarageRef = useRef(false);
   const [runId, setRunId] = useState(0);
   const nearShopRef = useRef(false);
   // menu unique : tout ce qui n'est pas utile en roulant. Rouvert sur la radio au retour de Spotify.
@@ -267,14 +281,16 @@ export function App() {
       if (e.target instanceof HTMLInputElement && e.target.type === 'text') return;
       if (e.code === 'KeyP') setAssistMode((prev) => !prev);
       if (e.code === 'KeyV' && !e.repeat) cycleCamera();
-      if (e.code === 'KeyF' && !e.repeat && nearShopRef.current) {
-        setShopOpen((o) => !o);
+      if (e.code === 'KeyF' && !e.repeat && (nearShopRef.current || nearGarageRef.current)) {
+        if (nearShopRef.current) setShopOpen((o) => !o);
+        else setPartsShopOpen((o) => !o);
         if (document.pointerLockElement) document.exitPointerLock();
       }
       if (e.code === 'Escape') {
         setPanel(null);
         setHelpOpen(false);
         setShopOpen(false);
+        setPartsShopOpen(false);
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -324,6 +340,7 @@ export function App() {
     intoxication: 0,
     cigaretteCount: 5,
     hunger: 30,
+    bladder: 20,
     inventory: { mofo: 1, rano: 1, beer: 2, toka: 1, jerrycan: 0 },
     onFoot: false,
     footPrompt: '',
@@ -338,7 +355,9 @@ export function App() {
     worldEventType: null,
     weatherKind: 'clear',
     weatherRain: 0,
-    headlightMode: 0
+    headlightMode: 0,
+    engine: NO_ENGINE,
+    nearGarage: false
   });
 
   const handleTelemetryUpdate = useCallback((newState: TelemetryState) => {
@@ -349,6 +368,11 @@ export function App() {
     if (!telemetry.nearShop) setShopOpen(false);
   }, [telemetry.nearShop]);
   const shopVisible = shopOpen && telemetry.nearShop && !telemetry.deathCause;
+  nearGarageRef.current = telemetry.nearGarage;
+  useEffect(() => {
+    if (!telemetry.nearGarage) setPartsShopOpen(false);
+  }, [telemetry.nearGarage]);
+  const partsShopVisible = partsShopOpen && telemetry.nearGarage && !telemetry.deathCause;
   const restart = () => {
     setShopOpen(false);
     setTelemetry((t) => ({ ...t, deathCause: null, onFoot: false, footPrompt: '', nearShop: false }));
@@ -433,18 +457,116 @@ export function App() {
         assistMode={assistMode}
         ps2Filter={ps2Filter}
         shopRequest={shopRequest}
+        garageRequest={partsRequest}
       />
 
       {/* À pied : point de visée et ce qu'on peut faire ici */}
-      {telemetry.onFoot && !telemetry.deathCause && (
+      {telemetry.onFoot && !telemetry.deathCause && !telemetry.engine.view && (
         <>
           <div className="pointer-events-none fixed left-1/2 top-1/2 z-10 h-1.5 w-1.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-white/85 ring-1 ring-black/40" />
-          {telemetry.footPrompt && !shopVisible && (
+          {telemetry.footPrompt && !shopVisible && !partsShopVisible && (
             <div role="status" className="hud pointer-events-none fixed left-1/2 top-[58%] z-10 -translate-x-1/2 px-3 py-1.5 text-sm font-semibold text-[#F4EDE1]">
               {telemetry.footPrompt}
             </div>
           )}
         </>
+      )}
+
+      {/* Vue moteur : pièces, état, action en cours (le capot est levé, le curseur est libre) */}
+      {telemetry.engine.view && !telemetry.deathCause && (
+        <>
+          <aside aria-label="Pièces du moteur" className="hud pointer-events-none fixed left-3 top-[4.75rem] z-20 w-[min(300px,46vw)] p-2.5 text-[#F4EDE1]">
+            <div className="flex items-baseline justify-between gap-2">
+              <h2 className="text-sm font-bold">Moteur diesel, 4 cylindres</h2>
+              <span className="text-[11px] text-[#C9BCAD] tabular-nums">Batterie {telemetry.engine.battery} %</span>
+            </div>
+            <ul className="mt-1.5 space-y-0.5">
+              {telemetry.engine.rows.map((r) => {
+                const on = r.id === telemetry.engine.selected;
+                const color = r.cond < 10 ? '#E5484D' : r.cond < 25 ? '#F4A236' : '#7FD69B';
+                return (
+                  <li
+                    key={r.id}
+                    data-part={r.id}
+                    data-selected={on || undefined}
+                    className={`rounded-md px-1.5 py-0.5 ${on ? 'bg-[#F4A236]/20 ring-1 ring-[#F4A236]' : r.id === telemetry.engine.hover ? 'bg-white/10' : ''}`}
+                  >
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <span className={`truncate font-semibold ${r.installed ? '' : 'text-[#8FD0F5]'}`}>{r.label}</span>
+                      <span className="shrink-0 text-[11px] text-[#C9BCAD] tabular-nums">
+                        {r.installed ? `${r.cond} %` : 'démontée'}
+                        {r.spares > 0 && ` · ${r.spares} en poche`}
+                      </span>
+                    </div>
+                    <div className="mt-0.5 h-1 overflow-hidden rounded-full bg-black/50">
+                      <div className="h-full" style={{ width: r.installed ? `${r.cond}%` : '0%', backgroundColor: color }} />
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+          </aside>
+          <div role="status" className="hud pointer-events-none fixed bottom-6 left-1/2 z-20 w-[min(580px,92vw)] -translate-x-1/2 px-3 py-2 text-center text-[#F4EDE1]">
+            <p className="text-sm font-semibold">{telemetry.engine.action}</p>
+            {telemetry.engine.progress > 0 && (
+              <div className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-black/50">
+                <div className="h-full bg-[#F4A236]" style={{ width: `${Math.round(telemetry.engine.progress * 100)}%` }} />
+              </div>
+            )}
+            {telemetry.engine.detail && <p className="mt-1 text-[11px] text-[#C9BCAD]">{telemetry.engine.detail}</p>}
+            <p className="mt-1 border-t border-white/10 pt-1 text-[11px] text-[#C9BCAD]">Glisser : tourner · Molette : zoom · Tab : pièce suivante · E ou Échap : refermer le capot</p>
+          </div>
+        </>
+      )}
+
+      {/* Garage de pièces : achats payés sur la recette, les pièces vont en poche */}
+      {partsShopVisible && (
+        <div role="dialog" aria-label="Garage" className="hud pointer-events-auto fixed left-1/2 top-1/2 z-30 max-h-[88vh] w-[min(440px,94vw)] -translate-x-1/2 -translate-y-1/2 overflow-y-auto p-3 text-[#F4EDE1]">
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="text-sm font-bold">Garage, pièces détachées</h2>
+            <button onClick={() => setPartsShopOpen(false)} className="hud-btn !p-1" aria-label="Fermer le garage (F)" title="Fermer (F)">
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+          <p className="mt-1 text-xs text-[#C9BCAD] tabular-nums">Recette : {telemetry.ariaryEarned.toLocaleString('fr-FR')} Ar</p>
+          <ul className="mt-2 space-y-1.5">
+            {telemetry.engine.rows.map((r) => (
+              <li key={r.id} className="flex items-center gap-2">
+                <div className="min-w-0 flex-1">
+                  <div className="text-xs font-semibold">{r.label}</div>
+                  <div className="text-[11px] text-[#C9BCAD] tabular-nums">
+                    {r.installed ? `montée, état ${r.cond} %` : 'démontée'} · {r.spares} en poche
+                  </div>
+                </div>
+                <button
+                  data-buy-part={r.id}
+                  disabled={telemetry.ariaryEarned < PARTS[r.id].price}
+                  onClick={() => buyPartItem(r.id)}
+                  className={`${choice(false)} shrink-0 tabular-nums disabled:cursor-not-allowed disabled:opacity-40`}
+                >
+                  {PARTS[r.id].price.toLocaleString('fr-FR')} Ar
+                </button>
+              </li>
+            ))}
+            <li className="flex items-center gap-2 border-t border-white/10 pt-1.5">
+              <div className="min-w-0 flex-1">
+                <div className="text-xs font-semibold">Recharger la batterie montée</div>
+                <div className="text-[11px] text-[#C9BCAD] tabular-nums">charge actuelle {telemetry.engine.battery} %</div>
+              </div>
+              <button
+                data-buy-part="recharge"
+                disabled={telemetry.ariaryEarned < RECHARGE_PRICE || telemetry.engine.battery > 95}
+                onClick={() => buyPartItem('recharge')}
+                className={`${choice(false)} shrink-0 tabular-nums disabled:cursor-not-allowed disabled:opacity-40`}
+              >
+                {RECHARGE_PRICE.toLocaleString('fr-FR')} Ar
+              </button>
+            </li>
+          </ul>
+          <p className="mt-2 border-t border-white/10 pt-2 text-[11px] text-[#C9BCAD]">
+            Les pièces achetées vont dans ta poche. Moteur coupé, ouvre le capot (E devant le nez du taxi-be), choisis la pièce, maintiens Espace.
+          </p>
+        </div>
       )}
 
       {/* Épicerie-gargote : achats au comptoir, payés sur la recette */}
@@ -728,8 +850,8 @@ export function App() {
               </div>
               <div className="border-t border-white/10 pt-3">
                 <div className="text-xs text-[#C9BCAD] tabular-nums">
-                  Chauffeur : faim {telemetry.hunger} %, soif {telemetry.thirst} %, stress {telemetry.stress} %, ivresse{' '}
-                  {telemetry.intoxication} %
+                  Chauffeur : faim {telemetry.hunger} %, soif {telemetry.thirst} %, vessie {telemetry.bladder} %, stress{' '}
+                  {telemetry.stress} %, ivresse {telemetry.intoxication} %. À pied : U pipi, G doigt d’honneur (stress −).
                 </div>
                 <div className="mt-2 flex flex-wrap gap-1">
                   {(
@@ -894,14 +1016,15 @@ export function App() {
                   {assistMode ? 'Assistée' : 'Manuelle'}
                 </button>
               </div>
-              <div className="mt-1.5 grid grid-cols-2 gap-3 text-[11px] text-[#C9BCAD]">
+              <div className="mt-1.5 grid grid-cols-3 gap-3 text-[11px] text-[#C9BCAD]">
                 {(
                   [
-                    ['Faim', telemetry.hunger],
-                    ['Soif', telemetry.thirst]
+                    ['Faim', telemetry.hunger, 'à 100 %, le chauffeur meurt'],
+                    ['Soif', telemetry.thirst, 'à 100 %, le chauffeur meurt'],
+                    ['Vessie', telemetry.bladder, 'à pied, U pour faire pipi ; à 100 %, on se fait dessus']
                   ] as const
-                ).map(([label, value]) => (
-                  <div key={label} title={`${label} : ${value} % (à 100 %, le chauffeur meurt)`}>
+                ).map(([label, value, hint]) => (
+                  <div key={label} title={`${label} : ${value} % (${hint})`}>
                     <div className="flex justify-between">
                       <span>{label}</span>
                       <span className={value >= NEEDS_RATES.warnAt ? 'font-bold text-[#FF8A8D]' : 'text-[#F4EDE1]'}>{value} %</span>

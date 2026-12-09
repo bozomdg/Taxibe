@@ -58,16 +58,23 @@ import {
   consume,
   deathCause,
   FUEL_PRICE_PER_PERCENT,
+  GESTURES,
   JERRYCAN_PERCENT,
+  middleFinger,
+  peeStep,
   pumpFuel,
   SHOP_ITEMS,
   startingInventory,
   startingNeeds,
   tickNeeds,
+  wetSelf,
   type DeathCause,
   type ItemId
 } from '../engine/survival';
 import { carHitsWalker, WALK, walkStep, type Walker } from '../engine/onFoot';
+import { createFirstPersonBody, updateFirstPersonBody, type Gesture } from '../engine/firstPersonBody';
+import { createEngineMode, type EngineTelemetry } from '../engine/engineMode';
+import { buyPart, effectsOf, newMaintenance, RECHARGE_PRICE, startedEvent, tickWear, type PartId } from '../engine/maintenance';
 
 /**
  * Filtre « PS2 » optionnel, appliqué après OutputPass (couleurs déjà en sRGB) :
@@ -181,6 +188,8 @@ export interface TelemetryState {
   cigaretteCount: number;
   /** Besoins et inventaire « My Summer Car » (src/engine/survival.ts) */
   hunger: number;
+  /** Vessie (%) : U pour faire pipi à pied, à 100 % on se fait dessus */
+  bladder: number;
   inventory: { mofo: number; rano: number; beer: number; toka: number; jerrycan: number };
   /** Chauffeur sorti du taxi-be (Entrée) */
   onFoot: boolean;
@@ -200,6 +209,10 @@ export interface TelemetryState {
   weatherKind: WeatherKind;
   weatherRain: number;
   headlightMode: 0 | 1 | 2;
+  /** Entretien du moteur, pièces et vue moteur (capot ouvert) */
+  engine: EngineTelemetry;
+  /** À portée du comptoir d'un garage de pièces */
+  nearGarage: boolean;
 }
 
 interface TaxibeCanvas3DProps {
@@ -233,6 +246,8 @@ interface TaxibeCanvas3DProps {
   ps2Filter?: boolean;
   /** Achat demandé dans l'épicerie (le chauffeur doit être au comptoir) */
   shopRequest?: { id: number; item: ItemId } | null;
+  /** Achat d'une pièce (ou recharge de la batterie) demandé au garage */
+  garageRequest?: { id: number; part: PartId | 'recharge' } | null;
 }
 
 interface TrafficCar {
@@ -388,7 +403,8 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
   onTelemetryUpdate,
   assistMode,
   ps2Filter = false,
-  shopRequest = null
+  shopRequest = null,
+  garageRequest = null
 }) => {
   const mountRef = useRef<HTMLDivElement | null>(null);
 
@@ -448,6 +464,15 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
       pendingShopRef.current = shopRequest.item;
     }
   }, [shopRequest]);
+
+  const pendingGarageRef = useRef<PartId | 'recharge' | null>(null);
+  const lastGarageIdRef = useRef(0);
+  useEffect(() => {
+    if (garageRequest && garageRequest.id !== lastGarageIdRef.current) {
+      lastGarageIdRef.current = garageRequest.id;
+      pendingGarageRef.current = garageRequest.part;
+    }
+  }, [garageRequest]);
 
   useEffect(() => {
     if (cockpitAction && cockpitAction.id !== lastCockpitActionIdRef.current) {
@@ -626,7 +651,7 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
     const routeLength = routeFrame ? routeFrame.totalLength : ROUTE_LENGTH;
 
     // --- 4. BUILD MADAGASCAR SCENERY, LANDMARKS, STOPS & POTHOLES ---
-    const { stopVisuals, potholes, particles, clouds, shops, pumps, update: worldUpdate } = buildMalagasyWorld(
+    const { stopVisuals, potholes, particles, clouds, shops, pumps, garages, update: worldUpdate } = buildMalagasyWorld(
       scene,
       line,
       road,
@@ -1160,10 +1185,26 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
       }
       // Espace = frein à main (comme dans My Summer Car).
       if (e.code === 'Space') e.preventDefault();
+      // E devant le capot : ouvrir / refermer la vue moteur ; Tab : pièce suivante ; Espace maintenu : dévisser ou visser
+      if (onFoot && !dead && e.code === 'KeyE' && !e.repeat && (engineMode.view || engineMode.reach(walker.x, walker.z))) {
+        e.preventDefault();
+        engineMode.toggle();
+      }
+      if (engineMode.view) {
+        if (e.code === 'Escape') engineMode.close();
+        if (e.code === 'Tab') {
+          e.preventDefault();
+          engineMode.cycle(e.shiftKey ? -1 : 1);
+        }
+        if (e.code === 'Space') engineMode.setSpace(true);
+      }
     };
     const handleKeyUp = (e: KeyboardEvent) => {
       keys[e.code] = false;
-      if (e.code === 'Space') e.preventDefault();
+      if (e.code === 'Space') {
+        e.preventDefault();
+        engineMode.setSpace(false);
+      }
     };
     const handleWindowBlur = () => {
       for (const k in keys) keys[k] = false;
@@ -1184,7 +1225,8 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
 
     let lapCount = 1;
     let passengersOnBoard = 6;
-    let ariaryEarned = 3600;
+    // ?cash=N dans l'adresse : recette de départ (essais automatiques)
+    let ariaryEarned = Number(new URLSearchParams(window.location.search).get('cash')) || 3600;
     let boardingTimer = 0;
     let activeStopIdForCycle = '';
     let stopAlightCount = 0;
@@ -1206,8 +1248,13 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
     let walkerMoving = false;
     let footPrompt = '';
     let nearShop = false;
+    let nearGarage = false;
     let doorDist = Infinity;
     let pumpingMsgAt = -Infinity;
+    // Corps en vue subjective, pipi (U maintenu) et doigt d'honneur (G maintenu)
+    const fpBody = createFirstPersonBody(scene);
+    let gesture: Gesture = 'none';
+    let fingerReadyAt = 0;
     const _door = new THREE.Vector3();
     const _focus = new THREE.Vector3();
     let cockpitMessage = 'Conduite manuelle : X embrayage · E/R vitesses · I démarreur · C starter · Espace frein à main.';
@@ -1274,6 +1321,29 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
     );
     const busDoorWorld = new THREE.Vector3();
 
+    // Entretien du moteur (src/engine/maintenance.ts) et vue moteur à pied (src/engine/engineMode.ts)
+    const maint = newMaintenance();
+    const engineMode = createEngineMode(taxibe, camera, {
+      maint,
+      engineOn: () => phys.drivetrain.engineState === 'running',
+      coolant: () => phys.drivetrain.coolantTemp,
+      battery: () => phys.drivetrain.battery,
+      say: (msg) => {
+        cockpitMessage = msg;
+      },
+      applied: (res) => {
+        if (res.batteryCharge !== undefined) phys.drivetrain.battery = res.batteryCharge;
+        if (res.clutchWear !== undefined) phys.drivetrain.clutchWear = res.clutchWear;
+      },
+      cutEngine: () => {
+        phys.drivetrain.engineState = 'off';
+      }
+    });
+    let prevEngineState = phys.drivetrain.engineState as string;
+    // boîte du taxi-be pour le chauffeur à pied : longueur réelle du modèle (nez compris) moins 30 cm de marge
+    const busBoxHalfLen = (taxibe.footprint.halfFront + taxibe.footprint.halfBack) * 0.5 - 0.3;
+    const busBoxOff = (taxibe.footprint.halfFront - taxibe.footprint.halfBack) * 0.5;
+
     // --- POSTE DE CONDUITE INTERACTIF (clic souris en vue première personne) ---
     const cockpitControls = taxibe.cockpitControls;
     const cockpitRaycaster = new THREE.Raycaster();
@@ -1321,6 +1391,10 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
     };
 
     const handleCockpitPointerMove = (event: PointerEvent) => {
+      if (engineMode.view) {
+        engineMode.pointerMove(event, renderer.domElement.getBoundingClientRect());
+        return;
+      }
       if (onFoot) {
         if (document.pointerLockElement === renderer.domElement) look(event.movementX, event.movementY, WALK.lookSensitivity);
         else if (lookDrag) {
@@ -1344,6 +1418,11 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
     };
 
     const handleCockpitPointerDown = (event: PointerEvent) => {
+      if (engineMode.view) {
+        event.preventDefault();
+        engineMode.pointerDown(event, renderer.domElement.getBoundingClientRect());
+        return;
+      }
       if (onFoot) {
         lookDrag = { x: event.clientX, y: event.clientY };
         if (event.pointerType === 'mouse' && document.pointerLockElement !== renderer.domElement) {
@@ -1382,12 +1461,14 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
     };
 
     const handleCockpitPointerUp = () => {
+      engineMode.pointerUp();
       mouseStarter = false;
       orbitDragX = null;
       lookDrag = null;
     };
 
     const handleCockpitContextMenu = (event: MouseEvent) => {
+      if (engineMode.view) event.preventDefault();
       if (cameraModeRef.current === 'cockpit' && pickCockpitControl(event) === 'gear') {
         event.preventDefault();
       }
@@ -1396,6 +1477,12 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
     renderer.domElement.addEventListener('pointermove', handleCockpitPointerMove);
     renderer.domElement.addEventListener('pointerdown', handleCockpitPointerDown);
     renderer.domElement.addEventListener('contextmenu', handleCockpitContextMenu);
+    const handleEngineWheel = (event: WheelEvent) => {
+      if (!engineMode.view) return;
+      event.preventDefault();
+      engineMode.wheel(event.deltaY);
+    };
+    renderer.domElement.addEventListener('wheel', handleEngineWheel, { passive: false });
     window.addEventListener('pointerup', handleCockpitPointerUp);
     window.addEventListener('pointercancel', handleCockpitPointerUp);
 
@@ -1913,6 +2000,8 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
 
         if (!uTurnActive) {
           // Normal 4-wheel vehicle physics
+          // l'état des pièces (usées, démontées) modifie la chaîne cinématique de ce pas
+          phys.drivetrain.fx = effectsOf(maint, { lights: headlightMode, charge: phys.drivetrain.battery });
           const stepRes = stepVehiclePhysics(
             phys,
             {
@@ -1944,6 +2033,21 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
           );
 
           handleDriveFeedback(now, stepRes);
+          {
+            const dtn = phys.drivetrain;
+            const wearMsgs = tickWear(maint, {
+              dt,
+              engineOn: dtn.engineState === 'running',
+              rpmNorm: dtn.rpm / drivetrainSpec.limiterRpm,
+              coolantTemp: dtn.coolantTemp,
+              dusty: phys.surfaceType === 'laterite',
+              charge: dtn.battery,
+              clutchWear: dtn.clutchWear
+            });
+            if (wearMsgs.length) cockpitMessage = wearMsgs.join(' ');
+            if (prevEngineState === 'cranking' && dtn.engineState === 'running') startedEvent(maint, dtn.coolantTemp < 50);
+            prevEngineState = dtn.engineState;
+          }
 
           soundEngine.updateEngineHum(phys.rpm, isThrottle ? throttlePedal : 0, false, {
             running: phys.drivetrain.engineState !== 'off' && phys.drivetrain.engineState !== 'stalled',
@@ -2107,6 +2211,22 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
         needs.stress = stress;
         needs.intoxication = intoxication;
         if (!dead) tickNeeds(needs, dt, { fast: !onFoot && phys.vForward > 12, walking: onFoot && walkerMoving });
+        const wetMsg = dead ? null : wetSelf(needs);
+        if (wetMsg) cockpitMessage = wetMsg;
+        const prevGesture = gesture;
+        gesture = dead ? 'none' : keys['KeyG'] ? 'finger' : keys['KeyU'] && onFoot && needs.bladder > 0 ? 'pee' : 'none';
+        if (gesture === 'finger' && prevGesture !== 'finger' && now >= fingerReadyAt) {
+          middleFinger(needs);
+          fingerReadyAt = now + GESTURES.fingerCooldown * 1000;
+        }
+        if (gesture === 'pee') {
+          if (!peeStep(needs, dt)) cockpitMessage = 'Ahh… ça va mieux.';
+          else if (prevGesture !== 'pee') cockpitMessage = 'Pipi au bord de la route…';
+        } else if (keys['KeyU'] && !dead && !onFoot) {
+          cockpitMessage = 'Sors du taxi-be (Entrée) pour faire pipi.';
+        } else if (keys['KeyU'] && !dead && prevGesture !== 'pee' && needs.bladder <= 0) {
+          cockpitMessage = 'Pas envie pour l’instant.';
+        }
         const requestedAction = pendingCockpitActionRef.current;
         pendingCockpitActionRef.current = null;
         if (requestedAction && !dead) {
@@ -2144,6 +2264,27 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
           if (!nearShop) cockpitMessage = 'Il faut être au comptoir de l’épicerie pour acheter.';
           else {
             const r = buy(shopItem, ariaryEarned, inventory, needs);
+            ariaryEarned = r.money;
+            cockpitMessage = r.message;
+            soundEngine.playAriaryCollect();
+          }
+        }
+        const garageReq = pendingGarageRef.current;
+        pendingGarageRef.current = null;
+        if (garageReq && !dead) {
+          if (!nearGarage) cockpitMessage = 'Il faut être au comptoir du garage pour acheter des pièces.';
+          else if (garageReq === 'recharge') {
+            if (!maint.parts.battery.installed) cockpitMessage = 'Aucune batterie montée à recharger.';
+            else if (phys.drivetrain.battery > 95) cockpitMessage = 'La batterie est déjà pleine.';
+            else if (ariaryEarned < RECHARGE_PRICE) cockpitMessage = `Recharge de la batterie : ${RECHARGE_PRICE.toLocaleString('fr-FR')} Ar, il t’en manque.`;
+            else {
+              ariaryEarned -= RECHARGE_PRICE;
+              phys.drivetrain.battery = 100;
+              cockpitMessage = 'Batterie rechargée.';
+              soundEngine.playAriaryCollect();
+            }
+          } else {
+            const r = buyPart(maint, garageReq, ariaryEarned);
             ariaryEarned = r.money;
             cockpitMessage = r.message;
             soundEngine.playAriaryCollect();
@@ -2268,7 +2409,9 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
         doorDist = onFoot ? Math.hypot(walker.x - _door.x, walker.z - _door.z) : 0;
         if (pendingToggleFoot) {
           pendingToggleFoot = false;
-          if (dead) {
+          if (engineMode.view) {
+            cockpitMessage = 'Referme le capot (E) avant de remonter dans le taxi-be.';
+          } else if (dead) {
             // rien : l'écran de fin attend « Recommencer »
           } else if (!onFoot) {
             if (Math.abs(phys.vForward) * 3.6 > WALK.maxExitKmh) {
@@ -2281,7 +2424,7 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
               walker.pitch = 0;
               doorDist = 0;
               activeCockpitItem = null;
-              cockpitMessage = 'Dehors. Frein à main serré. Clic : regarder à la souris, Z/Q/S/D : marcher, Maj : courir, Entrée près de la portière : remonter.';
+              cockpitMessage = 'Dehors. Frein à main serré. Clic : regarder à la souris, Z/Q/S/D : marcher, Maj : courir, U : pipi, G : doigt d’honneur, Entrée près de la portière : remonter.';
             }
           } else if (doorDist <= WALK.doorReach) {
             onFoot = false;
@@ -2294,15 +2437,18 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
         }
         footPrompt = '';
         nearShop = false;
+        nearGarage = false;
         walkerMoving = false;
         if (onFoot) {
-          const fk = dead ? NO_KEYS : keys;
+          // mort, ou penché sur le moteur : on ne marche plus
+          const frozen = dead || engineMode.view;
+          const fk = frozen ? NO_KEYS : keys;
           const fwd =
-            (fk['KeyW'] || fk['KeyZ'] || fk['ArrowUp'] || (!dead && tcRaw.throttle) ? 1 : 0) -
-            (fk['KeyS'] || fk['ArrowDown'] || (!dead && tcRaw.brake) ? 1 : 0);
+            (fk['KeyW'] || fk['KeyZ'] || fk['ArrowUp'] || (!frozen && tcRaw.throttle) ? 1 : 0) -
+            (fk['KeyS'] || fk['ArrowDown'] || (!frozen && tcRaw.brake) ? 1 : 0);
           const strafe = (fk['KeyD'] ? 1 : 0) - (fk['KeyA'] || fk['KeyQ'] ? 1 : 0);
           const turn =
-            (fk['ArrowLeft'] || (!dead && tcRaw.left) ? 1 : 0) - (fk['ArrowRight'] || (!dead && tcRaw.right) ? 1 : 0);
+            (fk['ArrowLeft'] || (!frozen && tcRaw.left) ? 1 : 0) - (fk['ArrowRight'] || (!frozen && tcRaw.right) ? 1 : 0);
           walkerMoving = fwd !== 0 || strafe !== 0;
           walkStep(
             walker,
@@ -2311,10 +2457,10 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
             road,
             { zMin: 4, zMax: routeLength - 4, tunnel: tunnelEnd > tunnelStart ? [tunnelStart, tunnelEnd] : null },
             {
-              x: taxibe.root.position.x,
-              z: taxibe.root.position.z,
+              x: taxibe.root.position.x + Math.sin(taxibe.root.rotation.y) * busBoxOff,
+              z: taxibe.root.position.z + Math.cos(taxibe.root.rotation.y) * busBoxOff,
               yaw: taxibe.root.rotation.y,
-              halfLen: BUS_HALF_LEN,
+              halfLen: busBoxHalfLen,
               halfWid: 1.05
             }
           );
@@ -2322,6 +2468,7 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
 
           const pump = pumps.find((p) => Math.hypot(walker.x - p.frontX, walker.z - p.frontZ) < WALK.pumpReach);
           const shop = shops.find((s) => Math.hypot(walker.x - s.frontX, walker.z - s.frontZ) < WALK.shopReach);
+          const garage = garages.find((s) => Math.hypot(walker.x - s.frontX, walker.z - s.frontZ) < WALK.shopReach);
           if (pump) {
             const busNear = Math.hypot(taxibe.root.position.x - pump.x, taxibe.root.position.z - pump.z) < WALK.pumpHose;
             if (!busNear) footPrompt = 'Gare le taxi-be près de la pompe pour faire le plein';
@@ -2343,6 +2490,11 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
           } else if (shop) {
             nearShop = true;
             footPrompt = 'F : acheter à l’épicerie';
+          } else if (garage) {
+            nearGarage = true;
+            footPrompt = 'F : acheter des pièces au garage';
+          } else if (engineMode.reach(walker.x, walker.z)) {
+            footPrompt = 'E : ouvrir le capot';
           } else if (doorDist <= WALK.doorReach) {
             footPrompt = 'Entrée : remonter dans le taxi-be';
           } else if (inventory.jerrycan > 0 && doorDist <= WALK.jerrycanReach) {
@@ -2364,6 +2516,7 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
           }
         }
         if (dead && document.pointerLockElement === renderer.domElement) document.exitPointerLock();
+        if (engineMode.view && (dead || !onFoot || Math.abs(phys.vForward) > 0.6)) engineMode.close();
         const focusZ = onFoot ? walker.z : phys.z;
 
         // Le taxibe qui continue pousse les corps restés devant lui
@@ -2576,7 +2729,7 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
         // - Main & bras droits tiennent le volant, déplacent clé/vitesse/starter/frein à main/essuie-glaces,
         //   ou laissent place à l'animation boire/fumer (touches 1/2/3).
         const showLeftCockpit = cockpitCam;
-        const showRightCockpit = cockpitCam && activeCockpitItem === null;
+        const showRightCockpit = cockpitCam && activeCockpitItem === null && fpBody.fingerBlend < 0.5;
         taxibe.wheelHands.visible = showLeftCockpit;
         taxibe.cockpitLeftHand.visible = showLeftCockpit;
         taxibe.cockpitArms.left.visible = showLeftCockpit;
@@ -3432,7 +3585,7 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
         const followYaw = mode === 'chase' ? roadFollowYaw + orbitYaw : roadFollowYaw;
 
         const targetNear = mode === 'cockpit' || onFoot ? 0.05 : 0.35;
-        const targetFov = onFoot ? 72 : mode === 'cockpit' ? 68 : 58 + Math.min(8, (currentKmh / 90) * 8);
+        const targetFov = onFoot ? (engineMode.view ? 52 : 72) : mode === 'cockpit' ? 68 : 58 + Math.min(8, (currentKmh / 90) * 8);
         if (Math.abs(camera.fov - targetFov) > 0.1 || Math.abs(camera.near - targetNear) > 0.001) {
           camera.fov = THREE.MathUtils.lerp(camera.fov, targetFov, dt * 5);
           camera.near = targetNear;
@@ -3449,10 +3602,12 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
 
         if (onFoot) {
           const camDrunk = intoxication / 100;
+          // la tête se penche en avant quand on baisse les yeux : on voit son ventre, ses jambes et ses pieds
+          const lean = Math.max(0, -walker.pitch) * 0.17;
           camera.position.set(
-            walker.x,
-            road.getRoadY(walker.z) + WALK.eyeHeight + (walkerMoving ? Math.sin(walker.bob) * 0.035 : 0),
-            walker.z
+            walker.x + Math.sin(walker.yaw) * lean,
+            road.getRoadY(walker.z) + WALK.eyeHeight - lean * 0.35 + (walkerMoving ? Math.sin(walker.bob) * 0.035 : 0),
+            walker.z + Math.cos(walker.yaw) * lean
           );
           camera.rotation.set(
             walker.pitch + Math.sin(now * 0.0007 + 0.6) * camDrunk * 0.04,
@@ -3570,6 +3725,25 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
           camShakeAmp = 0;
         }
 
+        // vue moteur : caméra orbitale autour du moteur (fondu depuis la vue à pied), capot animé, survol des pièces
+        engineMode.applyCamera(dt);
+        engineMode.update(dt, renderer.domElement);
+
+        updateFirstPersonBody(fpBody, {
+          camera,
+          onFoot: onFoot && !engineMode.active,
+          cockpitCam: !onFoot && mode === 'cockpit',
+          x: walker.x,
+          z: walker.z,
+          yaw: walker.yaw,
+          bob: walker.bob,
+          moving: walkerMoving,
+          gesture,
+          dt,
+          time: now * 0.001,
+          groundAt: (z) => road.getRoadY(z)
+        });
+
         pollution.update(dt, focusZ, phys.routeDir, weather.state.wind, renderer.domElement.height * 0.5);
         weather.setLocalHaze(hazeAt(focusZ), dt);
 
@@ -3681,6 +3855,7 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
             intoxication: Math.round(intoxication),
             cigaretteCount: inventory.cigarettes,
             hunger: Math.round(needs.hunger),
+            bladder: Math.round(needs.bladder),
             inventory: {
               mofo: inventory.mofo,
               rano: inventory.rano,
@@ -3700,7 +3875,9 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
             worldEventType,
             weatherKind: weather.state.kind,
             weatherRain: weather.state.rain,
-            headlightMode
+            headlightMode,
+            engine: engineMode.telemetry(),
+            nearGarage
           });
         }
       } else {
@@ -3739,6 +3916,9 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
           fuel: phys.fuelPercent,
           hunger: needs.hunger,
           thirst: needs.thirst,
+          stress: needs.stress,
+          bladder: needs.bladder,
+          gesture,
           dead,
           onFoot,
           walker: { x: walker.x, z: walker.z, yaw: walker.yaw },
@@ -3747,6 +3927,15 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
           inventory: { ...inventory },
           shops: shops.map((sp) => ({ x: sp.frontX, z: sp.frontZ })),
           pumps: pumps.map((sp) => ({ x: sp.frontX, z: sp.frontZ })),
+          garages: garages.map((sp) => ({ x: sp.frontX, z: sp.frontZ })),
+          nearGarage,
+          engineView: engineMode.view,
+          partNdc: engineMode.view ? engineMode.partNdc() : null,
+          hover: engineMode.telemetry().hover,
+          selected: engineMode.telemetry().selected,
+          maint: JSON.parse(JSON.stringify(maint)),
+          battery: phys.drivetrain.battery,
+          money: ariaryEarned,
           roadX: road.getRoadX(onFoot ? walker.z : phys.z)
         };
       },
@@ -3788,6 +3977,7 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
       renderer.domElement.removeEventListener('pointermove', handleCockpitPointerMove);
       renderer.domElement.removeEventListener('pointerdown', handleCockpitPointerDown);
       renderer.domElement.removeEventListener('contextmenu', handleCockpitContextMenu);
+      renderer.domElement.removeEventListener('wheel', handleEngineWheel);
       window.removeEventListener('pointerup', handleCockpitPointerUp);
       window.removeEventListener('pointercancel', handleCockpitPointerUp);
       for (const d of goreDebris) {

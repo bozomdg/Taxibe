@@ -28,7 +28,10 @@ const KEYS: { key: string; label: string }[] = [
   { key: 'K', label: 'Essuie-glaces (Arrêt → Lent → Rapide)' },
   { key: 'P', label: 'Basculer conduite manuelle / conduite assistée' },
   { key: 'Entrée', label: 'Sortir du taxi-be (à l’arrêt) ou y remonter près de la portière ; à pied : Z/Q/S/D marcher, Maj courir, clic puis souris pour regarder' },
-  { key: 'F', label: 'À pied : acheter dans une épicerie (à chaque arrêt et dans les quartiers), ou maintenir pour faire le plein à une station GASOIL' },
+  { key: 'U', label: 'Maintenir à pied : faire pipi (la vessie monte quand on boit ; à 100 %, on se fait dessus)' },
+  { key: 'G', label: 'Maintenir : doigt d’honneur, le stress baisse un peu' },
+  { key: 'F', label: 'À pied : acheter dans une épicerie (à chaque arrêt et dans les quartiers), des pièces au garage (à côté des stations), ou maintenir pour faire le plein à une station GASOIL' },
+  { key: 'E (à pied)', label: 'Devant le capot : ouvrir la vue moteur (contact coupé). Clic sur une pièce (ou Tab), puis maintenir Espace ou le clic : dévisser, ou visser celle de ta poche. Glisser : tourner, molette : zoom, E ou Échap : refermer' },
   { key: '4 / 5 / 6', label: 'Manger un mofo, boire de l’eau, verser un bidon de gasoil (à pied, près du taxi-be)' },
   { key: 'V', label: 'Changer de caméra (3e personne → chauffeur → drone) ; en 3e personne, glisser la souris tourne la caméra' },
   { key: '1 / 2 / 3', label: 'Bière · Toka gasy · Cigarette (vue chauffeur)' }
