@@ -774,26 +774,36 @@ export function createLateriteTexture(baseHex: string): THREE.CanvasTexture {
   ctx.fillRect(0, 0, 512, 512);
 
   const palette = [
-    'rgba(185, 62, 32, 0.35)',
-    'rgba(122, 42, 24, 0.32)',
-    'rgba(214, 118, 58, 0.25)',
-    'rgba(86, 112, 46, 0.22)'
+    'rgba(185, 62, 32, 0.22)',
+    'rgba(122, 42, 24, 0.2)',
+    'rgba(214, 118, 58, 0.16)',
+    'rgba(96, 112, 52, 0.24)'
   ];
-  for (let i = 0; i < 420; i++) {
-    const x = (i * 131) % 512;
-    const y = (i * 197) % 512;
-    const rx = 12 + (i % 34);
-    const ry = 8 + ((i * 7) % 24);
-    ctx.fillStyle = palette[i % palette.length];
-    ctx.beginPath();
-    ctx.ellipse(x, y, rx, ry, (i % 6) * 0.5, 0, Math.PI * 2);
-    ctx.fill();
+  // Taches douces placées au hasard et dessinées en tuile (raccord invisible) : plus de motif « léopard »
+  const rand = makeRng(0x1a7e);
+  for (let i = 0; i < 140; i++) {
+    const x = rand() * 512;
+    const y = rand() * 512;
+    const r = 20 + rand() * 70;
+    const col = palette[Math.floor(rand() * palette.length)];
+    for (const ox of [-512, 0, 512]) {
+      for (const oy of [-512, 0, 512]) {
+        const g = ctx.createRadialGradient(x + ox, y + oy, 0, x + ox, y + oy, r);
+        g.addColorStop(0, col);
+        g.addColorStop(1, 'rgba(0,0,0,0)');
+        ctx.fillStyle = g;
+        ctx.fillRect(x + ox - r, y + oy - r, r * 2, r * 2);
+      }
+    }
+  }
+  // touffes d'herbe sèche et cailloux
+  for (let i = 0; i < 900; i++) {
+    ctx.fillStyle = rand() < 0.5 ? 'rgba(92,110,48,0.35)' : 'rgba(150,140,70,0.25)';
+    ctx.fillRect(rand() * 512, rand() * 512, 1 + rand() * 2, 3 + rand() * 4);
   }
   for (let i = 0; i < 4000; i++) {
-    const x = (i * 71) % 512;
-    const y = (i * 163) % 512;
-    ctx.fillStyle = i % 2 === 0 ? 'rgba(0,0,0,0.12)' : 'rgba(255,220,180,0.08)';
-    ctx.fillRect(x, y, 2, 2);
+    ctx.fillStyle = rand() < 0.5 ? 'rgba(0,0,0,0.12)' : 'rgba(255,220,180,0.08)';
+    ctx.fillRect(rand() * 512, rand() * 512, 2, 2);
   }
 
   const tex = finalizeTexture(canvas, 8, 8);
@@ -1104,7 +1114,11 @@ export function createSkyDome(topHex: string, horizonHex: string, isGolden: bool
       midColor: { value: midColor },
       bottomColor: { value: botColor },
       uOvercast: { value: 0 },
-      uFlash: { value: 0 }
+      uFlash: { value: 0 },
+      uTime: { value: 0 },
+      // nuages : face éclairée / dessous à l'ombre (rosés au couchant)
+      uCloudLit: { value: new THREE.Color(isGolden ? '#ffd2a8' : '#ffffff') },
+      uCloudShade: { value: new THREE.Color(isGolden ? '#b9727a' : '#aeb9c8') }
     },
     vertexShader: `
       varying vec3 vWorldPos;
@@ -1120,11 +1134,37 @@ export function createSkyDome(topHex: string, horizonHex: string, isGolden: bool
       uniform vec3 bottomColor;
       uniform float uOvercast;
       uniform float uFlash;
+      uniform float uTime;
+      uniform vec3 uCloudLit;
+      uniform vec3 uCloudShade;
       varying vec3 vWorldPos;
+      float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+      float noise(vec2 p) {
+        vec2 i = floor(p);
+        vec2 f = fract(p);
+        f = f * f * (3.0 - 2.0 * f);
+        return mix(mix(hash(i), hash(i + vec2(1.0, 0.0)), f.x), mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), f.x), f.y);
+      }
+      float fbm(vec2 p) {
+        float v = 0.0;
+        float a = 0.5;
+        for (int i = 0; i < 5; i++) { v += a * noise(p); p = p * 2.03 + vec2(1.7, 9.2); a *= 0.5; }
+        return v;
+      }
       void main() {
-        float h = normalize(vWorldPos).y;
+        vec3 dir = normalize(vWorldPos);
+        float h = dir.y;
         vec3 col = mix(bottomColor, midColor, smoothstep(-0.04, 0.22, h));
         col = mix(col, topColor, smoothstep(0.18, 0.72, h));
+        // Nuages volumétriques simulés (bruit projeté sur un plafond) : remplacent les maillages « galets »
+        if (h > 0.0) {
+          vec2 uv = dir.xz / (h + 0.12) * 1.4 + vec2(uTime * 0.006, uTime * 0.002);
+          float n = fbm(uv);
+          float cover = mix(0.5, 0.3, clamp(uOvercast, 0.0, 1.0));
+          float c = smoothstep(cover, cover + 0.2, n) * smoothstep(0.0, 0.16, h);
+          float lit = clamp((n - fbm(uv + vec2(0.06, 0.04))) * 4.0 + 0.55, 0.0, 1.0);
+          col = mix(col, mix(uCloudShade, uCloudLit, lit), c * 0.92);
+        }
         float lum = dot(col, vec3(0.299, 0.587, 0.114));
         vec3 stormCol = mix(vec3(lum * 0.75), vec3(0.32, 0.37, 0.44), 0.55);
         col = mix(col, stormCol, clamp(uOvercast, 0.0, 1.0));

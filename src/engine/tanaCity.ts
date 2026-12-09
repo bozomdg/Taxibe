@@ -1,12 +1,11 @@
 import * as THREE from 'three';
-import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import type { TaxibeLine } from '../data/madagascarData';
 import { quartierAt, type RouteFrame, TANA_LANDMARKS } from './tanaGeo';
 import {
   createRovaPalace,
   createMahamasinaStadium
 } from './malagasyWorld';
-import { makeTerrainSampler } from './roadOverhaul';
+import { makeTerrainSampler, puffCrown } from './roadOverhaul';
 import {
   apartmentArchetype,
   type Archetype,
@@ -472,14 +471,8 @@ function buildJacarandaTemplates(): {
     [0.45, 6.1, -0.85, 1.8],
     [-0.6, 5.7, 1.05, 1.7]
   ];
-  const parts = puffs.map(([px, py, pz, r]) => {
-    const g = new THREE.IcosahedronGeometry(r, 1);
-    g.scale(1.2, 0.75, 1.2);
-    g.translate(px, py, pz);
-    return g;
-  });
-  const crown = mergeGeometries(parts);
-  return { trunk, crown: crown ?? parts[0] };
+  // ombre par facette multipliée par la couleur d'instance
+  return { trunk, crown: puffCrown(puffs, [1.2, 0.75, 1.2], 3.6, 7.0) };
 }
 
 /**
@@ -746,7 +739,8 @@ export function buildTanaCity(
   // ---------- 1. Plaine de base ----------
   const ground = new THREE.Mesh(
     new THREE.PlaneGeometry(2600, frame.totalLength + 1800),
-    new THREE.MeshStandardMaterial({ color: line.groundHex, roughness: 0.96 })
+    // plaine lointaine : latérite mêlée d'herbe, moins saturée que le sol au bord de la route
+    new THREE.MeshStandardMaterial({ color: new THREE.Color(line.groundHex).lerp(new THREE.Color(0x5f6a3a), 0.5), roughness: 0.96 })
   );
   ground.rotation.x = -Math.PI / 2;
   ground.position.set(0, -1.35, frame.totalLength * 0.5);
@@ -971,7 +965,7 @@ export function buildTanaCity(
     );
     const crownMesh = new THREE.InstancedMesh(
       crown,
-      new THREE.MeshStandardMaterial({ roughness: 0.72 }),
+      new THREE.MeshStandardMaterial({ roughness: 0.95, vertexColors: true }),
       treeSpots.length
     );
     const dummy = new THREE.Object3D();

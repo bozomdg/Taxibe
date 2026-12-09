@@ -17,3 +17,13 @@ project.local.yaml
 production/session-logs/
 production/session-state/
 .scratch/
+
+# graphify
+graphify-out/
+
+# Photos privées des visages PNJ (amis) et captures où on les voit : jamais sur GitHub
+src/assets/pnj/
+production/qa/evidence/2026-12-08-pnj/pnj-alignes.png
+production/qa/evidence/2026-12-08-pnj/pnj-visages.png
+production/qa/evidence/2026-12-08-gtasa/pnj-ps2-alignes.png
+production/qa/evidence/2026-12-08-gtasa/pnj-ps2-visages.png

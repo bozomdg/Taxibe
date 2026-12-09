@@ -116,23 +116,23 @@ const WS_RAIN_FRAG = /* glsl */ `
       wipeFactor = min(wipeFactor, w1);
     }
 
+    // Une seule couche : la seconde (petites gouttes) donnait un effet de neige et coûtait 9 tours de boucle par pixel
     vec3 l1 = rainLayer(vUv, 13.0, 1.0, 1.3);
-    vec3 l2 = rainLayer(vUv, 25.0, 0.52, 7.9);
 
-    float drops = max(l1.x, l2.x * 0.85);
-    float trails = max(l1.y, l2.y * 0.6);
+    float drops = l1.x;
+    float trails = l1.y;
 
+    // Goutte = lentille presque transparente : centre clair, bord sombre (réfraction), pas un disque blanc
+    float edge = smoothstep(0.45, 1.0, l1.z) * drops;
     float wetGlass = smoothstep(0.04, 0.55, wipeFactor);
-    float dropAlpha = drops * (0.28 + 0.52 * uRain) * (0.08 + 0.92 * wetGlass);
-    float trailAlpha = trails * 0.18 * uRain * wetGlass;
+    float dropAlpha = drops * (0.1 + 0.22 * uRain) * (0.08 + 0.92 * wetGlass) * (0.6 + 0.9 * edge);
+    float trailAlpha = trails * 0.14 * uRain * wetGlass;
     float mistAlpha = 0.09 * uRain * (0.12 + 0.88 * wetGlass);
 
-    float totalAlpha = clamp(dropAlpha + trailAlpha + mistAlpha, 0.0, 0.78);
+    float totalAlpha = clamp(dropAlpha + trailAlpha + mistAlpha, 0.0, 0.55);
     if (totalAlpha < 0.005) discard;
 
-    // Reflets ciel & contour lumineux des gouttes
-    float rim = smoothstep(0.3, 0.95, max(l1.z, l2.z));
-    vec3 col = mix(uSkyColor * 0.85 + vec3(0.18), vec3(0.95, 0.98, 1.0), drops * (0.45 + 0.4 * rim));
+    vec3 col = mix(uSkyColor * 1.08 + vec3(0.04), uSkyColor * 0.38, edge);
 
     gl_FragColor = vec4(col, totalAlpha);
   }

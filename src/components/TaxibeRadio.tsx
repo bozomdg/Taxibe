@@ -65,8 +65,6 @@ export const TaxibeRadio: React.FC = () => {
     const [selectedPlaylistUri, setSelectedPlaylistUri] = useState<string>('');
     const [track, setTrack] = useState<TrackInfo | null>(null);
     const [errorMsg, setErrorMsg] = useState<string | null>(null);
-    const [isMinimized, setIsMinimized] = useState(false);
-
     const playerRef = useRef<any>(null);
     const redirectUri = 'http://127.0.0.1:5173/';
     const isExpectedOrigin =
@@ -263,17 +261,17 @@ export const TaxibeRadio: React.FC = () => {
     return (
         <div
             onMouseLeave={restoreGameFocus}
-            className="fixed bottom-4 right-4 z-40 w-80 rounded-xl border border-amber-500/40 bg-zinc-950/90 text-zinc-100 shadow-2xl backdrop-blur-md"
+            className="text-[#F4EDE1]"
         >
             {/* En-tête autoradio */}
-            <div className="flex items-center justify-between border-b border-zinc-800 px-3 py-2">
+            <div className="flex items-center justify-between pb-2">
                 <div className="flex items-center gap-2">
                     <span
                         className={`inline-block h-2 w-2 rounded-full ${deviceId ? 'animate-pulse bg-emerald-400' : 'bg-amber-400'
                             }`}
                     />
-                    <span className="font-mono text-xs font-bold text-amber-400">
-                        {deviceId ? 'SPOTIFY LIVE' : 'AUTORADIO FM'}
+                    <span className="text-xs font-bold">
+                        {deviceId ? 'Spotify connecté' : 'Autoradio'}
                     </span>
                 </div>
 
@@ -291,18 +289,10 @@ export const TaxibeRadio: React.FC = () => {
                             Déco
                         </button>
                     )}
-                    <button
-                        type="button"
-                        onClick={() => setIsMinimized((v) => !v)}
-                        className="rounded bg-zinc-800 px-2 py-0.5 text-[11px] hover:bg-zinc-700"
-                    >
-                        {isMinimized ? '▲' : '▼'}
-                    </button>
                 </div>
             </div>
 
-            {!isMinimized && (
-                <div className="p-3">
+            <div>
                     {errorMsg && (
                         <p className="mb-2 rounded bg-red-950/80 p-2 text-[11px] text-red-300">
                             {errorMsg}
@@ -419,7 +409,6 @@ export const TaxibeRadio: React.FC = () => {
                         </div>
                     )}
                 </div>
-            )}
         </div>
     );
 };

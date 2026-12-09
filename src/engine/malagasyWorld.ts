@@ -21,20 +21,25 @@ import {
   tranoGasyArchetype
 } from './malagasyArchitecture';
 import {
+  canvasMaterial,
   glowTexture,
+  matAwning,
   matBrick,
   matGranite,
   matIron,
   matLamp,
   matPlain,
   matRoad,
+  matShopSign,
   matStone,
   matStucco,
+  matVertexColor,
+  matWood,
   PartBuilder,
   sharedGeo,
   worldUV
 } from './pbrMaterials';
-import { makeTerrainSampler } from './roadOverhaul';
+import { makeTerrainSampler, roughenCrown } from './roadOverhaul';
 
 /** Indices fournis par la trame de route réelle d'Antananarivo (tanaGeo) */
 export interface TanaWorldHints {
@@ -115,6 +120,80 @@ export interface StopVisual {
   alightedThisLap: boolean;
   gpsCoords: string;
 }
+
+/** Épicerie ou pompe où le chauffeur à pied interagit ; (frontX, frontZ) : là où il se tient. */
+export interface ServicePoint {
+  x: number;
+  y: number;
+  z: number;
+  frontX: number;
+  frontZ: number;
+  /** orientation : le comptoir (-X local) regarde la chaussée */
+  yaw: number;
+}
+
+/** Épicerie-gargote : comptoir face à la chaussée (-X local), toile rayée, enseigne, marchandises. */
+let kioskParts: Map<string, THREE.BufferGeometry> | null = null;
+const kioskSlots = (): Map<string, THREE.BufferGeometry> =>
+  (kioskParts ??= (() => {
+    const pb = new PartBuilder();
+    const box = (slot: string, size: [number, number, number], pos: [number, number, number], color?: number, rot: [number, number, number] = [0, 0, 0]) =>
+      pb.add(slot, new THREE.BoxGeometry(...size), pos, rot, [1, 1, 1], color === undefined ? {} : { color });
+    box('wood', [0.9, 1.0, 2.4], [-0.2, 0.5, 0]);
+    box('wood', [0.1, 2.3, 2.4], [0.6, 1.15, 0]);
+    box('wood', [0.5, 0.05, 2.3], [0.32, 1.25, 0]);
+    box('wood', [0.5, 0.05, 2.3], [0.32, 1.75, 0]);
+    for (const [px, pz] of [[-0.62, -1.15], [-0.62, 1.15], [0.6, -1.15], [0.6, 1.15]]) {
+      pb.add('wood', new THREE.CylinderGeometry(0.05, 0.05, 2.4, 6), [px, 1.2, pz]);
+    }
+    pb.add('roof', new THREE.BoxGeometry(1.7, 0.05, 2.9), [-0.05, 2.45, 0], [0, 0, 0.12]);
+    box('sign', [0.06, 0.42, 2.2], [-0.7, 2.12, 0]);
+    // marchandises : bouteilles d'eau, bières, paquets, régimes de bananes, mofo gasy
+    const goods: [number, number, number, number][] = [];
+    for (let i = 0; i < 9; i++) goods.push([0.32, 1.37, -1.0 + i * 0.25, [0x9fd3e8, 0x5a3a1c, 0x2e7d32, 0xe8c33a][i % 4]]);
+    for (let i = 0; i < 8; i++) goods.push([0.32, 1.87, -0.95 + i * 0.27, [0xd9452b, 0xf2f2ea, 0x2457a6, 0xe08a1e][i % 4]]);
+    goods.forEach(([x, y, z, c], i) => {
+      if (i < 9) pb.add('goods', new THREE.CylinderGeometry(0.045, 0.05, 0.24, 6), [x, y, z], [0, 0, 0], [1, 1, 1], { color: c });
+      else pb.add('goods', new THREE.BoxGeometry(0.22, 0.2, 0.16), [x, y + 0.1, z], [0, 0, 0], [1, 1, 1], { color: c });
+    });
+    for (let i = 0; i < 6; i++) {
+      pb.add('goods', new THREE.SphereGeometry(0.07, 7, 5), [-0.42, 1.04, -0.6 + i * 0.13], [0, 0, 0], [1, 0.55, 1], { color: 0xc98a3a });
+    }
+    pb.add('goods', new THREE.CylinderGeometry(0.03, 0.03, 0.34, 5), [-0.3, 1.18, 0.75], [0.5, 0, 0.3], [1, 1, 1], { color: 0xe7c83d });
+    pb.add('goods', new THREE.CylinderGeometry(0.03, 0.03, 0.34, 5), [-0.3, 1.18, 0.85], [0.6, 0, -0.2], [1, 1, 1], { color: 0xe7c83d });
+    return pb.build();
+  })());
+
+/** Pompe à gasoil des terminus : socle, colonne, afficheur, pistolet ; tout en couleurs de sommets. */
+const pumpGeo = () =>
+  sharedGeo('fuelPump', () => {
+    const pb = new PartBuilder();
+    const add = (g: THREE.BufferGeometry, pos: [number, number, number], color: number, rot: [number, number, number] = [0, 0, 0]) =>
+      pb.add('p', g, pos, rot, [1, 1, 1], { color });
+    add(new THREE.BoxGeometry(1.3, 0.16, 1.8), [0, 0.08, 0], 0x8d8a84);
+    add(new THREE.BoxGeometry(0.55, 1.7, 0.85), [0, 1.0, 0], 0xc62f25);
+    add(new THREE.BoxGeometry(0.6, 0.34, 0.9), [0, 2.02, 0], 0xf1ede2);
+    add(new THREE.BoxGeometry(0.03, 0.3, 0.5), [-0.29, 1.45, 0], 0x1d2a22);
+    add(new THREE.BoxGeometry(0.04, 0.08, 0.44), [-0.3, 1.47, 0], 0x7fe08a);
+    add(new THREE.BoxGeometry(0.12, 0.22, 0.08), [-0.33, 1.05, 0.26], 0x1b1b1b);
+    add(new THREE.TorusGeometry(0.32, 0.022, 5, 12, Math.PI * 1.2), [-0.32, 0.72, 0.26], 0x161616, [0, Math.PI / 2, 0]);
+    add(new THREE.CylinderGeometry(0.05, 0.05, 2.6, 6), [0.45, 1.3, -0.7], 0xd8d4c8);
+    return pb.build().get('p')!;
+  });
+
+/** Panneau « GASOIL » au-dessus de la pompe. */
+const matPumpSign = () =>
+  canvasMaterial('pumpSign', 256, 96, (c) => {
+    c.fillStyle = '#c62f25';
+    c.fillRect(0, 0, 256, 96);
+    c.fillStyle = '#fff6e0';
+    c.fillRect(8, 8, 240, 80);
+    c.fillStyle = '#c62f25';
+    c.font = 'bold 54px "Trebuchet MS", sans-serif';
+    c.textAlign = 'center';
+    c.textBaseline = 'middle';
+    c.fillText('GASOIL', 128, 50);
+  }, { roughness: 0.7 });
 
 export interface PotholeVisual {
   zPos: number;
@@ -545,6 +624,26 @@ function buildContinuousRoadAndTerrain(
       lampHeadMesh.instanceMatrix.needsUpdate = true;
       poleMesh.castShadow = true;
       worldGroup.add(poleMesh, lampHeadMesh);
+      if (isGolden) {
+        // halos « corona » autour des lanternes, façon GTA : un seul Points additif pour toute la ligne
+        const halo = new THREE.Points(
+          new THREE.BufferGeometry().setAttribute(
+            'position',
+            new THREE.Float32BufferAttribute(lampSpots.flatMap((lp) => [lp.x - lp.side * 1.45, lp.y + 6.52, lp.z]), 3)
+          ),
+          new THREE.PointsMaterial({
+            map: glowTexture(),
+            color: 0xffc27a,
+            size: 2.4,
+            transparent: true,
+            opacity: 0.85,
+            blending: THREE.AdditiveBlending,
+            depthWrite: false
+          })
+        );
+        halo.renderOrder = 2;
+        worldGroup.add(halo);
+      }
       if (pool) {
         pool.instanceMatrix.needsUpdate = true;
         pool.renderOrder = 2;
@@ -606,7 +705,8 @@ function buildContinuousRoadAndTerrain(
     normalMap: createLateriteNormalTexture(line.groundHex),
     normalScale: new THREE.Vector2(0.9, 0.9),
     roughness: 0.94,
-    metalness: 0.02
+    metalness: 0.02,
+    vertexColors: true
   });
 
   const offsets = tana
@@ -617,8 +717,18 @@ function buildContinuousRoadAndTerrain(
   const cols = offsets.length;
   const tPos: number[] = [];
   const tUvs: number[] = [];
+  const tCols: number[] = [];
   const tIdx: number[] = [];
 
+  // La couleur de sommet multiplie la texture latérite : facteur = teinte voulue / teinte du sol (linéaire, par canal)
+  const groundLin = new THREE.Color(line.groundHex);
+  const tintMul = (hex: number) => {
+    const c = new THREE.Color(hex);
+    return [c.r / groundLin.r, c.g / groundLin.g, c.b / groundLin.b];
+  };
+  const bareMul = tintMul(0x8c4c36); // latérite nue un peu moins saturée que groundHex (rouge criard sous le soleil golden)
+  const grassMul = tintMul(0x6f8a3e);
+  const dustMul = tintMul(0xa8714a);
   const tunnelRibbonStart = tana ? tana.sectors.tunnelStart : 660;
   const tunnelRibbonEnd = tana ? tana.sectors.tunnelEnd : 960;
   const lakeRibbonStart = tana ? tana.sectors.lakeStart : 1160;
@@ -673,6 +783,14 @@ function buildContinuousRoadAndTerrain(
 
       tPos.push(rx + nx * off, ry + h, z + nz * off);
       tUvs.push((off + offSpan) / (offSpan * 2), i / numSteps);
+      // teinte d'ensemble : collines herbeuses, abords de route en latérite nue (casse la répétition de la texture)
+      const grass =
+        absOff < 18
+          ? 0
+          : THREE.MathUtils.clamp(Math.sin(z * 0.011 + off * 0.023) * 0.6 + Math.sin(z * 0.0047 - off * 0.017 + 1.3) * 0.5 + 0.2, 0, 1);
+      const dust = (1 - grass) * THREE.MathUtils.clamp(Math.sin(z * 0.019 - off * 0.041 + 0.7) * 0.7 + 0.1, 0, 0.8);
+      const shade = 0.88 + 0.12 * Math.sin(z * 0.031 + off * 0.05);
+      for (let k = 0; k < 3; k++) tCols.push((bareMul[k] + (grassMul[k] - bareMul[k]) * grass + (dustMul[k] - bareMul[k]) * dust) * shade);
     }
 
     if (i < numSteps) {
@@ -691,6 +809,7 @@ function buildContinuousRoadAndTerrain(
   const terrainGeo = new THREE.BufferGeometry();
   terrainGeo.setAttribute('position', new THREE.Float32BufferAttribute(tPos, 3));
   terrainGeo.setAttribute('uv', new THREE.Float32BufferAttribute(tUvs, 2));
+  terrainGeo.setAttribute('color', new THREE.Float32BufferAttribute(tCols, 3));
   terrainGeo.setIndex(tIdx);
   terrainGeo.computeVertexNormals();
   const terrainMesh = new THREE.Mesh(terrainGeo, terrainMat);
@@ -858,7 +977,7 @@ export function createJacarandaTree(seed: number): THREE.Group {
   const tree = new THREE.Group();
   const trunkMat = matPlain(0x4a3525, 0.92);
   const violetShades = [0x7c3aed, 0x8b5cf6, 0x9333ea, 0xa78bfa];
-  const blossomMat = matPlain(violetShades[seed % violetShades.length], 0.72);
+  const blossomMat = matPlain(violetShades[seed % violetShades.length], 0.95);
 
   const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.2, 0.42, 3.8, 8), trunkMat);
   trunk.position.y = 1.9;
@@ -884,7 +1003,7 @@ export function createJacarandaTree(seed: number): THREE.Group {
     [-0.6, 5.8, 1.1, 1.75]
   ];
   puffs.forEach(([px, py, pz, r]) => {
-    const puff = new THREE.Mesh(new THREE.IcosahedronGeometry(r, 1), blossomMat);
+    const puff = new THREE.Mesh(roughenCrown(new THREE.IcosahedronGeometry(r, 1)), blossomMat);
     puff.position.set(px, py, pz);
     puff.scale.set(1.22, 0.72, 1.22);
     puff.castShadow = true;
@@ -964,6 +1083,9 @@ export function buildMalagasyWorld(
   potholes: PotholeVisual[];
   particles: ParticleSystem;
   clouds: THREE.Group;
+  /** épiceries et stations GASOIL de la ligne (chauffeur à pied) */
+  shops: ServicePoint[];
+  pumps: ServicePoint[];
   /** masque les tronçons de bâti lointains (à appeler avec la position z du joueur) */
   update: (playerZ: number) => void;
 } {
@@ -1225,30 +1347,8 @@ export function buildMalagasyWorld(
     worldGroup.add(angel);
   }
 
-  // Drifting Clouds
+  // Les nuages sont dessinés dans le ciel (createSkyDome) ; groupe vide gardé pour l'API.
   const clouds = new THREE.Group();
-  const cloudMat = new THREE.MeshBasicMaterial({
-    color: isGolden ? 0xfed7aa : 0xffffff,
-    transparent: true,
-    opacity: 0.72
-  });
-  const cloudCount = Math.max(18, Math.round((routeLength / 2400) * 18));
-  for (let c = 0; c < cloudCount; c++) {
-    const cg = new THREE.Group();
-    for (let p = 0; p < 3; p++) {
-      const puff = new THREE.Mesh(new THREE.DodecahedronGeometry(10 + p * 3, 1), cloudMat);
-      puff.position.set(p * 11 - 11, (p % 2) * 3, 0);
-      puff.scale.set(1.8, 0.55, 1.1);
-      cg.add(puff);
-    }
-    cg.position.set(((c * 73) % 360) - 180, 95 + (c % 4) * 14, (c / cloudCount) * routeLength);
-    clouds.add(cg);
-  }
-  // un seul draw call pour tous les nuages (le groupe reste animé en bloc)
-  const cloudBaked = bakeStatic(clouds, 1e9);
-  clouds.clear();
-  clouds.add(...cloudBaked.children);
-  scene.add(clouds);
 
   // --- BUS STOPS WITH ARTICULATED WAITING & ALIGHTING PASSENGERS ---
   const stopVisuals: StopVisual[] = [];
@@ -1373,6 +1473,85 @@ export function buildMalagasyWorld(
     });
   });
 
+  // Épiceries-gargotes à chaque arrêt (côté +x, en face de l'abribus) et pompes à gasoil aux
+  // terminus : on y va à pied (src/engine/survival.ts). Façade au bord de la rue marchable (7 m).
+  const shops: ServicePoint[] = [];
+  const pumps: ServicePoint[] = [];
+  const servicePoint = (z: number, lateral: number): ServicePoint => {
+    const zz = Math.min(routeLength - 6, Math.max(6, z));
+    const rx = road.getRoadX(zz);
+    const yaw = Math.atan2(road.getRoadSlopeX(zz), 1) + (lateral < 0 ? Math.PI : 0);
+    return { x: rx + lateral, y: road.getRoadY(zz), z: zz, frontX: rx + Math.sign(lateral) * 6.75, frontZ: zz, yaw };
+  };
+  line.stops.forEach((stop, sIdx) => {
+    const sZ = tana?.stopZ[stop.id] ?? stop.distanceMeters;
+    shops.push(servicePoint(sZ + 4, 7.95));
+    // pompes sur le trottoir de droite à l'aller (-x) : on y va sans traverser.
+    // Celle du départ est à côté du point de départ du taxi-be (z 40), celle du terminus avant l'arrêt.
+    if (sIdx === 0) pumps.push(servicePoint(sZ + 36, -7.55));
+    else if (sIdx === line.stops.length - 1) pumps.push(servicePoint(sZ - 11, -7.55));
+  });
+  // Stations GASOIL et épiceries de quartier éparpillées dans la ville : un commerce tous les
+  // ~650 m, côtés alternés, une station sur trois ; jamais sur un arrêt, dans le tunnel ou sous un lampadaire.
+  const tunnelZone =
+    tana && tana.sectors.tunnelEnd > tana.sectors.tunnelStart
+      ? [tana.sectors.tunnelStart - 15, tana.sectors.tunnelEnd + 15]
+      : null;
+  const freeZ = (z: number): number | null => {
+    for (let k = 0; k < 8; k++, z += 7) {
+      const lampGap = (((z - 45) % 48) + 48) % 48; // lampadaires tous les 48 m depuis z = 45
+      if (
+        z > 70 &&
+        z < routeLength - 70 &&
+        !stopZs.some((sz) => Math.abs(sz - z) < 25) &&
+        !(tunnelZone && z > tunnelZone[0] && z < tunnelZone[1]) &&
+        lampGap > 3 &&
+        lampGap < 45 &&
+        ![...shops, ...pumps].some((sp) => Math.abs(sp.z - z) < 30)
+      ) {
+        return z;
+      }
+    }
+    return null;
+  };
+  for (let i = 1; i * 650 < routeLength - 70; i++) {
+    const z = freeZ(i * 650 + ((i * 137) % 160) - 80);
+    if (z === null) continue;
+    const side = i % 2 === 0 ? 1 : -1;
+    if (i % 3 === 1) pumps.push(servicePoint(z, side * 7.55));
+    else shops.push(servicePoint(z, side * 7.95));
+  }
+  const spDummy = new THREE.Object3D();
+  const placeAll = (mesh: THREE.InstancedMesh, list: ServicePoint[]) => {
+    list.forEach((sp, i) => {
+      spDummy.rotation.set(0, sp.yaw, 0);
+      spDummy.position.set(sp.x, sp.y, sp.z);
+      spDummy.updateMatrix();
+      mesh.setMatrixAt(i, spDummy.matrix);
+    });
+    mesh.instanceMatrix.needsUpdate = true;
+    mesh.castShadow = true;
+    worldGroup.add(mesh);
+  };
+  if (shops.length > 0) {
+    const parts = kioskSlots();
+    placeAll(new THREE.InstancedMesh(parts.get('wood')!, matWood(), shops.length), shops);
+    const roof = new THREE.InstancedMesh(parts.get('roof')!, matAwning(), shops.length);
+    shops.forEach((_, i) => roof.setColorAt(i, new THREE.Color(i % 2 ? 0xc8402a : 0x2f7d4f)));
+    placeAll(roof, shops);
+    placeAll(new THREE.InstancedMesh(parts.get('sign')!, matShopSign(1), shops.length), shops);
+    placeAll(new THREE.InstancedMesh(parts.get('goods')!, matVertexColor(0.6), shops.length), shops);
+  }
+  if (pumps.length > 0) {
+    placeAll(new THREE.InstancedMesh(pumpGeo(), matVertexColor(0.5), pumps.length), pumps);
+    const sign = new THREE.InstancedMesh(
+      sharedGeo('pumpSignBoard', () => new THREE.BoxGeometry(0.08, 0.5, 1.3).translate(0.45, 2.85, -0.7)),
+      matPumpSign(),
+      pumps.length
+    );
+    placeAll(sign, pumps);
+  }
+
   // Lavaka (Potholes) — les creux sont creusés directement dans la géométrie
   // d'asphalte (buildContinuousRoadAndTerrain) et recouverts de décals ; on ne
   // garde ici que les colliders utilisés par la physique.
@@ -1383,13 +1562,13 @@ export function buildMalagasyWorld(
     lastHitTime: 0
   }));
 
-  // Pétales de jacaranda
+  // Pétales de jacaranda : petits et éclairés (non lumineux), sinon ils passent pour des pastilles
   const pGeo = new THREE.DodecahedronGeometry(0.18, 0);
-  const petalMat = new THREE.MeshBasicMaterial({ color: 0xa78bfa, transparent: true, opacity: 0.8 });
+  const petalMat = new THREE.MeshLambertMaterial({ color: 0x8b72c9 });
   const pool = Array.from({ length: 25 }, () => {
     const mesh = new THREE.Mesh(pGeo, petalMat);
     mesh.visible = false;
-    mesh.scale.set(0.5, 0.15, 0.5);
+    mesh.scale.set(0.24, 0.06, 0.24);
     scene.add(mesh);
     return { mesh, vel: new THREE.Vector3(), life: 0 };
   });
@@ -1418,5 +1597,5 @@ export function buildMalagasyWorld(
     }
   };
 
-  return { stopVisuals, potholes, particles, clouds, update: houseChunks.update };
+  return { stopVisuals, potholes, particles, clouds, shops, pumps, update: houseChunks.update };
 }

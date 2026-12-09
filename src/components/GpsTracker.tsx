@@ -1,8 +1,10 @@
 import { useEffect, useMemo, useState } from 'react';
-import { ExternalLink, LocateFixed, MapPin, X } from 'lucide-react';
+import { ExternalLink } from 'lucide-react';
 
 interface GpsTrackerProps {
   fallbackCoordinates: string;
+  /** La carte Google n'est chargée que quand l'onglet est ouvert. */
+  active: boolean;
 }
 
 interface GpsPosition {
@@ -11,11 +13,10 @@ interface GpsPosition {
   accuracy: number;
 }
 
-export function GpsTracker({ fallbackCoordinates }: GpsTrackerProps) {
+export function GpsTracker({ fallbackCoordinates, active }: GpsTrackerProps) {
   const [position, setPosition] = useState<GpsPosition | null>(null);
   const [watchId, setWatchId] = useState<number | null>(null);
   const [error, setError] = useState('');
-  const [isOpen, setIsOpen] = useState(false);
 
   useEffect(() => () => {
     if (watchId !== null && 'geolocation' in navigator) {
@@ -73,35 +74,15 @@ export function GpsTracker({ fallbackCoordinates }: GpsTrackerProps) {
   };
 
   return (
-    <div className="fixed left-4 top-[122px] z-30 pointer-events-auto">
-      <button
-        type="button"
-        onClick={() => setIsOpen((open) => !open)}
-        className="flex items-center gap-2 rounded-xl hud-glass px-3 py-2 text-xs font-semibold text-white hover:bg-white/15"
-        aria-expanded={isOpen}
-      >
-        <LocateFixed className={`h-4 w-4 ${watchId !== null ? 'text-[#34A853]' : 'text-[#F4A236]'}`} />
-        {watchId !== null ? 'GPS réel actif' : 'GPS réel'}
-      </button>
-
-      {isOpen && (
-        <section className="mt-2 w-[min(360px,calc(100vw-32px))] overflow-hidden rounded-2xl hud-glass text-white shadow-2xl">
-          <header className="flex items-center justify-between border-b border-white/10 px-3 py-2">
-            <span className="flex items-center gap-2 text-xs font-bold"><MapPin className="h-4 w-4 text-[#34A853]" />Suivi GPS en direct</span>
-            <button type="button" onClick={() => setIsOpen(false)} aria-label="Fermer" className="rounded p-1 hover:bg-white/10"><X className="h-4 w-4" /></button>
-          </header>
-
+    <div className="space-y-2 text-[#F4EDE1]">
           {embeddedMapUrl ? (
-            <iframe title="Carte Google Maps et position GPS" src={embeddedMapUrl} className="h-48 w-full border-0" loading="lazy" referrerPolicy="no-referrer-when-downgrade" />
+            active && <iframe title="Carte Google Maps et position GPS" src={embeddedMapUrl} className="h-48 w-full border-0" loading="lazy" referrerPolicy="no-referrer-when-downgrade" />
           ) : (
-            <div className="flex h-32 flex-col items-center justify-center gap-2 bg-black/25 px-4 text-center">
-              <MapPin className="h-6 w-6 text-[#34A853]" />
-              <p className="text-xs text-white/80">La carte Google s’ouvrira à la position suivie.</p>
-            </div>
+            <p className="text-xs">La carte Google s’ouvrira à la position suivie.</p>
           )}
 
-          <div className="space-y-2 p-3">
-            <div className="font-mono-num text-[11px] text-[#D6C7B8]">
+          <div className="space-y-2">
+            <div className="text-xs tabular-nums text-[#C9BCAD]">
               {position ? `${coordinates} · précision ±${Math.round(position.accuracy)} m` : `Position de départ : ${coordinates}`}
             </div>
             {error && <p role="status" className="text-[11px] text-amber-200">{error}</p>}
@@ -115,8 +96,6 @@ export function GpsTracker({ fallbackCoordinates }: GpsTrackerProps) {
             </div>
             {!mapsApiKey && <p className="text-[10px] text-white/50">Pour afficher la carte dans le jeu, configurez VITE_GOOGLE_MAPS_API_KEY.</p>}
           </div>
-        </section>
-      )}
     </div>
   );
 }

@@ -303,7 +303,7 @@ export class PlasticBags {
       this.mesh.setColorAt(i, c.setHex(colors[i % colors.length]));
       return {
         x: 0, y: 0, z: 0, vx: 0, vy: 0, vz: 0, rx: 0, ry: 0, rz: 0, wx: 0, wy: 0, wz: 0,
-        airborne: false, cool: 0, phase: i * 1.37, size: 0.8 + (i % 5) * 0.12
+        airborne: false, cool: 0, phase: i * 1.37, size: 0.6 + (i % 5) * 0.08 // au-delà, un sachet au sol se lisait comme une bâche
       };
     });
   }

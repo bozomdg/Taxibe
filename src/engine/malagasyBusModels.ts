@@ -6,6 +6,7 @@ import {
   createLineSignTexture
 } from './proceduralTextures';
 import { glowTexture } from './pbrMaterials';
+import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js';
 import { ArticulatedPersonRig, createArticulatedPerson } from './malagasyCharacters';
 import { buildCockpitModel, buildWipers, type CockpitArms } from './cockpitModel';
 import { createWindshieldRain, type WindshieldRainSystem } from './windshieldRain';
@@ -188,6 +189,13 @@ function createTaxiBrousseSideTexture(
   ctx.fillStyle = '#f8fafc';
   ctx.font = 'bold 24px sans-serif';
   ctx.fillText(routeLabel, 512, 162);
+
+  // poussière de latérite en bas de caisse
+  const dirt = ctx.createLinearGradient(0, 180, 0, 256);
+  dirt.addColorStop(0, 'rgba(130,70,40,0)');
+  dirt.addColorStop(1, 'rgba(130,70,40,0.7)');
+  ctx.fillStyle = dirt;
+  ctx.fillRect(0, 180, 1024, 76);
 
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
@@ -479,7 +487,8 @@ function createMalagasyRoofRack(
     });
   }
 
-  const sackColors = [0xf1ede4, 0xe6dcc8, 0xd8c3a5, 0xede6d6, 0xcab596];
+  // sacs de riz ternis, bâche bleue, ballots colorés : plus de boules blanches qui brillent au soleil
+  const sackColors = [0xcfc6b2, 0x2f5f8a, 0xb8a27e, 0x9a3b2e, 0xc9bfa8, 0x4f6b3a, 0xa88f6a];
   const sackCoords: [number, number, number, number, number][] = [
     [-0.36, 0.26, 1.18, 0.42, 0.72],
     [0.36, 0.26, 1.15, 0.42, 0.7],
@@ -507,21 +516,25 @@ function createMalagasyRoofRack(
     rack.add(strap);
   });
 
+  // carton, malle, ballot rouge, bâche verte, natte ocre : fini les blocs crème identiques
   const upperParcels: [number, number, number, number, number, number, number][] = [
-    [-0.18, 0.62, 0.92, 0.62, 0.34, 0.68, 0xd4b895],
+    [-0.18, 0.62, 0.92, 0.62, 0.34, 0.68, 0x9c7448],
     [0.24, 0.6, 0.35, 0.58, 0.36, 0.74, 0x1e293b],
-    [-0.22, 0.62, -0.35, 0.56, 0.36, 0.72, 0xb08968],
-    [0.12, 0.6, -1.05, 0.64, 0.34, 0.66, 0xe7dec8],
-    [0.0, 0.88, 0.15, 0.54, 0.28, 0.85, 0xdfd3be]
+    [-0.22, 0.62, -0.35, 0.56, 0.36, 0.72, 0x8f3328],
+    [0.12, 0.6, -1.05, 0.64, 0.34, 0.66, 0x3f6b4a],
+    [0.0, 0.88, 0.15, 0.54, 0.28, 0.85, 0xb58a35]
   ];
 
-  upperParcels.forEach(([px, py, pz, sx, sy, sz, col]) => {
+  upperParcels.forEach(([px, py, pz, sx, sy, sz, col], i) => {
     const bundle = new THREE.Mesh(
-      new THREE.BoxGeometry(sx, sy, sz),
+      new RoundedBoxGeometry(sx, sy, sz, 2, 0.07),
       new THREE.MeshStandardMaterial({ color: col, roughness: 0.88 })
     );
     bundle.position.set(px, py, pz);
+    bundle.rotation.y = (i % 2 ? -1 : 1) * 0.09;
     bundle.castShadow = true;
+    const strap = new THREE.Mesh(new THREE.BoxGeometry(sx + 0.015, sy + 0.015, 0.035), ropeMat);
+    bundle.add(strap);
     rack.add(bundle);
   });
 
@@ -592,12 +605,16 @@ export function buildMalagasyTaxibe(
     metalness: 0.92
   });
   const glassMat = new THREE.MeshPhysicalMaterial({
-    color: 0x0f172a,
+    color: 0x2c3a48,
     roughness: 0.08,
     metalness: 0.1,
-    transmission: 0.46,
+    // pas de `transmission` : Three.js redessinait toute la scène une 2e fois par image (≈ 1 200 appels de dessin)
     transparent: true,
-    opacity: 0.62
+    opacity: 0.55,
+    // vernis = reflet du ciel sur la vitre, sinon elle paraît noire de face
+    clearcoat: 1,
+    clearcoatRoughness: 0.05,
+    envMapIntensity: 1.6
   });
   const interiorMat = new THREE.MeshStandardMaterial({ color: 0x1f1a17, roughness: 0.92 });
   const seatMat = new THREE.MeshStandardMaterial({ color: 0x7c2d12, roughness: 0.82 });
@@ -840,8 +857,17 @@ export function buildMalagasyTaxibe(
   const winH = roofY - 0.17 - waistY;
   const tumbleAngle = Math.atan2(halfW - topW, winH);
 
+  // faces intérieures en garniture grise (ordre BoxGeometry : +x, -x, +y, -y, +z, -z) : vus du siège,
+  // le montant de pare-brise et celui de portière formaient un seul grand aplat crème
+  const pillarTrimMat = new THREE.MeshStandardMaterial({ color: 0x4e5156, roughness: 0.85 });
+  const trimInside = (side: number, back: boolean) => {
+    const mats: THREE.Material[] = Array(6).fill(whiteBodyMat);
+    mats[side < 0 ? 0 : 1] = pillarTrimMat;
+    if (back) mats[5] = pillarTrimMat;
+    return mats;
+  };
   [-1, 1].forEach((side) => {
-    const aPillar = new THREE.Mesh(new THREE.BoxGeometry(0.11, aPillarLen, 0.12), whiteBodyMat);
+    const aPillar = new THREE.Mesh(new THREE.BoxGeometry(0.11, aPillarLen, 0.12), trimInside(side, true));
     aPillar.position.set(
       side * (topW + 0.005),
       (wsTopY + wsBotY) * 0.5,
@@ -862,7 +888,7 @@ export function buildMalagasyTaxibe(
       const pWidth = pIdx === 0 ? 0.24 : 0.11;
       const pillar = new THREE.Mesh(
         new THREE.BoxGeometry(0.1, winH + 0.06, pWidth),
-        whiteBodyMat
+        pIdx === pillarZs.length - 1 ? trimInside(side, false) : whiteBodyMat
       );
       pillar.position.set(
         side * THREE.MathUtils.lerp(halfW, topW, 0.5),
@@ -898,6 +924,11 @@ export function buildMalagasyTaxibe(
   rearDoorSeam.position.set(0, (roofY + floorY) * 0.5, zRear - 0.005);
   chassis.add(rearDoorSeam);
 
+  // l'arrière est fermé : vitre transparente sur cadre noir = trou noir ; verre teinté opaque qui reflète le ciel
+  const rearGlassMat = glassMat.clone();
+  rearGlassMat.transparent = false;
+  rearGlassMat.opacity = 1;
+  rearGlassMat.color.set(0x56667a);
   [-0.43, 0.43].forEach((rx) => {
     const frame = new THREE.Mesh(
       new THREE.BoxGeometry(0.74, winH * 0.72, 0.04),
@@ -908,7 +939,7 @@ export function buildMalagasyTaxibe(
 
     const glass = new THREE.Mesh(
       new THREE.PlaneGeometry(0.64, winH * 0.62),
-      glassMat
+      rearGlassMat
     );
     glass.rotation.y = Math.PI;
     glass.position.set(rx, waistY + winH * 0.52, zRear - 0.028);
@@ -1433,6 +1464,21 @@ export function buildMalagasyTaxibe(
     });
   });
 
+  // glace de rétroviseur sur la face -z (vers le conducteur) : reflète l'environnement au lieu d'une dalle noire
+  // reflet peint ciel / horizon / route : lisible à coup sûr, sans second rendu
+  // shortcut: image fixe, passer à une caméra de rétroviseur seulement si le joueur doit voir le trafic derrière
+  const mirrorCanvas = document.createElement('canvas');
+  mirrorCanvas.width = 4;
+  mirrorCanvas.height = 64;
+  const mirrorCtx = mirrorCanvas.getContext('2d')!;
+  const mirrorGrad = mirrorCtx.createLinearGradient(0, 0, 0, 64);
+  ([[0, '#9fb8d4'], [0.46, '#d9dde0'], [0.52, '#7a5445'], [1, '#4a4a4e']] as const).forEach(([o, c]) => mirrorGrad.addColorStop(o, c));
+  mirrorCtx.fillStyle = mirrorGrad;
+  mirrorCtx.fillRect(0, 0, 4, 64);
+  const mirrorTex = new THREE.CanvasTexture(mirrorCanvas);
+  mirrorTex.colorSpace = THREE.SRGBColorSpace;
+  const mirrorGlassMat = new THREE.MeshBasicMaterial({ map: mirrorTex });
+  const housingMats = [trimMat, trimMat, trimMat, trimMat, trimMat, mirrorGlassMat];
   [-1, 1].forEach((side) => {
     const topArm = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.028, 0.028), trimMat);
     topArm.position.set(side * (halfW + 0.1), wsBotY + 0.34, wsBotZ - 0.14);
@@ -1440,7 +1486,7 @@ export function buildMalagasyTaxibe(
     botArm.position.set(side * (halfW + 0.1), wsBotY + 0.08, wsBotZ - 0.14);
     chassis.add(topArm, botArm);
 
-    const housing = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.32, 0.16), trimMat);
+    const housing = new THREE.Mesh(new THREE.BoxGeometry(0.17, 0.3, 0.06), housingMats);
     housing.position.set(side * (halfW + 0.21), wsBotY + 0.21, wsBotZ - 0.14);
     chassis.add(housing);
   });

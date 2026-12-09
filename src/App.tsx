@@ -1,27 +1,20 @@
-import { useState, useCallback, useEffect } from 'react';
+import { useState, useCallback, useEffect, useRef } from 'react';
 import {
-  MapPin,
   Volume2,
   VolumeX,
   Camera,
-  Sun,
-  Sunset,
   Wrench,
-  Users,
-  Coins,
-  Navigation,
-  ShieldAlert,
-  Fuel,
   BellElectric,
   HandMetal,
   ChevronUp,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
-  Thermometer,
-  Gauge,
-  CloudRain,
-  Lightbulb
+  Lightbulb,
+  CircleHelp,
+  Menu,
+  X,
+  DoorOpen
 } from 'lucide-react';
 import {
   TAXIBE_LINES,
@@ -41,30 +34,28 @@ import { getRouteFrame } from './engine/tanaGeo';
 import { TaxibeRadio } from './components/TaxibeRadio';
 import { GpsTracker } from './components/GpsTracker';
 import { DrivingControlsCard } from './components/DrivingControlsCard';
+import { sendKey } from './hook';
+import { DEATH_TEXT, NEEDS_RATES, SHOP_ITEMS, type ItemId } from './engine/survival';
 import { WEATHER_LABELS, type WeatherKind } from './engine/weather';
 
 interface DriveWarning {
   text: string;
-  classes: string;
+  level: 'danger' | 'warn' | 'info';
 }
 
 /** Libellé + couleur de l'état moteur (conduite manuelle). */
 function engineStatusOf(telemetry: TelemetryState): { label: string; classes: string } {
   switch (telemetry.engineState) {
     case 'running':
-      return {
-        label: telemetry.coolantTemp < 45 ? 'MOTEUR FROID' : 'EN MARCHE',
-        classes:
-          telemetry.coolantTemp < 45
-            ? 'bg-[#38BDF8]/20 text-[#7DD3FC]'
-            : 'bg-[#34A853]/20 text-[#86EFAC]'
-      };
+      return telemetry.coolantTemp < 45
+        ? { label: 'Moteur froid', classes: 'text-[#8FD0F5]' }
+        : { label: 'En marche', classes: 'text-[#7FD69B]' };
     case 'cranking':
-      return { label: 'DÉMARREUR', classes: 'bg-[#F4A236]/25 text-[#FDE9C9]' };
+      return { label: 'Démarreur', classes: 'text-[#F4A236]' };
     case 'stalled':
-      return { label: 'CALÉ', classes: 'bg-[#DC2626]/30 text-[#FCA5A5] animate-pulse' };
+      return { label: 'Calé', classes: 'text-[#FF8A8D] motion-safe:animate-pulse' };
     default:
-      return { label: 'MOTEUR COUPÉ', classes: 'bg-white/10 text-[#D6C7B8]' };
+      return { label: 'Moteur coupé', classes: 'text-[#C9BCAD]' };
   }
 }
 
@@ -73,62 +64,135 @@ function driveWarningsOf(telemetry: TelemetryState): DriveWarning[] {
   const out: DriveWarning[] = [];
   if (telemetry.engineState === 'stalled') {
     out.push({
-      text: 'MOTEUR CALÉ — maintiens X + C puis I pour relancer',
-      classes: 'bg-[#DC2626]/25 text-[#FCA5A5]'
+      text: 'Moteur calé : maintiens X + C puis I pour relancer',
+      level: 'danger'
     });
   }
   if (telemetry.engineState === 'off' && telemetry.coolantTemp < 45) {
     out.push({
-      text: 'Moteur froid : starter (C) obligatoire pour démarrer',
-      classes: 'bg-[#F4A236]/20 text-[#FDE9C9]'
+      text: 'Moteur froid : maintiens X + C puis I pour démarrer',
+      level: 'warn'
     });
   }
   if (telemetry.chokePercent > 55 && telemetry.coolantTemp > 70) {
     out.push({
       text: 'Starter encore tiré à chaud : le moteur va se noyer',
-      classes: 'bg-[#F4A236]/20 text-[#FDE9C9]'
+      level: 'warn'
     });
   }
   if (telemetry.coolantTemp > 105) {
     out.push({
-      text: `SURCHAUFFE ${telemetry.coolantTemp}°C — lève le pied, le joint de culasse va lâcher`,
-      classes: 'bg-[#DC2626]/30 text-[#FCA5A5]'
+      text: `Surchauffe ${telemetry.coolantTemp} °C : lève le pied, le joint de culasse va lâcher`,
+      level: 'danger'
     });
   }
   if (telemetry.engineHealth <= 40 && telemetry.engineHealth > 0) {
     out.push({
       text: `Moteur fatigué (${telemetry.engineHealth} %) : surrégime ou surchauffe`,
-      classes: 'bg-[#DC2626]/20 text-[#FCA5A5]'
+      level: 'danger'
     });
   }
   if (telemetry.engineHealth <= 0) {
     out.push({
-      text: 'MOTEUR DÉTRUIT — plus aucun démarrage possible',
-      classes: 'bg-[#DC2626]/40 text-white'
+      text: 'Moteur détruit : plus aucun démarrage possible',
+      level: 'danger'
     });
   }
   if (telemetry.clutchWear > 65) {
     out.push({
       text: `Embrayage usé (${telemetry.clutchWear} %) : il patine sous les gaz`,
-      classes: 'bg-[#F4A236]/20 text-[#FDE9C9]'
+      level: 'warn'
     });
   }
-  if (telemetry.clutchSlip > 45 && telemetry.engineState === 'running') {
+  if (!telemetry.assist && telemetry.clutchSlip > 45 && telemetry.engineState === 'running') {
     out.push({
-      text: 'Embrayage qui patine — relâche la pédale X plus franchement',
-      classes: 'bg-white/10 text-[#FAF6F0]'
+      text: 'Embrayage qui patine : relâche la pédale X plus franchement',
+      level: 'info'
     });
   }
   if (telemetry.wheelSlip > 30) {
     out.push({
-      text: 'Les roues motrices patinent — lève un peu le pied',
-      classes: 'bg-white/10 text-[#FAF6F0]'
+      text: 'Les roues motrices patinent : lève un peu le pied',
+      level: 'info'
     });
   }
   if (telemetry.fuelPercent <= 4) {
-    out.push({ text: 'Panne sèche imminente', classes: 'bg-[#DC2626]/25 text-[#FCA5A5]' });
+    out.push({ text: 'Panne sèche imminente', level: 'danger' });
+  } else if (telemetry.fuelPercent <= 15) {
+    out.push({
+      text: `Gasoil bas (${telemetry.fuelPercent} %) : station GASOIL à ${telemetry.nearestPumpMeters} m, ou bidon d’épicerie`,
+      level: 'warn'
+    });
   }
-  return out;
+  const needs = [
+    ['faim', telemetry.hunger, `mange (4) ou va à l’épicerie, à ${telemetry.nearestShopMeters} m`],
+    ['soif', telemetry.thirst, `bois (1, 2, 5) ou va à l’épicerie, à ${telemetry.nearestShopMeters} m`]
+  ] as const;
+  for (const [label, value, fix] of needs) {
+    if (value >= NEEDS_RATES.dangerAt) {
+      out.push({ text: `Tu vas mourir de ${label} (${value} %) : ${fix}`, level: 'danger' });
+    } else if (value >= NEEDS_RATES.warnAt) {
+      out.push({ text: `Tu as ${label} (${value} %) : ${fix}`, level: 'warn' });
+    }
+  }
+  const rank = { danger: 0, warn: 1, info: 2 };
+  return out.sort((a, b) => rank[a.level] - rank[b.level]);
+}
+
+const WARNING_STYLE: Record<DriveWarning['level'], string> = {
+  danger: 'bg-[#B4232A] text-white',
+  warn: 'bg-[#F4A236] text-[#221812]',
+  info: 'hud text-[#F4EDE1]'
+};
+
+/** Renvoie `text` pendant `ms` après chaque changement, puis ''. */
+function useTransient(text: string, ms: number): string {
+  const [shown, setShown] = useState(text);
+  useEffect(() => {
+    setShown(text);
+    const timer = window.setTimeout(() => setShown(''), ms);
+    return () => window.clearTimeout(timer);
+  }, [text, ms]);
+  return shown;
+}
+
+type PanelTab = 'reglages' | 'vehicule' | 'radio' | 'gps';
+type HoldKey =
+  | 'throttle' | 'brake' | 'left' | 'right'
+  | 'clutch' | 'starter' | 'choke' | 'shiftUp' | 'shiftDown';
+
+const PANEL_TABS: [PanelTab, string][] = [
+  ['reglages', 'Réglages'],
+  ['vehicule', 'Véhicule'],
+  ['radio', 'Radio'],
+  ['gps', 'GPS']
+];
+
+const CAMERA_LABELS: Record<CameraMode, string> = {
+  chase: '3e personne',
+  cockpit: 'Chauffeur',
+  drone: 'Drone'
+};
+
+/** Bouton d'un choix dans un groupe du menu. */
+const choice = (active: boolean) =>
+  `px-2.5 py-1.5 rounded-md text-xs font-semibold cursor-pointer ${
+    active ? 'bg-[#F4EDE1] text-[#221812]' : 'bg-white/10 text-[#F4EDE1] hover:bg-white/20'
+  }`;
+
+/** Jauge du détail mécanique. */
+function Meter({ label, value, percent, color }: { label: string; value: string; percent: number; color: string }) {
+  return (
+    <div>
+      <div className="flex justify-between gap-2 text-xs text-[#C9BCAD]">
+        <span>{label}</span>
+        <span className="font-semibold text-[#F4EDE1] tabular-nums">{value}</span>
+      </div>
+      <div className="mt-1 h-1.5 rounded-full bg-black/50 overflow-hidden">
+        <div className="h-full" style={{ width: `${Math.min(100, percent)}%`, backgroundColor: color }} />
+      </div>
+    </div>
+  );
 }
 
 export function App() {
@@ -149,9 +213,21 @@ export function App() {
   const [headlightTrigger, setHeadlightTrigger] = useState<number>(0);
   const [cockpitAction, setCockpitAction] = useState<{ id: number; action: CockpitAction } | null>(null);
   const triggerCockpitAction = (action: CockpitAction) => {
-    setCameraMode('cockpit');
     setCockpitAction((current) => ({ id: (current?.id ?? 0) + 1, action }));
   };
+  // épicerie (F au comptoir), et « Recommencer » après une mort : nouvelle partie (le canvas est remonté)
+  const [shopOpen, setShopOpen] = useState(false);
+  const [shopRequest, setShopRequest] = useState<{ id: number; item: ItemId } | null>(null);
+  const buyItem = (item: ItemId) => setShopRequest((c) => ({ id: (c?.id ?? 0) + 1, item }));
+  const [runId, setRunId] = useState(0);
+  const nearShopRef = useRef(false);
+  // menu unique : tout ce qui n'est pas utile en roulant. Rouvert sur la radio au retour de Spotify.
+  const [panel, setPanel] = useState<PanelTab | null>(() =>
+    /[?&](code|error)=/.test(window.location.search) ? 'radio' : null
+  );
+  const [helpOpen, setHelpOpen] = useState(false);
+  // pédales à l'écran : affichées d'office sur tactile, au choix à la souris
+  const [showPedals, setShowPedals] = useState(() => window.matchMedia('(pointer: coarse)').matches);
 
   // Touch / Mouse on-screen driving controls
   const [touchControls, setTouchControls] = useState({
@@ -169,21 +245,37 @@ export function App() {
 
   // Conduite manuelle « My Summer Car » (false) ou conduite assistée (true)
   const [assistMode, setAssistMode] = useState<boolean>(false);
+  const [ps2Filter, setPs2Filter] = useState(() => localStorage.getItem('taxibe-ps2') === '1');
   const toggleAssist = () => setAssistMode((prev) => !prev);
-  const setTouchHold = useCallback(
-    (
-      key: 'clutch' | 'starter' | 'choke' | 'shiftUp' | 'shiftDown' | 'handbrake',
-      value: boolean
-    ) => {
-      setTouchControls((c) => ({ ...c, [key]: value }));
-    },
-    []
-  );
+  /** Gestionnaires d'un bouton à maintenir (souris et tactile). */
+  const hold = (key: HoldKey) => {
+    const set = (value: boolean) => () => setTouchControls((c) => ({ ...c, [key]: value }));
+    return {
+      onMouseDown: set(true),
+      onMouseUp: set(false),
+      onMouseLeave: set(false),
+      onTouchStart: set(true),
+      onTouchEnd: set(false),
+      onTouchCancel: set(false)
+    };
+  };
 
-  // Touche P : basculer conduite manuelle / assistée
+  // Touche P : basculer conduite manuelle / assistée. V : changer de caméra. Échap : fermer menu et aide.
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      // saisie de texte (Client ID Spotify) : les lettres ne pilotent pas le jeu
+      if (e.target instanceof HTMLInputElement && e.target.type === 'text') return;
       if (e.code === 'KeyP') setAssistMode((prev) => !prev);
+      if (e.code === 'KeyV' && !e.repeat) cycleCamera();
+      if (e.code === 'KeyF' && !e.repeat && nearShopRef.current) {
+        setShopOpen((o) => !o);
+        if (document.pointerLockElement) document.exitPointerLock();
+      }
+      if (e.code === 'Escape') {
+        setPanel(null);
+        setHelpOpen(false);
+        setShopOpen(false);
+      }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
@@ -231,7 +323,15 @@ export function App() {
     stress: 32,
     intoxication: 0,
     cigaretteCount: 5,
-    cockpitMessage: 'Touches 1 / 2 / 3 : boire ou fumer, même en roulant.',
+    hunger: 30,
+    inventory: { mofo: 1, rano: 1, beer: 2, toka: 1, jerrycan: 0 },
+    onFoot: false,
+    footPrompt: '',
+    nearShop: false,
+    nearestPumpMeters: 0,
+    nearestShopMeters: 0,
+    deathCause: null,
+    cockpitMessage: 'Touches 1 à 5 : boire, fumer ou manger, même en roulant. Entrée : sortir du taxi-be.',
     cockpitHint:
       'Vue chauffeur : clique la clé, la tirette de starter, le levier de vitesses ou le frein à main.',
     worldEventMessage: '',
@@ -244,6 +344,24 @@ export function App() {
   const handleTelemetryUpdate = useCallback((newState: TelemetryState) => {
     setTelemetry(newState);
   }, []);
+  nearShopRef.current = telemetry.nearShop;
+  useEffect(() => {
+    if (!telemetry.nearShop) setShopOpen(false);
+  }, [telemetry.nearShop]);
+  const shopVisible = shopOpen && telemetry.nearShop && !telemetry.deathCause;
+  const restart = () => {
+    setShopOpen(false);
+    setTelemetry((t) => ({ ...t, deathCause: null, onFoot: false, footPrompt: '', nearShop: false }));
+    setRunId((r) => r + 1);
+  };
+  const toggleFoot = () => {
+    sendKey('Enter', true);
+    sendKey('Enter', false);
+  };
+
+  const mechAlert =
+    telemetry.engineHealth <= 60 || telemetry.coolantTemp > 105 || telemetry.clutchWear > 60 ||
+    telemetry.suspensionHealth <= 50 || telemetry.fuelPercent < 20;
 
   const toggleMute = () => {
     const next = !isMuted;
@@ -257,7 +375,7 @@ export function App() {
     );
   };
 
-  const WEATHER_CYCLE: (WeatherKind | 'auto')[] = [
+  const WEATHER_CHOICES: (WeatherKind | 'auto')[] = [
     'auto',
     'clear',
     'cloudy',
@@ -266,13 +384,6 @@ export function App() {
     'storm',
     'fog'
   ];
-  const cycleWeather = () => {
-    setWeatherMode((prev) => {
-      const idx = WEATHER_CYCLE.indexOf(prev);
-      return WEATHER_CYCLE[(idx + 1) % WEATHER_CYCLE.length];
-    });
-  };
-
   const isAnyModalOpen = isGarageOpen;
 
   // Progress along the real projected loop (0 - 100%)
@@ -285,19 +396,27 @@ export function App() {
   const engineStatus = engineStatusOf(telemetry);
   const rpmPercent = Math.min(100, (telemetry.rpm / Math.max(1, telemetry.limiterRpm)) * 100);
   const redlinePercent = (telemetry.redlineRpm / Math.max(1, telemetry.limiterRpm)) * 100;
-  const tachColor = telemetry.limiterActive
-    ? '#DC2626'
-    : telemetry.rpm > telemetry.redlineRpm
-      ? '#E05A2B'
+  const tachColor =
+    telemetry.limiterActive || telemetry.rpm > telemetry.redlineRpm
+      ? '#E5484D'
       : telemetry.rpm > telemetry.redlineRpm * 0.75
         ? '#F4A236'
-        : '#34A853';
+        : '#F4EDE1';
   const driveWarnings = driveWarningsOf(telemetry);
+
+  // une seule ligne de dialogue à la fois ; elle s'efface seule
+  const receveurLine = useTransient(telemetry.receveurMessage, 7000);
+  const cockpitLine = useTransient(telemetry.cockpitMessage, 5000);
+  const caption =
+    (cameraMode === 'cockpit' || telemetry.onFoot) && cockpitLine ? cockpitLine : receveurLine && `« ${receveurLine} »`;
+  const surfaceLabel =
+    telemetry.surfaceType === 'laterite' ? 'Terre' : telemetry.surfaceType === 'cobble' ? 'Pavés' : 'Bitume';
 
   return (
     <div className="relative w-screen h-screen overflow-hidden bg-[#1C1613] select-none">
       {/* 100vw x 100vh 3D WebGL Madagascar Viewport */}
       <TaxibeCanvas3D
+        key={runId}
         line={selectedLine}
         vehicle={selectedVehicle}
         cameraMode={cameraMode}
@@ -312,9 +431,71 @@ export function App() {
         onRequestCockpitMode={() => setCameraMode('cockpit')}
         onTelemetryUpdate={handleTelemetryUpdate}
         assistMode={assistMode}
+        ps2Filter={ps2Filter}
+        shopRequest={shopRequest}
       />
 
-      <GpsTracker fallbackCoordinates={selectedLine.stops[0]?.gpsCoords ?? '-18.9146,47.5300'} />
+      {/* À pied : point de visée et ce qu'on peut faire ici */}
+      {telemetry.onFoot && !telemetry.deathCause && (
+        <>
+          <div className="pointer-events-none fixed left-1/2 top-1/2 z-10 h-1.5 w-1.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-white/85 ring-1 ring-black/40" />
+          {telemetry.footPrompt && !shopVisible && (
+            <div role="status" className="hud pointer-events-none fixed left-1/2 top-[58%] z-10 -translate-x-1/2 px-3 py-1.5 text-sm font-semibold text-[#F4EDE1]">
+              {telemetry.footPrompt}
+            </div>
+          )}
+        </>
+      )}
+
+      {/* Épicerie-gargote : achats au comptoir, payés sur la recette */}
+      {shopVisible && (
+        <div role="dialog" aria-label="Épicerie" className="hud pointer-events-auto fixed left-1/2 top-1/2 z-30 w-[min(380px,92vw)] -translate-x-1/2 -translate-y-1/2 p-3 text-[#F4EDE1]">
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="text-sm font-bold">Hotely Gasy, épicerie</h2>
+            <button onClick={() => setShopOpen(false)} className="hud-btn !p-1" aria-label="Fermer l’épicerie (F)" title="Fermer (F)">
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+          <p className="mt-1 text-xs text-[#C9BCAD] tabular-nums">Recette : {telemetry.ariaryEarned.toLocaleString('fr-FR')} Ar</p>
+          <ul className="mt-2 space-y-1.5">
+            {(Object.keys(SHOP_ITEMS) as ItemId[]).map((id) => {
+              const item = SHOP_ITEMS[id];
+              return (
+                <li key={id} className="flex items-center gap-2">
+                  <div className="min-w-0 flex-1">
+                    <div className="text-xs font-semibold">{item.label}</div>
+                    <div className="text-[11px] text-[#C9BCAD]">{item.effect}</div>
+                  </div>
+                  <button
+                    data-buy={id}
+                    disabled={telemetry.ariaryEarned < item.price}
+                    onClick={() => buyItem(id)}
+                    className={`${choice(false)} shrink-0 tabular-nums disabled:cursor-not-allowed disabled:opacity-40`}
+                  >
+                    {item.price.toLocaleString('fr-FR')} Ar
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+          <p className="mt-2 border-t border-white/10 pt-2 text-[11px] text-[#C9BCAD] tabular-nums">
+            En poche : {telemetry.inventory.mofo} mofo, {telemetry.inventory.rano} eau, {telemetry.inventory.beer} bière,{' '}
+            {telemetry.inventory.toka} toka, {telemetry.cigaretteCount} cigarettes, {telemetry.inventory.jerrycan} bidon
+          </p>
+        </div>
+      )}
+
+      {/* Mort de faim, de soif ou renversé : la partie s'arrête, comme dans My Summer Car */}
+      {telemetry.deathCause && (
+        <div role="alertdialog" aria-label="Fin de service" className="fixed inset-0 z-40 flex flex-col items-center justify-center gap-4 bg-black/85 p-6 text-center text-[#F4EDE1]">
+          <p className="text-3xl font-extrabold">Fin de service</p>
+          <p className="max-w-md text-base">{DEATH_TEXT[telemetry.deathCause]}</p>
+          <p className="text-sm text-[#C9BCAD] tabular-nums">Recette perdue : {telemetry.ariaryEarned.toLocaleString('fr-FR')} Ar</p>
+          <button data-act="restart" onClick={restart} className="cursor-pointer rounded-md bg-[#F4A236] px-4 py-2 font-bold text-[#221812]">
+            Recommencer
+          </button>
+        </div>
+      )}
 
       {/* EFFET VUE ALCOOLISÉE : vignette + léger flou + double-vision selon l’ivresse */}
       {telemetry.intoxication > 3 && (
@@ -342,655 +523,405 @@ export function App() {
         </div>
       )}
 
-      {/* TOP DECORATIVE MALAGASY GUARDAKOR RIBBON (Thin 4px accent) */}
-      <div className="pointer-events-none fixed top-0 inset-x-0 h-1 guardakor-stripe z-20" />
-
-      {/* =====================================================================
-          PERIPHERAL HUD — ZONE 1: TOP-LEFT (Route, GPS Street View & Next Stop)
-         ===================================================================== */}
-      <div className="fixed top-4 left-4 z-20 w-[330px] sm:w-[375px] rounded-2xl hud-glass p-3.5 text-[#FAF6F0] transition-all">
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2 min-w-0">
-            <span
-              className="px-2.5 py-1 rounded-lg font-display font-extrabold text-xs sm:text-sm text-white shrink-0 shadow"
-              style={{ backgroundColor: selectedLine.bannerHex }}
-            >
-              LIGNE {selectedLine.number}
-            </span>
-            <div className="min-w-0">
-              <h1 className="text-xs sm:text-sm font-display font-bold text-white truncate">
-                {selectedLine.name}
-              </h1>
-              <div className="flex items-center gap-1.5 text-[11px] font-mono-num text-[#D6C7B8]">
-                <MapPin className="w-3 h-3 text-[#E05A2B] shrink-0" />
-                <span className="truncate">GPS: {telemetry.currentGps}</span>
-              </div>
-            </div>
-          </div>
-
+      {/* HUD : deux bandes (haut, bas) en grille ou en flex, donc sans recouvrement entre voisins.
+          Les conteneurs laissent passer la souris vers la 3D (commandes de la vue chauffeur). */}
+      <div
+        className="contents"
+        // à la souris, un bouton ne garde pas le focus : Espace reste le frein à main
+        onMouseUp={(e) => (e.target as HTMLElement).closest('button')?.blur()}
+      >
+        <header className="pointer-events-none fixed inset-x-3 top-3 z-20 grid grid-cols-[auto_1fr_auto] items-start gap-3">
+          {/* Plaque de ligne peinte : numéro, prochain arrêt, boucle */}
           <button
             onClick={() => setIsGarageOpen(true)}
-            className="flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-white/10 hover:bg-white/20 border border-white/15 text-[11px] font-semibold text-[#FAF6F0] transition cursor-pointer shrink-0"
-            title="Changer de Taxibe ou de Ligne"
+            title={`${selectedLine.name} : changer de ligne ou de taxi-be`}
+            className="pointer-events-auto w-[min(340px,44vw)] overflow-hidden rounded-md bg-[#F4EDE1] text-left text-[#221812] shadow-lg cursor-pointer"
           >
-            <Wrench className="w-3.5 h-3.5 text-[#F4A236]" />
-            <span>Garage</span>
-          </button>
-        </div>
-
-        {/* Next Stop Bar */}
-        <div className="mt-3 pt-2.5 border-t border-white/10">
-          <div className="flex items-center justify-between text-xs">
-            <span className="text-[#D6C7B8] flex items-center gap-1">
-              <Navigation className="w-3.5 h-3.5 text-[#34A853]" />
-              Prochain arrêt :
-            </span>
-            <span className="font-mono-num font-bold text-[#F4A236]">
-              à {telemetry.nextStopDistance} m
-            </span>
-          </div>
-          <div className="text-xs sm:text-sm font-bold text-white truncate mt-0.5">
-            {telemetry.nextStopName}
-          </div>
-
-          {/* Route Loop Mini-Map Progress Bar with 4 Stop Pins */}
-          <div className="relative mt-2.5 h-2.5 rounded-full bg-black/50 border border-white/10 overflow-visible">
-            <div
-              className="h-full rounded-full transition-all duration-150"
-              style={{
-                width: `${routeProgressPercent}%`,
-                backgroundColor: selectedLine.bannerHex
-              }}
-            />
-            {selectedLine.stops.map((st) => {
-              const stopZ =
-                selectedRouteFrame?.stopZ[st.id] ?? st.distanceMeters;
-              const leftPct =
-                (stopZ / Math.max(1, telemetry.routeLengthMeters)) * 100;
-              return (
-                <div
-                  key={st.id}
-                  style={{ left: `${leftPct}%` }}
-                  className=" -translate-x-1/2 -top-1 absolute w-2.5 h-4 rounded-sm bg-[#FAF6F0] border border-[#1C1613]"
-                  title={st.name}
-                />
-              );
-            })}
-          </div>
-        </div>
-      </div>
-
-      {/* =====================================================================
-          PERIPHERAL HUD — ZONE 2: TOP-RIGHT (Ariary Fare, Passengers & Tech Stack Blueprint CTA)
-         ===================================================================== */}
-      <div className="fixed top-4 right-4 z-20 flex flex-col items-end gap-2.5">
-        {/* Main Telemetry Pill + Blueprint Button */}
-        <div className="flex flex-wrap items-center justify-end gap-2">
-          {cameraMode === 'cockpit' ? (
-            <div className="w-[min(440px,calc(100vw-32px))] rounded-2xl hud-glass p-3 text-[#FAF6F0] pointer-events-auto">
-              <div className="text-[10px] uppercase tracking-wider text-[#F4A236] font-bold">Consommables • Vue chauffeur</div>
-              <div className="text-xs text-[#D6C7B8] mt-1">Soif {telemetry.thirst}% · Stress {telemetry.stress}% · Ivresse {telemetry.intoxication}% · Cigarettes {telemetry.cigaretteCount}</div>
-              <div className="flex gap-1.5 mt-2">
-                <button
-                  onClick={(e) => {
-                    e.currentTarget.blur();
-                    triggerCockpitAction('beer');
-                  }}
-                  title="Boire une bière (touche 1)"
-                  className="px-2.5 py-2 rounded-lg bg-amber-700/70 hover:bg-amber-600 text-xs font-bold cursor-pointer"
-                >
-                  1 Bière
-                </button>
-                <button
-                  onClick={(e) => {
-                    e.currentTarget.blur();
-                    triggerCockpitAction('toka');
-                  }}
-                  title="Boire du Toka gasy (touche 2)"
-                  className="px-2.5 py-2 rounded-lg bg-orange-800/80 hover:bg-orange-700 text-xs font-bold cursor-pointer"
-                >
-                  2 Toka gasy
-                </button>
-                <button
-                  onClick={(e) => {
-                    e.currentTarget.blur();
-                    triggerCockpitAction('cigarette');
-                  }}
-                  title="Fumer une cigarette gasy (touche 3)"
-                  className="px-2.5 py-2 rounded-lg bg-stone-600/80 hover:bg-stone-500 text-xs font-bold cursor-pointer"
-                >
-                  3 Cigarette gasy
-                </button>
-              </div>
-              <div className="text-[11px] text-amber-200/90 mt-1.5 leading-snug">
-                {telemetry.cockpitMessage}
-              </div>
-              <div className="text-[11px] text-[#D6C7B8] mt-1 leading-snug">
-                {telemetry.cockpitHint}
-              </div>
-            </div>
-          ) : (
-            <div className="hidden sm:flex items-center gap-1.5 px-3 py-1.5 rounded-xl hud-glass text-[11px] text-[#D6C7B8]">
-              <span className="text-[#F4A236] font-bold">1/2/3</span>
-              <span>Bière · Toka · Cigarette (Vue Chauffeur)</span>
-            </div>
-          )}
-          {/* Recette Ariary & Passagers Card */}
-          <div className="flex items-center gap-4 px-4 py-2.5 rounded-2xl hud-glass">
-            <div className="flex items-center gap-2">
-              <div className="w-8 h-8 rounded-xl bg-[#F4A236]/20 border border-[#F4A236]/40 flex items-center justify-center">
-                <Coins className="w-4 h-4 text-[#F4A236]" />
-              </div>
-              <div>
-                <div className="text-[10px] font-mono-num uppercase text-[#D6C7B8]">
-                  Recette (Versement)
-                </div>
-                <div className="text-sm sm:text-base font-mono-num font-bold text-[#F4A236]">
-                  {telemetry.ariaryEarned.toLocaleString('fr-FR')} Ar
-                </div>
-              </div>
-            </div>
-
-            <div className="h-7 w-px bg-white/15" />
-
-            <div className="flex items-center gap-2">
-              <div className="w-8 h-8 rounded-xl bg-[#34A853]/20 border border-[#34A853]/40 flex items-center justify-center">
-                <Users className="w-4 h-4 text-[#34A853]" />
-              </div>
-              <div>
-                <div className="text-[10px] font-mono-num uppercase text-[#D6C7B8]">
-                  Passagers
-                </div>
-                <div className="text-sm sm:text-base font-mono-num font-bold text-white">
-                  {telemetry.passengersOnBoard}{' '}
-                  <span className="text-xs text-[#D6C7B8]">/ {telemetry.maxCapacity}</span>
-                </div>
-              </div>
-            </div>
-          </div>
-
-        </div>
-
-        {/* Quick Utility Controls (Camera, Golden Hour / Midday, Audio Mute) */}
-        <div className="flex items-center gap-2">
-          <button
-            onClick={cycleCamera}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl hud-glass hover:bg-white/15 text-xs font-medium text-[#FAF6F0] transition cursor-pointer"
-            title="Changer l'angle de caméra"
-          >
-            <Camera className="w-3.5 h-3.5 text-[#F4A236]" />
-            <span>
-              {cameraMode === 'chase'
-                ? 'Vue 3e Personne'
-                : cameraMode === 'cockpit'
-                  ? 'Vue Chauffeur'
-                  : 'Vue Drone Google Earth'}
-            </span>
-          </button>
-
-          <button
-            onClick={() =>
-              setTimeOfDay((prev) => (prev === 'golden' ? 'midday' : 'golden'))
-            }
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl hud-glass hover:bg-white/15 text-xs font-medium text-[#FAF6F0] transition cursor-pointer"
-            title="Changer l'heure et l'éclairage de Madagascar"
-          >
-            {timeOfDay === 'golden' ? (
-              <>
-                <Sunset className="w-3.5 h-3.5 text-[#E05A2B]" />
-                <span className="hidden sm:inline">Soleil Couchant Tana</span>
-              </>
-            ) : (
-              <>
-                <Sun className="w-3.5 h-3.5 text-[#F4A236]" />
-                <span className="hidden sm:inline">Zénith Tropical</span>
-              </>
-            )}
-          </button>
-
-          <button
-            onClick={cycleWeather}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl hud-glass hover:bg-white/15 text-xs font-medium text-[#FAF6F0] transition cursor-pointer"
-            title="Changer la météo (touche M)"
-          >
-            <CloudRain
-              className={`w-3.5 h-3.5 ${
-                telemetry.weatherRain > 0.1 ? 'text-[#38BDF8]' : 'text-[#F4A236]'
-              }`}
-            />
-            <span className="hidden sm:inline">
-              {WEATHER_LABELS[telemetry.weatherKind]}
-            </span>
-            {weatherMode === 'auto' && (
-              <span className="text-[10px] font-mono-num uppercase px-1.5 py-0.5 rounded bg-white/10 text-[#D6C7B8]">
-                Auto
-              </span>
-            )}
-          </button>
-
-          <button
-            onClick={(e) => {
-              e.currentTarget.blur();
-              setHeadlightTrigger((h) => h + 1);
-            }}
-            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl hud-glass hover:bg-white/15 text-xs font-medium transition cursor-pointer ${
-              telemetry.headlightMode === 2
-                ? 'text-[#7DD3FC] border border-[#38BDF8]/50'
-                : telemetry.headlightMode === 1
-                  ? 'text-[#FDE9C9] border border-[#F4A236]/50'
-                  : 'text-[#FAF6F0]'
-            }`}
-            title="Phares (touche L) : Éteints / Croisement / Pleins phares"
-          >
-            <Lightbulb
-              className={`w-3.5 h-3.5 ${
-                telemetry.headlightMode === 2
-                  ? 'text-[#38BDF8]'
-                  : telemetry.headlightMode === 1
-                    ? 'text-[#F4A236]'
-                    : 'text-[#D6C7B8]'
-              }`}
-            />
-            <span className="hidden sm:inline">
-              {telemetry.headlightMode === 2
-                ? 'Pleins phares'
-                : telemetry.headlightMode === 1
-                  ? 'Croisement'
-                  : 'Phares'}
-            </span>
-          </button>
-
-          <button
-            onClick={toggleMute}
-            className="p-2 rounded-xl hud-glass hover:bg-white/15 text-[#FAF6F0] transition cursor-pointer"
-            title={isMuted ? 'Activer le son' : 'Couper le son'}
-          >
-            {isMuted ? (
-              <VolumeX className="w-4 h-4 text-[#DC2626]" />
-            ) : (
-              <Volume2 className="w-4 h-4 text-[#34A853]" />
-            )}
-          </button>
-        </div>
-      </div>
-
-      {/* =====================================================================
-          CENTER DYNAMIC POPUP WHEN STOPPED AT AN ARRÊT TAXIBE
-         ===================================================================== */}
-      {telemetry.inStopZone && (
-        <div className="fixed top-28 left-1/2 -translate-x-1/2 z-20 px-5 py-3 rounded-2xl hud-glass-warm border border-[#34A853] text-center shadow-2xl animate-bounce">
-          <div className="text-xs font-mono-num uppercase tracking-wider text-[#34A853] font-bold">
-            Zone d’Arrêt Taxibe — {telemetry.activeStopName}
-          </div>
-          <div className="text-sm font-display font-bold text-white mt-0.5">
-            {telemetry.speedKmh < 10
-              ? `Porte ouverte : Descente & montée des passagers (${telemetry.boardingProgress}%)`
-              : 'Freinez (↓ ou S) à moins de 10 km/h pour embarquer les passagers !'}
-          </div>
-          {telemetry.speedKmh < 10 && (
-            <div className="mt-2 w-56 mx-auto h-2 rounded-full bg-black/50 overflow-hidden">
-              <div
-                className="h-full bg-[#34A853] transition-all duration-100"
-                style={{ width: `${telemetry.boardingProgress}%` }}
-              />
-            </div>
-          )}
-        </div>
-      )}
-
-      {telemetry.worldEventMessage && (
-        <div
-          role="status"
-          className={`pointer-events-none fixed top-3 left-1/2 -translate-x-1/2 z-30 w-max max-w-[min(360px,calc(100vw-32px))] rounded-full border px-3.5 py-1 text-center text-xs font-semibold backdrop-blur-sm ${telemetry.worldEventType === 'accident'
-            ? 'border-red-400/60 bg-red-950/70 text-red-50'
-            : 'border-amber-300/60 bg-amber-950/70 text-amber-50'
-            }`}
-        >
-          {telemetry.worldEventMessage}
-        </div>
-      )}
-
-      {/* =====================================================================
-          PERIPHERAL HUD — ZONE 3: BOTTOM-LEFT (Receveur Callout & Driving Controls)
-         ===================================================================== */}
-      <div className="fixed bottom-4 left-4 z-20 flex flex-col gap-2.5 max-w-[390px]">
-        {/* Touch / Mouse Pedagogical Driving Pad + Horn + Kapoka Roa */}
-        <div className="flex items-center gap-2">
-          <div className="flex items-center gap-1 p-1.5 rounded-2xl hud-glass">
-            <button
-              onMouseDown={() => setTouchControls((c) => ({ ...c, left: true }))}
-              onMouseUp={() => setTouchControls((c) => ({ ...c, left: false }))}
-              onMouseLeave={() => setTouchControls((c) => ({ ...c, left: false }))}
-              onTouchStart={() => setTouchControls((c) => ({ ...c, left: true }))}
-              onTouchEnd={() => setTouchControls((c) => ({ ...c, left: false }))}
-              className="w-9 h-9 rounded-xl bg-white/10 active:bg-[#E05A2B] flex items-center justify-center text-white transition cursor-pointer"
-              title="Tourner à gauche (← / Q / A)"
-            >
-              <ChevronLeft className="w-5 h-5" />
-            </button>
-            <button
-              onMouseDown={() => setTouchControls((c) => ({ ...c, throttle: true }))}
-              onMouseUp={() => setTouchControls((c) => ({ ...c, throttle: false }))}
-              onMouseLeave={() => setTouchControls((c) => ({ ...c, throttle: false }))}
-              onTouchStart={() => setTouchControls((c) => ({ ...c, throttle: true }))}
-              onTouchEnd={() => setTouchControls((c) => ({ ...c, throttle: false }))}
-              className="px-3 h-9 rounded-xl bg-[#2E8B57] active:bg-[#34A853] flex items-center gap-1 text-xs font-bold text-white transition cursor-pointer"
-              title="Accélérer (↑ / Z / W)"
-            >
-              <ChevronUp className="w-4 h-4" />
-              <span>Gaz</span>
-            </button>
-            <button
-              onMouseDown={() => setTouchControls((c) => ({ ...c, brake: true }))}
-              onMouseUp={() => setTouchControls((c) => ({ ...c, brake: false }))}
-              onMouseLeave={() => setTouchControls((c) => ({ ...c, brake: false }))}
-              onTouchStart={() => setTouchControls((c) => ({ ...c, brake: true }))}
-              onTouchEnd={() => setTouchControls((c) => ({ ...c, brake: false }))}
-              className="px-2.5 h-9 rounded-xl bg-[#DC2626]/80 active:bg-[#DC2626] flex items-center gap-1 text-xs font-bold text-white transition cursor-pointer"
-              title="Freiner (↓ / S)"
-            >
-              <ChevronDown className="w-4 h-4" />
-              <span>Frein</span>
-            </button>
-            <button
-              onMouseDown={() => setTouchControls((c) => ({ ...c, right: true }))}
-              onMouseUp={() => setTouchControls((c) => ({ ...c, right: false }))}
-              onMouseLeave={() => setTouchControls((c) => ({ ...c, right: false }))}
-              onTouchStart={() => setTouchControls((c) => ({ ...c, right: true }))}
-              onTouchEnd={() => setTouchControls((c) => ({ ...c, right: false }))}
-              className="w-9 h-9 rounded-xl bg-white/10 active:bg-[#E05A2B] flex items-center justify-center text-white transition cursor-pointer"
-              title="Tourner à droite (→ / D)"
-            >
-              <ChevronRight className="w-5 h-5" />
-            </button>
-          </div>
-
-          <button
-            onClick={() => setHornTrigger((h) => h + 1)}
-            className="flex items-center gap-1.5 px-3 py-2.5 rounded-2xl hud-glass hover:bg-[#F4A236]/20 border border-[#F4A236]/40 text-xs font-bold text-[#F4A236] transition cursor-pointer"
-            title="Klaxonner (Espace ou H)"
-          >
-            <BellElectric className="w-4 h-4" />
-            <span className="hidden sm:inline">Klaxon</span>
-          </button>
-
-          <button
-            onClick={() => soundEngine.playKapokaRoa()}
-            className="flex items-center gap-1.5 px-3 py-2.5 rounded-2xl hud-glass hover:bg-[#E05A2B]/25 border border-[#E05A2B]/40 text-xs font-bold text-[#FAF6F0] transition cursor-pointer"
-            title="Taper 2 fois sur la carrosserie (Kapoka roa : Pak-Pak!)"
-          >
-            <HandMetal className="w-4 h-4 text-[#E05A2B]" />
-            <span className="hidden sm:inline">Pak-Pak!</span>
-          </button>
-        </div>
-
-        {/* Receveur ("Mpanampy") Live Speech Card */}
-        <div className="p-3.5 rounded-2xl hud-glass border-l-4 border-l-[#E05A2B]">
-          <div className="flex items-center justify-between text-[11px] font-mono-num uppercase tracking-wider text-[#F4A236]">
-            <span>Receveur (Mpanampy) • {selectedVehicle.name}</span>
-            <span>Clavier : Flèches / ZQSD</span>
-          </div>
-          <p className="text-xs sm:text-sm font-medium text-[#FAF6F0] mt-1 leading-snug">
-            « {telemetry.receveurMessage} »
-          </p>
-        </div>
-      </div>
-
-      {/* =====================================================================
-          PERIPHERAL HUD — ZONE 4: BOTTOM-RIGHT (Speedometer, Gear/RPM, Fuel & Lavaka Suspension)
-         ===================================================================== */}
-      <div className="fixed bottom-4 right-4 z-20 w-[265px] sm:w-[295px] p-4 rounded-2xl hud-glass text-[#FAF6F0]">
-        <div className="flex items-baseline justify-between">
-          <div>
-            <span className="text-[10px] font-mono-num uppercase tracking-wider text-[#D6C7B8] block">
-              Vitesse Taxibe
-            </span>
-            <div className="flex items-baseline gap-1.5">
-              <span className="text-3xl sm:text-4xl font-mono-num font-extrabold text-white">
-                {telemetry.speedKmh}
-              </span>
-              <span className="text-xs font-mono-num text-[#F4A236] font-bold">
-                KM/H
-              </span>
+            <span className="flex items-stretch">
               <span
-                className={`ml-1 px-2 py-0.5 rounded-md font-mono-num text-xs font-extrabold border ${telemetry.gear === 'R'
-                  ? 'bg-[#DC2626]/25 border-[#DC2626] text-[#FCA5A5]'
-                  : 'bg-[#F4A236]/20 border-[#F4A236]/50 text-[#F4A236]'
-                  }`}
-                title="Boîte manuelle 5 rapports + marche arrière (E / R avec l’embrayage X)"
+                className="flex items-center px-3 text-2xl font-extrabold tabular-nums text-white"
+                style={{ backgroundColor: selectedLine.bannerHex }}
               >
-                {telemetry.gear}
+                {selectedLine.number}
               </span>
-            </div>
-          </div>
-
-          <div className="text-right">
-            <span className="text-[10px] font-mono-num uppercase text-[#D6C7B8] block">
-              Tour {telemetry.lapCount} • Pente {telemetry.roadGradePercent > 0 ? `+${telemetry.roadGradePercent}` : telemetry.roadGradePercent}%
-            </span>
-            <span className="text-sm font-mono-num font-bold text-[#FAF6F0]">
-              {telemetry.distanceMeters} / {telemetry.routeLengthMeters} m
-            </span>
-          </div>
-        </div>
-
-        {/* État moteur & revêtement */}
-        <div className="mt-2 flex items-center justify-between text-[10px] font-mono-num text-[#D6C7B8]">
-          <span className="flex items-center gap-1.5">
-            <span className={`px-1.5 py-0.5 rounded font-bold ${engineStatus.classes}`}>
-              {engineStatus.label}
-            </span>
-            <span>{telemetry.rpm} tr/min</span>
-            {telemetry.limiterActive && (
-              <span className="text-[#FCA5A5] font-bold animate-pulse">COUPURE</span>
-            )}
-          </span>
-          <span
-            className={`px-1.5 py-0.5 rounded ${telemetry.surfaceType === 'laterite'
-              ? 'bg-[#B9381E]/30 text-[#FDBA74]'
-              : telemetry.surfaceType === 'cobble'
-                ? 'bg-white/10 text-[#E2E8F0]'
-                : 'bg-[#34A853]/20 text-[#86EFAC]'
-              }`}
-          >
-            {telemetry.surfaceType === 'laterite'
-              ? 'Tany Mena (Terre)'
-              : telemetry.surfaceType === 'cobble'
-                ? 'Pavés Granit'
-                : 'Bitume'}
-            {telemetry.isDrifting ? ' • Glisse!' : ''}
-          </span>
-        </div>
-
-        {/* Compte-tours avec zone rouge et coupure d’allumage */}
-        <div className="relative mt-1.5 h-2.5 rounded-full bg-black/50 overflow-hidden">
-          <div
-            className="absolute inset-y-0 right-0 bg-[#DC2626]/30"
-            style={{ width: `${Math.max(0, 100 - redlinePercent)}%` }}
-          />
-          <div
-            className="h-full transition-all duration-100 rounded-full relative"
-            style={{ width: `${rpmPercent}%`, backgroundColor: tachColor }}
-          />
-        </div>
-
-        {/* Embrayage + grille de boîte manuelle */}
-        <div className="mt-2 flex items-end justify-between gap-3">
-          <div className="flex-1">
-            <div className="flex items-center justify-between text-[10px] font-mono-num text-[#D6C7B8]">
-              <span>
-                Embrayage{' '}
-                {telemetry.clutchPercent > 55
-                  ? '· débrayé'
-                  : telemetry.clutchSlip > 22
-                    ? '· patine'
-                    : '· embrayé'}
+              <span className="min-w-0 flex-1 px-2.5 py-1.5">
+                <span className="flex justify-between gap-2 text-[11px] text-[#6B5A4C]">
+                  <span className="hidden truncate sm:inline">Prochain arrêt</span>
+                  <span className="shrink-0 tabular-nums">{telemetry.nextStopDistance} m</span>
+                </span>
+                <span className="block truncate text-base font-bold leading-tight">{telemetry.nextStopName}</span>
               </span>
-              <span>{telemetry.clutchPercent}%</span>
-            </div>
-            <div className="mt-1 h-1.5 rounded-full bg-black/50 overflow-hidden">
-              <div
-                className="h-full transition-all"
-                style={{
-                  width: `${telemetry.clutchPercent}%`,
-                  backgroundColor:
-                    telemetry.clutchPercent > 55 ? '#E05A2B' : '#F4A236'
-                }}
-              />
-            </div>
-          </div>
-          <div className="flex items-center gap-0.5">
-            {['R', 'N', '1', '2', '3', '4', '5'].map((g) => (
+            </span>
+            <span className="relative block h-1.5 bg-[#221812]/15">
               <span
-                key={g}
-                className={`w-4 h-4 rounded flex items-center justify-center text-[10px] font-mono-num font-bold ${
-                  telemetry.gear === g
-                    ? g === 'R'
-                      ? 'bg-[#DC2626] text-white'
-                      : 'bg-[#F4A236] text-[#1C1613]'
-                    : 'bg-white/10 text-[#D6C7B8]'
+                className="block h-full"
+                style={{ width: `${routeProgressPercent}%`, backgroundColor: selectedLine.bannerHex }}
+              />
+              {selectedLine.stops.map((st) => {
+                const stopZ = selectedRouteFrame?.stopZ[st.id] ?? st.distanceMeters;
+                return (
+                  <span
+                    key={st.id}
+                    title={st.name}
+                    style={{ left: `${(stopZ / Math.max(1, telemetry.routeLengthMeters)) * 100}%` }}
+                    className="absolute top-0 h-full w-0.5 -translate-x-1/2 bg-[#221812]"
+                  />
+                );
+              })}
+            </span>
+          </button>
+
+          {/* Messages du moment, empilés au centre (sous la plaque sur petit écran) */}
+          <div className="order-last col-span-full flex min-w-0 flex-col items-center gap-2 md:order-none md:col-span-1">
+            {telemetry.inStopZone && (
+              <div role="status" className="hud w-full max-w-[340px] px-3 py-2 text-center">
+                <div className="truncate text-sm font-bold text-[#7FD69B]">Arrêt {telemetry.activeStopName}</div>
+                <div className="text-xs text-[#F4EDE1]">
+                  {telemetry.speedKmh < 10
+                    ? `Porte ouverte, les passagers montent : ${telemetry.boardingProgress} %`
+                    : 'Freine (↓ ou S) sous 10 km/h pour embarquer'}
+                </div>
+                {telemetry.speedKmh < 10 && (
+                  <div className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-black/50">
+                    <div className="h-full bg-[#5BC27F]" style={{ width: `${telemetry.boardingProgress}%` }} />
+                  </div>
+                )}
+              </div>
+            )}
+            {telemetry.worldEventMessage && (
+              <div
+                role="status"
+                className={`max-w-[340px] rounded-md px-3 py-1.5 text-center text-xs font-semibold ${
+                  telemetry.worldEventType === 'accident' ? 'bg-[#B4232A] text-white' : 'bg-[#F4A236] text-[#221812]'
                 }`}
               >
-                {g}
-              </span>
-            ))}
+                {telemetry.worldEventMessage}
+              </div>
+            )}
           </div>
-        </div>
 
-        {/* Alertes mécaniques du moment */}
-        {driveWarnings.length > 0 && (
-          <div className="mt-2 space-y-1">
-            {driveWarnings.map((w) => (
-              <div
-                key={w.text}
-                className={`px-2 py-1 rounded-lg text-[10px] font-bold ${w.classes}`}
+          {/* Recette, places, et les commandes d'écran */}
+          <div className="pointer-events-auto col-start-3 row-start-1 flex flex-col items-end gap-2">
+            <div className="hud flex items-baseline gap-4 whitespace-nowrap px-3 py-1.5 tabular-nums">
+              <span className="text-lg font-bold text-[#F4A236]" title="Recette (versement)">
+                {telemetry.ariaryEarned.toLocaleString('fr-FR')} Ar
+              </span>
+              <span className="text-sm text-[#C9BCAD]" title="Passagers à bord">
+                <b className="text-lg text-[#F4EDE1]">{telemetry.passengersOnBoard}</b>/{telemetry.maxCapacity}
+                <span className="hidden sm:inline"> places</span>
+              </span>
+            </div>
+            <div className="hud flex items-center gap-0.5 p-1 text-xs font-semibold text-[#F4EDE1]">
+              <button data-act="camera" onClick={cycleCamera} className="hud-btn" title="Changer de caméra">
+                <Camera className="h-4 w-4" />
+                <span className="hidden sm:inline">{telemetry.onFoot ? 'À pied' : CAMERA_LABELS[cameraMode]}</span>
+              </button>
+              <button
+                onClick={toggleMute}
+                className="hud-btn"
+                title={isMuted ? 'Activer le son' : 'Couper le son'}
+                aria-label={isMuted ? 'Activer le son' : 'Couper le son'}
               >
+                {isMuted ? <VolumeX className="h-4 w-4 text-[#FF8A8D]" /> : <Volume2 className="h-4 w-4" />}
+              </button>
+              <button onClick={() => setHelpOpen(true)} className="hud-btn" title="Touches et démarrage" aria-label="Touches et démarrage">
+                <CircleHelp className="h-4 w-4" />
+              </button>
+              <button
+                data-act="menu"
+                aria-label="Menu"
+                onClick={() => setPanel((p) => (p ? null : 'reglages'))}
+                className="hud-btn"
+                aria-expanded={panel !== null}
+              >
+                {panel ? <X className="h-4 w-4" /> : <Menu className="h-4 w-4" />}
+                <span className="hidden sm:inline">Menu</span>
+              </button>
+            </div>
+          </div>
+        </header>
+
+        {/* Menu : toujours monté (la radio et le GPS ne doivent pas se couper), seulement masqué.
+            Il recouvre le tableau de bord seulement sur une fenêtre trop basse. */}
+        <aside
+          className={`hud !bg-[#1E1713]/95 fixed right-3 top-[104px] z-30 max-h-[max(220px,calc(100vh-412px))] w-[min(340px,calc(100vw-24px))] flex-col text-[#F4EDE1] ${
+            panel ? 'flex' : 'hidden'
+          }`}
+        >
+          <nav className="flex shrink-0 gap-1 border-b border-white/10 p-1.5">
+            {PANEL_TABS.map(([id, label]) => (
+              <button key={id} data-tab={id} onClick={() => setPanel(id)} aria-pressed={panel === id} className={`flex-1 ${choice(panel === id)}`}>
+                {label}
+              </button>
+            ))}
+          </nav>
+          <div className="min-h-0 overflow-y-auto p-3">
+            <div hidden={panel !== 'reglages'} className="space-y-3">
+              <button
+                onClick={() => {
+                  setPanel(null);
+                  setIsGarageOpen(true);
+                }}
+                className={`w-full ${choice(false)}`}
+              >
+                Garage : changer de ligne ou de taxi-be
+              </button>
+              <fieldset>
+                <legend className="mb-1 text-xs text-[#C9BCAD]">Conduite (touche P)</legend>
+                <div className="flex gap-1">
+                  <button onClick={() => setAssistMode(false)} className={choice(!assistMode)}>Manuelle</button>
+                  <button onClick={() => setAssistMode(true)} className={choice(assistMode)}>Assistée</button>
+                </div>
+              </fieldset>
+              <fieldset>
+                <legend className="mb-1 text-xs text-[#C9BCAD]">Lumière</legend>
+                <div className="flex gap-1">
+                  <button data-act="golden" onClick={() => setTimeOfDay('golden')} className={choice(timeOfDay === 'golden')}>Coucher de soleil</button>
+                  <button data-act="midday" onClick={() => setTimeOfDay('midday')} className={choice(timeOfDay === 'midday')}>Midi</button>
+                </div>
+              </fieldset>
+              <fieldset>
+                <legend className="mb-1 text-xs text-[#C9BCAD]">Météo (touche M) : {WEATHER_LABELS[telemetry.weatherKind].toLowerCase()}</legend>
+                <div className="flex flex-wrap gap-1">
+                  {WEATHER_CHOICES.map((kind) => (
+                    <button key={kind} data-weather={kind} onClick={() => setWeatherMode(kind)} className={choice(weatherMode === kind)}>
+                      {kind === 'auto' ? 'Automatique' : WEATHER_LABELS[kind]}
+                    </button>
+                  ))}
+                </div>
+              </fieldset>
+              <label className="flex items-center gap-2 text-xs cursor-pointer">
+                <input type="checkbox" checked={showPedals} onChange={(e) => { setShowPedals(e.target.checked); e.target.blur(); }} />
+                Pédales et vitesses à l’écran
+              </label>
+              <label className="flex items-center gap-2 text-xs cursor-pointer">
+                <input
+                  type="checkbox"
+                  data-act="ps2"
+                  checked={ps2Filter}
+                  onChange={(e) => {
+                    setPs2Filter(e.target.checked);
+                    localStorage.setItem('taxibe-ps2', e.target.checked ? '1' : '0');
+                    e.target.blur();
+                  }}
+                />
+                Filtre rétro PS2 (image façon GTA San Andreas)
+              </label>
+            </div>
+
+            <div hidden={panel !== 'vehicule'} className="space-y-3">
+              <div className="text-xs text-[#C9BCAD]">{selectedVehicle.name}</div>
+              <Meter label="Moteur" value={`${telemetry.engineHealth} %`} percent={telemetry.engineHealth}
+                color={telemetry.engineHealth > 60 ? '#5BC27F' : telemetry.engineHealth > 25 ? '#F4A236' : '#E5484D'} />
+              <Meter label="Température d’eau" value={`${telemetry.coolantTemp} °C`} percent={(telemetry.coolantTemp / 120) * 100}
+                color={telemetry.coolantTemp > 105 ? '#E5484D' : '#8FD0F5'} />
+              <Meter label="Usure de l’embrayage" value={`${telemetry.clutchWear} %`} percent={telemetry.clutchWear}
+                color={telemetry.clutchWear > 60 ? '#E5484D' : '#F4A236'} />
+              <Meter label="Amortisseurs" value={`${telemetry.suspensionHealth} %`} percent={telemetry.suspensionHealth}
+                color={telemetry.suspensionHealth > 50 ? '#5BC27F' : '#E5484D'} />
+              <Meter label="Gasoil" value={`${telemetry.fuelPercent} %`} percent={telemetry.fuelPercent} color="#F4A236" />
+              <div className="text-xs text-[#C9BCAD] tabular-nums">
+                Station GASOIL la plus proche : {telemetry.nearestPumpMeters} m, épicerie : {telemetry.nearestShopMeters} m
+              </div>
+              <div className="text-xs text-[#C9BCAD] tabular-nums">
+                Starter {telemetry.chokePercent} %, glissement d’embrayage {telemetry.clutchSlip} %
+              </div>
+              <div className="border-t border-white/10 pt-3">
+                <div className="text-xs text-[#C9BCAD] tabular-nums">
+                  Chauffeur : faim {telemetry.hunger} %, soif {telemetry.thirst} %, stress {telemetry.stress} %, ivresse{' '}
+                  {telemetry.intoxication} %
+                </div>
+                <div className="mt-2 flex flex-wrap gap-1">
+                  {(
+                    [
+                      ['beer', '1 Bière', telemetry.inventory.beer],
+                      ['toka', '2 Toka', telemetry.inventory.toka],
+                      ['cigarette', '3 Cigarette', telemetry.cigaretteCount],
+                      ['food', '4 Mofo', telemetry.inventory.mofo],
+                      ['water', '5 Eau', telemetry.inventory.rano],
+                      ['jerrycan', '6 Bidon', telemetry.inventory.jerrycan]
+                    ] as const
+                  ).map(([action, label, count]) => (
+                    <button key={action} onClick={() => triggerCockpitAction(action)} className={`${choice(false)} tabular-nums`}>
+                      {label} ({count})
+                    </button>
+                  ))}
+                </div>
+                <p className="mt-2 text-xs text-[#C9BCAD]">{telemetry.cockpitHint}</p>
+              </div>
+            </div>
+
+            <div hidden={panel !== 'radio'}>
+              <TaxibeRadio />
+            </div>
+
+            <div hidden={panel !== 'gps'}>
+              <p className="mb-2 text-xs text-[#C9BCAD]">Position dans le jeu : {telemetry.currentGps}</p>
+              <GpsTracker active={panel === 'gps'} fallbackCoordinates={selectedLine.stops[0]?.gpsCoords ?? '-18.9146,47.5300'} />
+            </div>
+          </div>
+        </aside>
+
+        <footer className="pointer-events-none fixed inset-x-3 bottom-3 z-20 flex flex-wrap-reverse items-end justify-between gap-3">
+          {/* Bas gauche : dialogue, puis les actions au volant */}
+          <div className="flex min-w-0 flex-1 basis-[300px] flex-col items-start gap-2">
+            {caption && <p className="hud max-w-[420px] px-3 py-2 text-sm leading-snug text-[#F4EDE1]">{caption}</p>}
+            <div className="pointer-events-auto flex flex-wrap items-center gap-2">
+              <div className="hud flex gap-0.5 p-1 text-xs font-semibold text-[#F4EDE1]">
+                <button onClick={() => setHornTrigger((h) => h + 1)} className="hud-btn" title="Klaxonner (H)">
+                  <BellElectric className="h-4 w-4" />
+                  Klaxon
+                </button>
+                <button onClick={() => soundEngine.playKapokaRoa()} className="hud-btn" title="Kapoka roa : deux coups sur la carrosserie">
+                  <HandMetal className="h-4 w-4" />
+                  Pak-pak
+                </button>
+                <button data-act="foot" onClick={toggleFoot} className="hud-btn" title="Sortir du taxi-be ou y remonter (Entrée)">
+                  <DoorOpen className="h-4 w-4" />
+                  {telemetry.onFoot ? 'Monter' : 'Sortir'}
+                </button>
+              </div>
+              {showPedals && (
+                <>
+                  <div className="hud flex gap-1 p-1">
+                    <button {...hold('left')} className="pedal w-11" title="Tourner à gauche (← / Q / A)" aria-label="Tourner à gauche">
+                      <ChevronLeft className="h-5 w-5" />
+                    </button>
+                    <button {...hold('brake')} className="pedal px-3" title="Freiner (↓ / S)">
+                      <ChevronDown className="h-4 w-4" /> Frein
+                    </button>
+                    <button {...hold('throttle')} className="pedal px-4" title="Accélérer (↑ / Z / W)">
+                      <ChevronUp className="h-4 w-4" /> Gaz
+                    </button>
+                    <button {...hold('right')} className="pedal w-11" title="Tourner à droite (→ / D)" aria-label="Tourner à droite">
+                      <ChevronRight className="h-5 w-5" />
+                    </button>
+                  </div>
+                  <div className="hud flex gap-1 p-1">
+                    {(
+                      [
+                        ['clutch', 'X', 'Embrayage (X)', touchControls.clutch || telemetry.clutchPercent > 55],
+                        ['choke', 'C', 'Starter (C)', touchControls.choke || telemetry.chokePercent > 40],
+                        ['starter', 'I', 'Démarreur (I)', touchControls.starter || telemetry.engineState === 'cranking'],
+                        ['shiftUp', 'E', 'Monter un rapport (E)', touchControls.shiftUp],
+                        ['shiftDown', 'R', 'Descendre un rapport, marche arrière (R)', touchControls.shiftDown]
+                      ] as const
+                    ).map(([key, letter, title, on]) => (
+                      <button key={key} {...hold(key)} className={`pedal w-9 ${on ? '!bg-[#F4A236] !text-[#221812]' : ''}`} title={title} aria-label={title}>
+                        {letter}
+                      </button>
+                    ))}
+                  </div>
+                </>
+              )}
+            </div>
+          </div>
+
+          {/* Bas droite : alertes (deux au plus) puis le tableau de bord */}
+          <div className="ml-auto flex w-[min(270px,100%)] flex-col gap-1.5">
+            {driveWarnings.slice(0, 2).map((w) => (
+              <div key={w.text} role="alert" className={`rounded-md px-2.5 py-1.5 text-xs font-semibold leading-snug ${WARNING_STYLE[w.level]}`}>
                 {w.text}
               </div>
             ))}
-          </div>
-        )}
+            <div className="hud pointer-events-auto px-3 py-2.5 text-[#F4EDE1] tabular-nums">
+              <div className="flex items-end justify-between">
+                <div className="flex items-baseline gap-1.5">
+                  <span className="text-5xl font-extrabold leading-none">{telemetry.speedKmh}</span>
+                  <span className="text-xs text-[#C9BCAD]">km/h</span>
+                </div>
+                <span
+                  title="Rapport engagé (E / R avec l’embrayage X)"
+                  className={`flex h-11 w-11 items-center justify-center rounded-md text-2xl font-extrabold ${
+                    telemetry.gear === 'R' ? 'bg-[#B4232A] text-white' : 'bg-[#F4EDE1] text-[#221812]'
+                  }`}
+                >
+                  {telemetry.gear}
+                </span>
+              </div>
 
-        {/* Mécanique : moteur / embrayage / suspension / carburant */}
-        <div className="mt-3 pt-2.5 border-t border-white/10 grid grid-cols-2 gap-3 text-xs">
-          <div>
-            <div className="flex items-center justify-between text-[11px] text-[#D6C7B8]">
-              <span className="flex items-center gap-1">
-                <Thermometer className="w-3.5 h-3.5 text-[#E05A2B]" />
-                Moteur
-              </span>
-              <span className="font-mono-num font-bold text-white">
-                {telemetry.engineHealth}% · {telemetry.coolantTemp}°C
-              </span>
-            </div>
-            <div className="mt-1 h-1.5 rounded-full bg-black/50 overflow-hidden">
-              <div
-                className="h-full transition-all"
-                style={{
-                  width: `${telemetry.engineHealth}%`,
-                  backgroundColor:
-                    telemetry.engineHealth > 60
-                      ? '#34A853'
-                      : telemetry.engineHealth > 25
-                        ? '#F4A236'
-                        : '#DC2626'
-                }}
-              />
-            </div>
-            <div className="mt-1 h-1 rounded-full bg-black/50 overflow-hidden">
-              <div
-                className="h-full transition-all"
-                style={{
-                  width: `${Math.min(100, (telemetry.coolantTemp / 120) * 100)}%`,
-                  backgroundColor: telemetry.coolantTemp > 105 ? '#DC2626' : '#38BDF8'
-                }}
-              />
-            </div>
-          </div>
+              {/* compte-tours avec zone rouge */}
+              <div className="relative mt-2 h-1.5 overflow-hidden rounded-full bg-black/50">
+                <div className="absolute inset-y-0 right-0 bg-[#E5484D]/40" style={{ width: `${Math.max(0, 100 - redlinePercent)}%` }} />
+                <div className="relative h-full" style={{ width: `${rpmPercent}%`, backgroundColor: tachColor }} />
+              </div>
+              <div className="mt-1 flex justify-between gap-2 text-[11px] text-[#C9BCAD]">
+                <span>
+                  {telemetry.rpm} tr/min
+                  {telemetry.limiterActive && <b className="text-[#FF8A8D]"> coupure</b>}
+                </span>
+                <span>
+                  {surfaceLabel}
+                  {telemetry.roadGradePercent !== 0 && `, pente ${telemetry.roadGradePercent > 0 ? '+' : ''}${telemetry.roadGradePercent} %`}
+                  {telemetry.isDrifting && <b className="text-[#F4A236]">, glisse</b>}
+                </span>
+              </div>
 
-          <div>
-            <div className="flex items-center justify-between text-[11px] text-[#D6C7B8]">
-              <span className="flex items-center gap-1">
-                <Gauge className="w-3.5 h-3.5 text-[#F4A236]" />
-                Embrayage
-              </span>
-              <span className="font-mono-num font-bold text-white">{telemetry.clutchWear}%</span>
-            </div>
-            <div className="mt-1 h-1.5 rounded-full bg-black/50 overflow-hidden">
-              <div
-                className="h-full transition-all"
-                style={{
-                  width: `${telemetry.clutchWear}%`,
-                  backgroundColor: telemetry.clutchWear > 60 ? '#DC2626' : '#F4A236'
-                }}
-              />
-            </div>
-            <div className="mt-1 text-[10px] font-mono-num text-[#D6C7B8]">
-              starter {telemetry.chokePercent}% · glissement {telemetry.clutchSlip}%
-            </div>
-          </div>
+              {!assistMode && (
+                <div className="mt-1.5 flex items-center gap-2 text-[11px] text-[#C9BCAD]">
+                  <span className="w-[104px] shrink-0">
+                    {telemetry.clutchPercent > 55 ? 'Débrayé' : telemetry.clutchSlip > 22 ? 'Ça patine' : 'Embrayé'} {telemetry.clutchPercent} %
+                  </span>
+                  <div className="h-1 flex-1 overflow-hidden rounded-full bg-black/50">
+                    <div className="h-full bg-[#F4A236]" style={{ width: `${telemetry.clutchPercent}%` }} />
+                  </div>
+                </div>
+              )}
 
-          <div>
-            <div className="flex items-center justify-between text-[11px] text-[#D6C7B8]">
-              <span className="flex items-center gap-1">
-                <ShieldAlert className="w-3.5 h-3.5 text-[#E05A2B]" />
-                Amortisseurs
-              </span>
-              <span className="font-mono-num font-bold text-white">
-                {telemetry.suspensionHealth}%
-              </span>
-            </div>
-            <div className="mt-1 h-1.5 rounded-full bg-black/50 overflow-hidden">
-              <div
-                className="h-full transition-all"
-                style={{
-                  width: `${telemetry.suspensionHealth}%`,
-                  backgroundColor:
-                    telemetry.suspensionHealth > 50 ? '#34A853' : '#DC2626'
-                }}
-              />
+              {/* voyants */}
+              <div className="mt-2 flex items-center gap-1 border-t border-white/10 pt-1.5 text-[11px] font-semibold">
+                <span className={`mr-auto ${engineStatus.classes}`}>
+                  {engineStatus.label}
+                  {telemetry.chokePercent > 0 && <span className="text-[#F4A236]">, starter</span>}
+                </span>
+                <button
+                  onClick={() => setHeadlightTrigger((h) => h + 1)}
+                  className={`hud-btn !p-1.5 ${telemetry.headlightMode === 2 ? 'text-[#8FD0F5]' : telemetry.headlightMode === 1 ? 'text-[#F4A236]' : 'text-[#8C7E70]'}`}
+                  title={`Phares (L) : ${['éteints', 'croisement', 'pleins phares'][telemetry.headlightMode]}`}
+                  aria-label="Phares"
+                >
+                  <Lightbulb className="h-4 w-4" />
+                </button>
+                <button
+                  onClick={() => setPanel((p) => (p === 'vehicule' ? null : 'vehicule'))}
+                  className={`hud-btn !p-1.5 ${mechAlert ? 'text-[#FF8A8D]' : 'text-[#8C7E70]'}`}
+                  title={mechAlert ? 'Mécanique : à vérifier' : 'Mécanique : rien à signaler'}
+                  aria-label="Mécanique"
+                >
+                  <Wrench className="h-4 w-4" />
+                </button>
+                <button onClick={toggleAssist} className="hud-btn !px-2 !py-1" title="Conduite manuelle ou assistée (P)">
+                  {assistMode ? 'Assistée' : 'Manuelle'}
+                </button>
+              </div>
+              <div className="mt-1.5 grid grid-cols-2 gap-3 text-[11px] text-[#C9BCAD]">
+                {(
+                  [
+                    ['Faim', telemetry.hunger],
+                    ['Soif', telemetry.thirst]
+                  ] as const
+                ).map(([label, value]) => (
+                  <div key={label} title={`${label} : ${value} % (à 100 %, le chauffeur meurt)`}>
+                    <div className="flex justify-between">
+                      <span>{label}</span>
+                      <span className={value >= NEEDS_RATES.warnAt ? 'font-bold text-[#FF8A8D]' : 'text-[#F4EDE1]'}>{value} %</span>
+                    </div>
+                    <div className="mt-0.5 h-1 overflow-hidden rounded-full bg-black/50">
+                      <div className="h-full" style={{ width: `${value}%`, backgroundColor: value >= NEEDS_RATES.warnAt ? '#E5484D' : '#C9A26B' }} />
+                    </div>
+                  </div>
+                ))}
+              </div>
+              <div className="mt-1 flex justify-between text-[11px] text-[#A5988A]">
+                <span>Tour {telemetry.lapCount}</span>
+                <span>{telemetry.distanceMeters} / {telemetry.routeLengthMeters} m</span>
+              </div>
             </div>
           </div>
+        </footer>
 
-          <div>
-            <div className="flex items-center justify-between text-[11px] text-[#D6C7B8]">
-              <span className="flex items-center gap-1">
-                <Fuel className="w-3.5 h-3.5 text-[#F4A236]" />
-                Gasoil
-              </span>
-              <span className="font-mono-num font-bold text-white">
-                {telemetry.fuelPercent}%
-              </span>
-            </div>
-            <div className="mt-1 h-1.5 rounded-full bg-black/50 overflow-hidden">
-              <div
-                className="h-full bg-[#F4A236] transition-all"
-                style={{ width: `${telemetry.fuelPercent}%` }}
-              />
-            </div>
-          </div>
-        </div>
+        <DrivingControlsCard telemetry={telemetry} open={helpOpen} onClose={() => setHelpOpen(false)} />
       </div>
-
-      {/* =====================================================================
-          CONDUITE MANUELLE « MY SUMMER CAR » : TOUCHES, AIDES & DÉMARRAGE
-         ===================================================================== */}
-      <DrivingControlsCard
-        telemetry={telemetry}
-        assistMode={assistMode}
-        onToggleAssist={toggleAssist}
-        onTouchHold={setTouchHold}
-        touchDriving={{
-          clutch: touchControls.clutch,
-          starter: touchControls.starter,
-          choke: touchControls.choke
-        }}
-      />
-
-      {/* =====================================================================
-          MODALS: BLUEPRINT (TECH STACK, GOOGLE MAPS ATLAS & IDEAS) & GARAGE
-         ===================================================================== */}
-      <TaxibeRadio />
 
       <GarageModal
         isOpen={isGarageOpen}

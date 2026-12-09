@@ -1,5 +1,13 @@
 import * as THREE from 'three';
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import { canvasMaterial, matPlain, matVertexColor, mulberry32, PartBuilder, sharedGeo } from './pbrMaterials';
+// Photos privées (hors git) : absentes, les 4 hommes gardent une tête couleur peau.
+const VISAGES = import.meta.glob<string>('../assets/pnj/visage-*.jpg', { eager: true, import: 'default', query: '?url' });
+const visage = (n: number): string | undefined => VISAGES[`../assets/pnj/visage-${n}.jpg`];
+const visage1 = visage(1);
+const visage2 = visage(2);
+const visage3 = visage(3);
+const visage4 = visage(4);
 
 /**
  * Générateur de personnages humains articulés (Antananarivo).
@@ -35,6 +43,8 @@ export interface ArticulatedPersonRig {
   seated: boolean;
   /** Sac, panier sobika, chapeau, parapluie : détachés et projetés lors d'un choc */
   accessories: THREE.Object3D[];
+  /** Pose des bras à l'arrêt, propre à chaque silhouette d'homme (voir MALE_LOOKS). */
+  pose?: ArmPose;
 }
 
 /** Rayon (m) au-delà duquel les PNJ gardent une pose statique. */
@@ -43,14 +53,44 @@ export const PERSON_ANIM_RADIUS = 110;
 const SKIN_TONES = [0x5a3820, 0x6d472b, 0x7c5032, 0x8a5a3a, 0x9a6a46, 0x4e301c];
 const HAIR_COLORS = [0x14100c, 0x1d1510, 0x2a1d14, 0x18120e];
 const TOP_COLORS = [0xb8432a, 0xd99a3c, 0x2e6b4f, 0x2f4f86, 0x9a3a5e, 0xeee6d6, 0x2f6f6a, 0x6b4c8a, 0xc9b48a, 0x7a2e2a];
-const PANTS_COLORS = [0x1e2533, 0x33394a, 0x3f2e21, 0x2a3e64, 0x27272a, 0x5a4a38];
+const PANTS_COLORS = [0x1e2533, 0x33394a, 0x4a5240, 0x2a3e64, 0x27272a, 0x6b7280]; // pas de bruns proches de la peau (jambes qui semblaient nues)
 const SKIRT_COLORS = [0x8a2f3c, 0x2b4c7e, 0x6b4a2a, 0x3a5f3a, 0x9a6a2a];
 const CAP_COLORS = [0xc0392b, 0x1f3a5f, 0xf2f2f2, 0x2d5a27, 0x111111];
 
 type TopStyle = 'tshirt' | 'shirt' | 'sweater' | 'jacket' | 'uniform';
-type BottomStyle = 'pants' | 'jeans' | 'skirt' | 'dress';
+type BottomStyle = 'pants' | 'jeans' | 'skirt' | 'dress' | 'joggers' | 'shorts';
 type HairStyle = 'short' | 'braids' | 'bun' | 'cap' | 'satroka' | 'policeCap';
 type ShoeStyle = 'sneakers' | 'city' | 'sandals';
+type ArmPose = 'pockets' | 'crossed' | 'peace';
+type PhotoHair = 'curly' | 'curlyTall' | 'wavy';
+
+/** Les 4 hommes des photos de référence : tous les PNJ hommes (hors police) en reprennent un. */
+interface MaleLook {
+  face: string | undefined;
+  /** moyenne des joues sur la photo (assortie au fondu de la texture du visage) */
+  skin: number;
+  hair: PhotoHair;
+  top: TopStyle;
+  topHex: number;
+  heatherTop?: boolean;
+  pocket?: boolean;
+  bottom: BottomStyle;
+  bottomHex: number;
+  shoeHex: number;
+  backpack?: number;
+  pose?: ArmPose;
+  scale: number;
+}
+const MALE_LOOKS: MaleLook[] = [
+  // t-shirt pistache à poche, jogging gris chiné, Air Force blanches, mains dans les poches
+  { face: visage1, skin: 0x8c5742, hair: 'curly', top: 'tshirt', topHex: 0xbfcca4, pocket: true, bottom: 'joggers', bottomHex: 0xa9a9a5, shoeHex: 0xf4f4f2, pose: 'pockets', scale: 1 },
+  // t-shirt bleu ardoise, sac à dos gris, jean gris délavé, bras croisés
+  { face: visage2, skin: 0x663b2c, hair: 'wavy', top: 'tshirt', topHex: 0x56667a, bottom: 'jeans', bottomHex: 0x9a9a96, shoeHex: 0xd6d8da, backpack: 0x666862, pose: 'crossed', scale: 1.03 },
+  // sweat noir, short Nike gris, chaussettes blanches, TN blanc et vert d'eau, signe V
+  { face: visage3, skin: 0xa1644d, hair: 'curlyTall', top: 'sweater', topHex: 0x161616, bottom: 'shorts', bottomHex: 0xa4a4a1, shoeHex: 0xcfe2da, pose: 'peace', scale: 1 },
+  // t-shirt anthracite chiné, jean noir, baskets blanc-gris, bras le long du corps
+  { face: visage4, skin: 0xab7460, hair: 'curly', top: 'tshirt', topHex: 0x4a4b4f, heatherTop: true, bottom: 'jeans', bottomHex: 0x2b2b2e, shoeHex: 0xe6e7e9, scale: 0.98 }
+];
 
 // --------------------------------------------------------------------------
 // Matériaux textiles
@@ -86,9 +126,9 @@ const plaidMat = (hex: number) =>
     }
   }, { roughness: 0.92 });
 
-const denimMat = () =>
-  canvasMaterial('denim', 64, 64, (c, rand) => {
-    c.fillStyle = '#2f4b7c';
+const denimMat = (base = '#2f4b7c') =>
+  canvasMaterial(`denim:${base}`, 64, 64, (c, rand) => {
+    c.fillStyle = base;
     c.fillRect(0, 0, 64, 64);
     for (let i = 0; i < 64; i += 2) {
       c.fillStyle = `rgba(200,210,230,${0.05 + rand() * 0.08})`;
@@ -99,6 +139,30 @@ const denimMat = () =>
       c.fillRect(rand() * 64, rand() * 64, 3, 1);
     }
   }, { roughness: 0.95 });
+
+/** Jersey chiné (jogging, t-shirt gris) : mouchetis clair et sombre. */
+const heatherMat = (hex: number) =>
+  canvasMaterial(`heather:${hex}`, 64, 64, (c, rand) => {
+    c.fillStyle = `#${new THREE.Color(hex).getHexString()}`;
+    c.fillRect(0, 0, 64, 64);
+    for (let i = 0; i < 900; i++) {
+      c.fillStyle = rand() < 0.5 ? 'rgba(255,255,255,0.16)' : 'rgba(0,0,0,0.12)';
+      c.fillRect(rand() * 64, rand() * 64, 1 + rand() * 2, 1);
+    }
+  }, { roughness: 0.97 });
+
+const faceMats = new Map<string, THREE.MeshStandardMaterial>();
+/** Visage photo (texture partagée par toutes les copies d'un même homme). */
+const faceMat = (url: string) => {
+  let m = faceMats.get(url);
+  if (!m) {
+    const map = new THREE.TextureLoader().load(url);
+    map.colorSpace = THREE.SRGBColorSpace;
+    m = new THREE.MeshStandardMaterial({ map, roughness: 0.62, envMapIntensity: 0.6 });
+    faceMats.set(url, m);
+  }
+  return m;
+};
 
 const strawMat = () =>
   canvasMaterial('straw', 64, 64, (c, rand) => {
@@ -157,6 +221,105 @@ const pelvisGeo = (female: boolean) =>
     return g;
   });
 
+/**
+ * Membre galbé façon PS2 (deltoïde, avant-bras, cuisse, mollet), bouts en dôme :
+ * le dôme recouvre l'articulation voisine, plus de jour au coude ni au genou.
+ * Profils (rayon, y) du bas vers le haut, centrés sur le milieu du segment.
+ */
+const LIMB_PROFILES = {
+  upperArm: [[0, -0.16], [0.03, -0.15], [0.04, -0.12], [0.046, -0.04], [0.05, 0.04], [0.051, 0.1], [0.044, 0.13], [0, 0.145]],
+  forearm: [[0, -0.13], [0.028, -0.12], [0.031, -0.09], [0.038, 0], [0.042, 0.07], [0.04, 0.115], [0.025, 0.14], [0, 0.15]],
+  thigh: [[0, -0.235], [0.045, -0.22], [0.053, -0.17], [0.066, -0.05], [0.073, 0.1], [0.074, 0.2], [0, 0.23]],
+  calf: [[0, -0.21], [0.036, -0.2], [0.039, -0.16], [0.049, -0.03], [0.053, 0.08], [0.05, 0.17], [0.035, 0.21], [0, 0.23]]
+} satisfies Record<string, [number, number][]>;
+const limbGeo = (part: keyof typeof LIMB_PROFILES, girth = 1) =>
+  sharedGeo(`limb:${part}:${girth}`, () => {
+    const g = new THREE.LatheGeometry(LIMB_PROFILES[part].map(([r, y]) => new THREE.Vector2(r, y)), 8);
+    g.scale(girth, 1, girth);
+    return g;
+  });
+
+/** Torse avec col rond (t-shirt, sweat) fusionné : aucun appel de dessin en plus. */
+const crewTorsoGeo = (bulky: boolean) =>
+  sharedGeo(`torsoCrew:${bulky}`, () => {
+    const torso = torsoGeo(false, bulky).clone();
+    const ring = new THREE.TorusGeometry(0.062, 0.013, 6, 14);
+    ring.rotateX(Math.PI / 2);
+    // le torse est aplati à 0,64 en profondeur ; le col l'est moins pour ne pas rentrer dans le cou
+    ring.scale(1, 1, 0.9);
+    ring.translate(0, 0.512, 0);
+    return mergeGeometries([torso, ring])!;
+  });
+
+type Garment = 'tee' | 'sweat' | 'denim' | 'jog' | 'short';
+/**
+ * Textile peint façon PS2 : plis ombrés, ourlet, et le détail propre au vêtement
+ * (fil et usure du jean, côtes du sweat, logo du short). Haut du canvas = haut de la pièce.
+ */
+const garmentMat = (kind: Garment, hex: number, heather = false) =>
+  canvasMaterial(`garment:${kind}:${hex}:${heather}`, 128, 128, (c, rand) => {
+    const base = new THREE.Color(hex);
+    const tone = (k: number) => `#${base.clone().multiplyScalar(k).getHexString()}`;
+    c.fillStyle = tone(1);
+    c.fillRect(0, 0, 128, 128);
+    if (heather || kind === 'jog' || kind === 'short') {
+      for (let i = 0; i < 2200; i++) {
+        c.fillStyle = rand() < 0.5 ? 'rgba(255,255,255,0.14)' : 'rgba(0,0,0,0.1)';
+        c.fillRect(rand() * 128, rand() * 128, 1 + rand() * 2, 1);
+      }
+    }
+    if (kind === 'denim') {
+      for (let x = 0; x < 128; x += 2) {
+        c.fillStyle = `rgba(255,255,255,${0.03 + rand() * 0.05})`;
+        c.fillRect(x, 0, 1, 128);
+      }
+      // usure claire aux genoux (haut du mollet, bas de la cuisse) et coutures latérales
+      const fade = (y0: number, y1: number) => {
+        const g = c.createLinearGradient(0, y0, 0, y1);
+        g.addColorStop(0, 'rgba(255,255,255,0)');
+        g.addColorStop(0.5, 'rgba(255,255,255,0.13)');
+        g.addColorStop(1, 'rgba(255,255,255,0)');
+        c.fillStyle = g;
+        c.fillRect(0, y0, 128, y1 - y0);
+      };
+      fade(0, 34);
+      fade(88, 120);
+      c.fillStyle = 'rgba(0,0,0,0.25)';
+      for (const x of [31, 95]) c.fillRect(x, 0, 2, 128);
+    }
+    // plis : traits sombres doux, chacun bordé d'un reflet
+    for (let i = 0; i < 16; i++) {
+      const x = rand() * 128, y = rand() * 128, dx = (rand() - 0.5) * 40, dy = 10 + rand() * 26;
+      c.lineWidth = 2 + rand() * 3;
+      c.strokeStyle = 'rgba(0,0,0,0.12)';
+      c.beginPath();
+      c.moveTo(x, y);
+      c.quadraticCurveTo(x + dx, y + dy * 0.5, x + dx * 0.4, y + dy);
+      c.stroke();
+      c.strokeStyle = 'rgba(255,255,255,0.06)';
+      c.beginPath();
+      c.moveTo(x + 3, y);
+      c.quadraticCurveTo(x + dx + 3, y + dy * 0.5, x + dx * 0.4 + 3, y + dy);
+      c.stroke();
+    }
+    // ourlet en bas de pièce (bas du t-shirt, bas de manche, bas de jambe)
+    c.fillStyle = tone(0.78);
+    c.fillRect(0, 121, 128, 3);
+    if (kind === 'sweat') {
+      c.fillStyle = 'rgba(255,255,255,0.07)';
+      for (let x = 0; x < 128; x += 3) c.fillRect(x, 112, 1, 16);
+    }
+    if (kind === 'short') {
+      // virgule noire sur le devant de la cuisse
+      c.strokeStyle = '#1c1c1c';
+      c.lineWidth = 3;
+      c.beginPath();
+      c.moveTo(8, 96);
+      c.quadraticCurveTo(13, 106, 28, 92);
+      c.stroke();
+    }
+  }, { roughness: 0.95 });
+
 const cyl = (rt: number, rb: number, h: number, seg = 8) =>
   sharedGeo(`cyl:${rt}:${rb}:${h}:${seg}`, () => new THREE.CylinderGeometry(rt, rb, h, seg));
 const sphere = (r: number, ws = 10, hs = 8) => sharedGeo(`sph:${r}:${ws}:${hs}`, () => new THREE.SphereGeometry(r, ws, hs));
@@ -197,6 +360,69 @@ const hairGeo = (style: HairStyle) =>
       }
     } else if (style === 'bun') {
       pb.add('h', new THREE.SphereGeometry(0.048, 10, 8), [0, 0.19, -0.075]);
+    }
+    return pb.build().get('h')!;
+  });
+
+/**
+ * Tête à visage photo : crâne ovale + oreilles, UV en projection frontale.
+ * Repère de la texture : u 0..1 = x -0.09..0.09, v 0..1 = y -0.01..0.23 ; l'arrière pointe sur la peau du bord.
+ */
+const photoHeadGeo = () =>
+  sharedGeo('photoHead', () => {
+    const skull = new THREE.SphereGeometry(0.1, 22, 16);
+    skull.scale(0.82, 1.15, 1);
+    skull.translate(0, 0.11, 0.004);
+    const ears = [-1, 1].map((sx) => {
+      const e = new THREE.SphereGeometry(0.024, 8, 6);
+      e.scale(0.45, 1, 0.75);
+      e.translate(sx * 0.081, 0.1, -0.004);
+      return e;
+    });
+    const g = mergeGeometries([skull, ...ears])!;
+    const pos = g.getAttribute('position');
+    const uv = g.getAttribute('uv');
+    for (let i = 0; i < pos.count; i++) {
+      // l'arrière pointe sur le bord de peau de son côté (u) et en haut (v) : les triangles de jonction
+      // n'interpolent alors que dans la peau, jamais à travers le visage
+      const x = pos.getX(i);
+      const u = THREE.MathUtils.clamp(0.5 + x / 0.18, 0.015, 0.985);
+      if (pos.getZ(i) > 0.012) uv.setXY(i, u, THREE.MathUtils.clamp((pos.getY(i) + 0.01) / 0.24, 0.015, 0.985));
+      else uv.setXY(i, x >= 0 ? 0.985 : 0.015, 0.985);
+    }
+    return g;
+  });
+
+/**
+ * Cheveux des 4 hommes, collés au crâne : calotte inclinée (front dégagé à la lisière,
+ * nuque couverte) puis boucles posées sur sa surface. Même ellipsoïde que photoHeadGeo.
+ */
+const photoHairGeo = (style: PhotoHair) =>
+  sharedGeo(`photoHair:${style}`, () => {
+    const pb = new PartBuilder();
+    const tall = style === 'curlyTall' ? 1.22 : 1;
+    const puff = style === 'wavy' ? 1.1 : 1.05;
+    const [ax, ay, az] = [0.082 * puff, 0.115 * puff, 0.1 * puff];
+    const tilt = 0.5; // bord avant remonté à la lisière, bord arrière descendu sur la nuque
+    const edge = 1.45; // angle polaire du bord de la calotte avant inclinaison
+    pb.add('h', new THREE.SphereGeometry(1, 16, 10, 0, Math.PI * 2, 0, edge), [0, 0.11, 0.004], [-tilt, 0, 0], [ax, ay * tall, az]);
+    const rand = mulberry32(style.length * 977 + 3);
+    const lumps = style === 'wavy' ? 30 : 34;
+    for (let i = 0; i < lumps; i++) {
+      // point de la calotte (avant inclinaison), puis même inclinaison que la calotte
+      const th = Math.sqrt(rand()) * (edge - 0.12);
+      const ph = rand() * Math.PI * 2;
+      const lx = Math.sin(th) * Math.cos(ph), ly = Math.cos(th), lz = Math.sin(th) * Math.sin(ph);
+      const y1 = ly * Math.cos(tilt) - lz * Math.sin(-tilt);
+      const z1 = ly * Math.sin(-tilt) + lz * Math.cos(tilt);
+      const k = style === 'wavy' ? 0.03 : 0.024;
+      pb.add('h', new THREE.SphereGeometry(k, 6, 5), [lx * ax, 0.11 + y1 * ay * tall, 0.004 + z1 * az], [0, 0, 0], [1, style === 'wavy' ? 0.75 : 1, 1]);
+    }
+    if (style === 'wavy') {
+      // mèches en bataille sur le front et au-dessus des oreilles
+      for (const [x, y, z, rz] of [[-0.045, 0.19, 0.082, 0.5], [0.0, 0.198, 0.09, 0.1], [0.045, 0.19, 0.082, -0.5], [-0.08, 0.15, 0.035, 0.2], [0.08, 0.15, 0.035, -0.2]] as const) {
+        pb.add('h', new THREE.SphereGeometry(0.03, 6, 5), [x, y, z], [0, 0, rz], [1.2, 0.7, 0.8]);
+      }
     }
     return pb.build().get('h')!;
   });
@@ -251,12 +477,13 @@ export function createArticulatedPerson(config: PersonConfig | number, seatedArg
   const role: PersonRole = cfg.role ?? (rand() < 0.22 ? 'student' : rand() < 0.2 ? 'market' : rand() < 0.15 ? 'elder' : rand() < 0.2 ? 'office' : 'commuter');
   const female = cfg.gender ? cfg.gender === 'f' : role === 'market' ? rand() < 0.85 : rand() < 0.48;
   const lite = !!cfg.lite;
+  const look = !female && role !== 'police' ? MALE_LOOKS[Math.floor(rand() * MALE_LOOKS.length) % MALE_LOOKS.length] : null;
 
-  const skin = pick(SKIN_TONES, rand);
+  const skin = look ? look.skin : pick(SKIN_TONES, rand);
   const hair = role === 'elder' ? 0x8a857c : pick(HAIR_COLORS, rand);
-  const topStyle: TopStyle =
+  const topStyle: TopStyle = look ? look.top :
     role === 'police' ? 'uniform' : role === 'office' ? (rand() < 0.5 ? 'shirt' : 'jacket') : role === 'elder' ? 'sweater' : pick<TopStyle>(['tshirt', 'tshirt', 'shirt', 'sweater', 'jacket'], rand);
-  const bottom: BottomStyle =
+  const bottom: BottomStyle = look ? look.bottom :
     female && role !== 'police' ? pick<BottomStyle>(['skirt', 'dress', 'jeans', 'skirt'], rand) : role === 'student' ? 'jeans' : pick<BottomStyle>(['pants', 'jeans', 'pants'], rand);
   // le chauffeur reste tête nue : la caméra cockpit est placée à hauteur de ses yeux
   const hairStyle: HairStyle =
@@ -269,14 +496,22 @@ export function createArticulatedPerson(config: PersonConfig | number, seatedArg
         : female
           ? pick<HairStyle>(['braids', 'bun', 'short', 'braids'], rand)
           : pick<HairStyle>(['short', 'short', 'cap', role === 'market' ? 'satroka' : 'short'], rand);
-  const shoe: ShoeStyle = role === 'office' || role === 'police' ? 'city' : role === 'student' ? 'sneakers' : pick<ShoeStyle>(['sneakers', 'sandals', 'city', 'sandals'], rand);
-  const topHex = role === 'police' ? 0x2c3e66 : pick(TOP_COLORS, rand);
-  const bottomHex = bottom === 'jeans' ? 0x2f4b7c : bottom === 'skirt' || bottom === 'dress' ? pick(SKIRT_COLORS, rand) : role === 'police' ? 0x1e2533 : pick(PANTS_COLORS, rand);
-  const wearsLamba = !lite && role !== 'driver' && (role === 'elder' || (role === 'market' && rand() < 0.5) || rand() < 0.12);
+  const shoe: ShoeStyle = look ? 'sneakers' : role === 'office' || role === 'police' ? 'city' : role === 'student' ? 'sneakers' : pick<ShoeStyle>(['sneakers', 'sandals', 'city', 'sandals'], rand);
+  const topHex = look ? look.topHex : role === 'police' ? 0x2c3e66 : pick(TOP_COLORS, rand);
+  const bottomHex = look ? look.bottomHex : bottom === 'jeans' ? 0x2f4b7c : bottom === 'skirt' || bottom === 'dress' ? pick(SKIRT_COLORS, rand) : role === 'police' ? 0x1e2533 : pick(PANTS_COLORS, rand);
+  const wearsLamba = !look && !lite && role !== 'driver' && (role === 'elder' || (role === 'market' && rand() < 0.5) || rand() < 0.12);
 
   const sMat = skinMat(skin);
-  const topMat = topStyle === 'shirt' && rand() < 0.45 ? plaidMat(topHex) : matPlain(topHex, 0.9);
-  const bottomMat = bottom === 'jeans' ? denimMat() : matPlain(bottomHex, 0.92);
+  const topMat = look
+    ? garmentMat(topStyle === 'sweater' ? 'sweat' : 'tee', topHex, look.heatherTop)
+    : topStyle === 'shirt' && rand() < 0.45 ? plaidMat(topHex) : matPlain(topHex, 0.9);
+  const bottomMat = look
+    ? garmentMat(bottom === 'jeans' ? 'denim' : bottom === 'shorts' ? 'short' : 'jog', bottomHex)
+    : bottom === 'jeans'
+      ? denimMat(look ? `#${new THREE.Color(bottomHex).getHexString()}` : undefined)
+      : bottom === 'joggers' || bottom === 'shorts'
+        ? heatherMat(bottomHex)
+        : matPlain(bottomHex, 0.92);
   const sleeveLong = topStyle !== 'tshirt';
   const legsSkin = bottom === 'skirt' || bottom === 'dress';
   const dressMat = bottom === 'dress' ? matPlain(bottomHex, 0.9) : topMat;
@@ -284,7 +519,7 @@ export function createArticulatedPerson(config: PersonConfig | number, seatedArg
   const group = new THREE.Group();
   const body = new THREE.Group();
   group.add(body);
-  if (!seated) body.scale.setScalar(0.93 + rand() * 0.12);
+  if (!seated) body.scale.setScalar(look ? look.scale : 0.93 + rand() * 0.12);
   const torso = new THREE.Group();
   body.add(torso);
 
@@ -296,23 +531,32 @@ export function createArticulatedPerson(config: PersonConfig | number, seatedArg
 
   // --- Bassin & buste ---
   mesh(pelvisGeo(female), bottom === 'dress' ? dressMat : bottomMat, torso, [0, hipY, 0], true);
-  mesh(torsoGeo(female, topStyle === 'sweater' || topStyle === 'jacket'), bottom === 'dress' ? dressMat : topMat, torso, [0, waistY, 0], true);
+  mesh(look ? crewTorsoGeo(topStyle === 'sweater') : torsoGeo(female, topStyle === 'sweater' || topStyle === 'jacket'), bottom === 'dress' ? dressMat : topMat, torso, [0, waistY, 0], true);
   mesh(cyl(0.048, 0.056, 0.12), sMat, torso, [0, neckY - 0.06, 0.005]);
 
   if (topStyle === 'shirt' || topStyle === 'uniform') {
     // col de chemise + patte de boutonnage
     const collar = mesh(cyl(0.06, 0.075, 0.05, 10), topMat, torso, [0, neckY - 0.07, 0]);
     collar.scale.set(1, 1, 0.85);
-    mesh(box(0.016, 0.42, 0.012), matPlain(0xe8e2d4, 0.8), torso, [0, waistY + 0.24, 0.108]);
+    // ton sur ton : en crème, la patte se lisait comme un défaut d'affichage
+    mesh(box(0.014, 0.42, 0.012), matPlain(new THREE.Color(topHex).multiplyScalar(0.7).getHex(), 0.8), torso, [0, waistY + 0.24, 0.108]);
   } else if (topStyle === 'jacket') {
     // veste ouverte sur un t-shirt
-    mesh(box(0.1, 0.4, 0.02), matPlain(0xe8e2d4, 0.85), torso, [0, waistY + 0.23, 0.098]);
+    mesh(box(0.1, 0.4, 0.02), matPlain(0x8f8a80, 0.85), torso, [0, waistY + 0.23, 0.098]);
     for (const sx of [-1, 1]) {
       const lapel = mesh(box(0.05, 0.16, 0.015), topMat, torso, [sx * 0.06, waistY + 0.4, 0.104]);
       lapel.rotation.z = sx * 0.3;
     }
+  } else if (look?.pocket) {
+    // poche poitrine, côté gauche
+    mesh(box(0.075, 0.085, 0.008), matPlain(new THREE.Color(topHex).multiplyScalar(0.9).getHex(), 0.9), torso, [0.07, waistY + 0.31, 0.108]);
   } else if (topStyle === 'sweater') {
     mesh(cyl(0.155, 0.15, 0.05, 14), matPlain(new THREE.Color(topHex).multiplyScalar(0.8).getHex(), 0.95), torso, [0, waistY + 0.02, 0]).scale.set(1, 1, 0.66);
+  }
+
+  if (bottom === 'shorts') {
+    // cordon de serrage du short
+    for (const sx of [-1, 1]) mesh(box(0.006, 0.16, 0.006), matPlain(0x1a1a1a, 0.7), torso, [sx * 0.02, hipY - 0.02, 0.112]);
   }
 
   if (bottom === 'skirt' || bottom === 'dress') {
@@ -354,7 +598,18 @@ export function createArticulatedPerson(config: PersonConfig | number, seatedArg
 
   // --- Accessoires du quotidien ---
   const accessories: THREE.Object3D[] = [];
-  if (!lite && !seated) {
+  if (look?.backpack && !lite && !seated) {
+    const packMat = matPlain(look.backpack, 0.85);
+    const pack = mesh(box(0.29, 0.4, 0.14), packMat, torso, [0, waistY + 0.26, -0.165], true);
+    pack.rotation.x = -0.05;
+    mesh(box(0.22, 0.13, 0.05), matPlain(new THREE.Color(look.backpack).multiplyScalar(0.8).getHex(), 0.85), pack, [0, -0.1, -0.085]);
+    accessories.push(pack);
+    // bretelles larges passées par-dessus les épaules, liseré sombre
+    for (const sx of [-1, 1]) {
+      mesh(box(0.05, 0.36, 0.02), packMat, torso, [sx * 0.1, waistY + 0.3, 0.1]);
+      mesh(box(0.012, 0.36, 0.022), matPlain(0x1a1a1a, 0.8), torso, [sx * 0.115, waistY + 0.3, 0.1]);
+    }
+  } else if (!lite && !seated && !look) {
     if (role === 'student') {
       const pack = mesh(box(0.27, 0.36, 0.13), matPlain(pick([0x1f2937, 0x7f1d1d, 0x14532d, 0x1e3a8a], rand), 0.85), torso, [0, waistY + 0.27, -0.16], true);
       pack.rotation.x = -0.05;
@@ -373,12 +628,19 @@ export function createArticulatedPerson(config: PersonConfig | number, seatedArg
   const head = new THREE.Group();
   head.position.set(0, neckY, 0);
   torso.add(head);
-  mesh(headSkinGeo(Math.floor(rand() * 3)), sMat, head, undefined, true);
-  mesh(hairGeo(hairStyle === 'cap' || hairStyle === 'satroka' ? 'short' : hairStyle), hairMat(hair), head);
+  if (look) {
+    mesh(photoHeadGeo(), look.face ? faceMat(look.face) : sMat, head, undefined, true);
+    mesh(photoHairGeo(look.hair), hairMat(0x15100c), head);
+  } else {
+    mesh(headSkinGeo(Math.floor(rand() * 3)), sMat, head, undefined, true);
+    mesh(hairGeo(hairStyle === 'cap' || hairStyle === 'satroka' ? 'short' : hairStyle), hairMat(hair), head);
+  }
   // chapeau / sobika porté sur la tête : un seul groupe, détachable d'un bloc
   const hat = new THREE.Group();
   head.add(hat);
-  if (hairStyle === 'cap' || hairStyle === 'policeCap') {
+  if (look) {
+    // tête nue : les cheveux font la ressemblance
+  } else if (hairStyle === 'cap' || hairStyle === 'policeCap') {
     const capMat = matPlain(hairStyle === 'policeCap' ? 0x1e2a44 : pick(CAP_COLORS, rand), 0.85);
     mesh(sharedGeo('capCrown', () => new THREE.SphereGeometry(0.11, 14, 8, 0, Math.PI * 2, 0, Math.PI * 0.5)), capMat, hat, [0, 0.14, -0.005]).scale.set(0.98, 0.75, 1.05);
     const visor = mesh(sharedGeo('capVisor', () => new THREE.CylinderGeometry(0.075, 0.075, 0.01, 12, 1, false, -Math.PI / 2, Math.PI)), hairStyle === 'policeCap' ? matPlain(0x0b0b0b, 0.3) : capMat, hat, [0, 0.145, 0.07]);
@@ -402,14 +664,15 @@ export function createArticulatedPerson(config: PersonConfig | number, seatedArg
   const sleeveMat = topMat;
   const createArm = (side: number) => {
     const shoulder = new THREE.Group();
-    shoulder.position.set(side * 0.22, shoulderY, 0);
+    shoulder.position.set(side * (female ? 0.19 : 0.2), shoulderY, 0);
     torso.add(shoulder);
-    mesh(sphere(0.056), bottom === 'dress' ? dressMat : sleeveMat, shoulder, [0, -0.01, 0]);
-    mesh(cyl(0.05, 0.042, 0.27, 8), sleeveMat, shoulder, [0, -0.135, 0], true);
+    // moignon d'épaule élargi vers le torse : sans lui le bras semble décollé (torse étroit à cette hauteur)
+    mesh(sphere(0.056), bottom === 'dress' ? dressMat : sleeveMat, shoulder, [-side * 0.025, -0.012, 0]).scale.set(1.45, 1.05, 1.05);
+    mesh(limbGeo('upperArm'), sleeveMat, shoulder, [0, -0.135, 0], true);
     const elbow = new THREE.Group();
     elbow.position.set(0, -0.27, 0);
     shoulder.add(elbow);
-    mesh(cyl(0.041, 0.033, 0.24, 8), sleeveLong ? sleeveMat : sMat, elbow, [0, -0.12, 0]);
+    mesh(limbGeo('forearm'), sleeveLong ? sleeveMat : sMat, elbow, [0, -0.12, 0]);
     const hand = mesh(handGeo(), sMat, elbow, [0, -0.235, 0]);
     hand.rotation.y = side * 0.2;
     return { shoulder, elbow };
@@ -422,7 +685,7 @@ export function createArticulatedPerson(config: PersonConfig | number, seatedArg
     const sob = mesh(cyl(0.13, 0.1, 0.15, 14), strawMat(), R.elbow, [0, -0.33, 0.04], true);
     mesh(sharedGeo('sobHandle', () => new THREE.TorusGeometry(0.1, 0.008, 4, 12, Math.PI)), strawMat(), sob, [0, 0.075, 0]);
     accessories.push(sob);
-  } else if (!lite && !seated && rand() < 0.12) {
+  } else if (!look && !lite && !seated && rand() < 0.12) {
     // parapluie coloré
     const umb = new THREE.Group();
     umb.position.set(0, -0.24, 0.02);
@@ -434,7 +697,7 @@ export function createArticulatedPerson(config: PersonConfig | number, seatedArg
   }
 
   // --- Jambes (hanche → genou → pied) ---
-  const shoeHex = shoe === 'sneakers' ? pick([0xf5f5f5, 0x1f2937, 0xb91c1c, 0x2563eb], rand) : shoe === 'city' ? pick([0x1a1410, 0x3b2416], rand) : 0x3a2a1c;
+  const shoeHex = look ? look.shoeHex : shoe === 'sneakers' ? pick([0xf5f5f5, 0x1f2937, 0xb91c1c, 0x2563eb], rand) : shoe === 'city' ? pick([0x1a1410, 0x3b2416], rand) : 0x3a2a1c;
   const createLeg = (side: number) => {
     const hip = new THREE.Group();
     hip.position.set(side * (female ? 0.092 : 0.088), hipY, 0);
@@ -443,8 +706,17 @@ export function createArticulatedPerson(config: PersonConfig | number, seatedArg
     knee.position.set(0, -0.43, 0);
     hip.add(knee);
     if (!lite) {
-      mesh(cyl(0.074, 0.054, 0.43, 8), legsSkin ? sMat : bottomMat, hip, [0, -0.215, 0], true);
-      mesh(cyl(0.053, 0.04, 0.4, 8), legsSkin ? sMat : bottomMat, knee, [0, -0.2, 0], true);
+      // jogging et short sont amples : cuisse et mollet plus larges
+      const loose = bottom === 'joggers' || bottom === 'shorts' ? 1.14 : 1;
+      mesh(limbGeo('thigh', loose), legsSkin ? sMat : bottomMat, hip, [0, -0.215, 0], true);
+      mesh(limbGeo('calf', bottom === 'joggers' ? 1.12 : 1), legsSkin || bottom === 'shorts' ? sMat : bottomMat, knee, [0, -0.2, 0], true);
+      if (bottom === 'shorts') {
+        // ourlet du short sur le genou, chaussettes blanches montantes
+        mesh(cyl(0.064, 0.062, 0.07, 8), bottomMat, knee, [0, 0.0, 0]);
+        mesh(cyl(0.043, 0.041, 0.11, 8), matPlain(0xf2f2f0, 0.9), knee, [0, -0.31, 0]);
+      } else if (bottom === 'joggers') {
+        mesh(cyl(0.046, 0.046, 0.05, 8), bottomMat, knee, [0, -0.34, 0]);
+      }
       mesh(shoeGeo(shoe, shoeHex, skin), matVertexColor(0.7), knee, [0, -0.37, 0]);
     }
     return { hip, knee };
@@ -466,7 +738,8 @@ export function createArticulatedPerson(config: PersonConfig | number, seatedArg
     leftKnee: LL.knee,
     rightKnee: RL.knee,
     seated,
-    accessories
+    accessories,
+    pose: look?.pose
   };
   resetPersonPose(rig);
   return rig;
@@ -510,6 +783,32 @@ export function animatePersonIdle(rig: ArticulatedPersonRig, t: number, lookYaw 
   rig.leftElbow.rotation.x = -0.18;
   rig.rightElbow.rotation.x = -0.18;
   rig.head.rotation.set(0.04 + Math.sin(t * 0.5) * 0.03, THREE.MathUtils.clamp(lookYaw, -1.1, 1.1), 0);
+  applyArmPose(rig);
+}
+
+/**
+ * Pose de bras propre à la silhouette (photo de référence), à l'arrêt.
+ * Coudes : x plie l'avant-bras vers l'avant, z le ramène vers l'intérieur.
+ */
+function applyArmPose(rig: ArticulatedPersonRig) {
+  switch (rig.pose) {
+    case 'pockets':
+      rig.leftArm.rotation.set(0.12, 0, 0.13);
+      rig.rightArm.rotation.set(0.12, 0, -0.13);
+      rig.leftElbow.rotation.set(-0.45, 0, -0.2);
+      rig.rightElbow.rotation.set(-0.45, 0, 0.2);
+      break;
+    case 'crossed':
+      rig.leftArm.rotation.set(-0.3, 0, 0.12);
+      rig.rightArm.rotation.set(-0.3, 0, -0.12);
+      rig.leftElbow.rotation.set(-1.62, 0, -1.05);
+      rig.rightElbow.rotation.set(-1.78, 0, 1.05);
+      break;
+    case 'peace':
+      rig.rightArm.rotation.set(-0.35, 0, -0.08);
+      rig.rightElbow.rotation.set(-2.15, 0, 0.55);
+      break;
+  }
 }
 
 /** Geste de la main levée pour héler le taxibe qui approche. */
@@ -586,6 +885,7 @@ export function resetPersonPose(rig: ArticulatedPersonRig) {
     // le ragdoll plie aussi les coudes dans le plan du corps (z) : remise à zéro complète
     rig.leftElbow.rotation.set(-0.15, 0, 0);
     rig.rightElbow.rotation.set(-0.15, 0, 0);
+    applyArmPose(rig);
   }
 }
 
@@ -597,10 +897,16 @@ export function resetPersonPose(rig: ArticulatedPersonRig) {
 export function crowdGeometry(variant: number): THREE.BufferGeometry {
   return sharedGeo(`crowd:${variant}`, () => {
     const rand = mulberry32(variant * 131 + 7);
-    const skin = pick(SKIN_TONES, rand);
-    const top = pick(TOP_COLORS, rand);
-    const low = rand() < 0.4 ? pick(SKIRT_COLORS, rand) : pick(PANTS_COLORS, rand);
+    let skin = pick(SKIN_TONES, rand);
+    let top = pick(TOP_COLORS, rand);
+    let low = rand() < 0.4 ? pick(SKIRT_COLORS, rand) : pick(PANTS_COLORS, rand);
     const female = rand() < 0.5;
+    if (!female) {
+      const look = MALE_LOOKS[variant % MALE_LOOKS.length];
+      skin = look.skin;
+      top = look.topHex;
+      low = look.bottomHex;
+    }
     const pb = new PartBuilder();
     const step = (rand() - 0.5) * 0.5;
     for (const sx of [-1, 1]) {

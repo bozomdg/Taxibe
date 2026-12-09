@@ -134,6 +134,33 @@ export function slotMaterial(slot: string): THREE.Material {
 
 const SHADOW_SLOTS = new Set(['brick', 'stone', 'roof', 'stucco', 'wood', 'concrete', 'tole']);
 
+// Ombre de contact au pied des murs, faite dans le shader : un mur est une boîte sans sommets
+// intermédiaires. position.y d'un archétype = hauteur au-dessus du sol.
+// shortcut: rien sous les débords de toit, ajouter la hauteur de corniche par archétype si besoin.
+const WALL_SLOTS = new Set(['brick', 'stone', 'stucco', 'trim', 'wood', 'concrete', 'tole', 'shutter']);
+const wallMats = new Map<string, THREE.Material>();
+
+function groundShade<T extends THREE.Material>(m: T): T {
+  m.onBeforeCompile = (shader) => {
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', '#include <common>\nvarying float vArchY;')
+      .replace('#include <begin_vertex>', '#include <begin_vertex>\nvArchY = position.y;');
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <common>', '#include <common>\nvarying float vArchY;')
+      .replace('#include <map_fragment>', '#include <map_fragment>\ndiffuseColor.rgb *= mix(0.36, 1.0, smoothstep(0.0, 1.8, vArchY));');
+  };
+  m.customProgramCacheKey = () => 'groundShade';
+  return m;
+}
+
+/** Matériau d'un slot d'archétype posé au sol (copie assombrie en pied pour les parois). */
+function archetypeMaterial(slot: string): THREE.Material {
+  if (!WALL_SLOTS.has(slot)) return slotMaterial(slot);
+  let m = wallMats.get(slot);
+  if (!m) wallMats.set(slot, (m = groundShade(slotMaterial(slot).clone())));
+  return m;
+}
+
 // ---------------------------------------------------------------------------
 // Primitives géométriques
 // ---------------------------------------------------------------------------
@@ -465,7 +492,7 @@ export function commercialArchetype(idx: number): Archetype {
       box(pb, 'iron', 0.9, 2.3, 0.06, bx + 1.2, 1.5, zf + 0.06);
     } else {
       // rideau métallique à moitié levé sur l'intérieur sombre
-      box(pb, 'props', 3.6, 2.6, 0.04, bx, 1.65, zf + 0.01, 0, undefined, 0x1a1512);
+      box(pb, 'props', 3.6, 2.6, 0.04, bx, 1.65, zf + 0.01, 0, undefined, 0x2e2219);
       pb.add('shutter', unitBox(), [bx, 2.55, zf + 0.06], [0, 0, 0], [3.6, 0.9, 0.05], { uvTile: 1 });
       box(pb, 'iron', 3.7, 0.16, 0.18, bx, 3.05, zf + 0.1);
     }
@@ -560,7 +587,13 @@ export function popularArchetype(idx: number): Archetype {
     };
     if (v === 2) {
       // échoppe : comptoir sombre, auvent de tôle, enseigne peinte
-      box(pb, 'props', 3.0, 1.9, 0.05, -1.5, 1.25, zf + 0.01, 0, undefined, 0x1a1512);
+      // fond brun chaud (un noir pur se lisait comme un trou) et deux étagères garnies
+      box(pb, 'props', 3.0, 1.9, 0.05, -1.5, 1.25, zf + 0.01, 0, undefined, 0x3b2a1e);
+      const goods = [0xd62f1f, 0xf2c230, 0x2b6cb0, 0xe9e1cc, 0x4f8a2b, 0xe8792b];
+      [1.4, 1.85].forEach((sy, row) => {
+        box(pb, 'props', 2.8, 0.04, 0.12, -1.5, sy, zf + 0.06, 0, undefined, 0x6b4a2c);
+        for (let k = 0; k < 8; k++) box(pb, 'props', 0.2, 0.24, 0.08, -2.7 + k * 0.34, sy + 0.14, zf + 0.06, 0, undefined, goods[(k * 5 + row * 3) % goods.length]);
+      });
       box(pb, 'wood', 3.2, 0.12, 0.5, -1.5, 0.95, zf + 0.22, 0, 1);
       pb.add('tole', unitBox(), [-1.5, 2.45, zf + 0.55], [0.22, 0, 0], [3.5, 0.04, 1.2], { uvTile: 1 });
       pb.add('sign:1', unitPlane(), [-1.5, 2.85, zf + 0.04], [0, 0, 0], [3.0, 0.5, 1]);
@@ -661,7 +694,7 @@ export function campusPavilionArchetype(): Archetype {
 // ---------------------------------------------------------------------------
 export const LITTER_COUNT = 4;
 // teintes ternies : boue et soleil, jamais de plastique neuf
-const BAG_COLORS = [0x1d1c1c, 0x2e4466, 0xbdb8ab, 0x8d5566, 0x232220, 0x45603f];
+const BAG_COLORS = [0x44424a, 0x3f5a82, 0xbdb8ab, 0x8d5566, 0x55504a, 0x55754c]; // quasi noirs = éclats plats au premier plan
 const BOTTLE_COLORS = [0x8fa59e, 0x46603f, 0x6e4a2c, 0x9aaeb0];
 const PAPER_COLORS = [0xb9ae97, 0x8f7553, 0xc4bca9, 0x6f5c44];
 const CAN_COLORS = [0x7d3b34, 0x8d8b86, 0x3d5578, 0x9b7d38];
@@ -712,7 +745,7 @@ export function litterArchetype(idx: number): Archetype {
     const count = gutter ? 6 : 6 + v * 2;
     if (!gutter) {
       // tache de crasse (eaux usées, huile) sous les déchets
-      pb.add('props', stainGeo(), [0, 0.004, 0], [0, rand() * 3, 0], [0.5 + rand() * 0.4, 1, 0.7 + rand() * 0.5], { color: 0x6a5845 });
+      pb.add('props', stainGeo(), [0, 0.004, 0], [0, rand() * 3, 0], [0.35 + rand() * 0.3, 1, 0.5 + rand() * 0.4], { color: 0x86654c });
     }
     for (let i = 0; i < count; i++) {
       addLitterPiece(pb, rand, (rand() - 0.5) * (gutter ? 0.22 : 1.3), 0, (rand() - 0.5) * (gutter ? 2.4 : 1.5), gutter);
@@ -759,13 +792,13 @@ export function createTrashPile(idx: number): Archetype {
     };
     const tilt = (): [number, number, number] => [(rand() - 0.5) * 0.9, rand() * 6.283, (rand() - 0.5) * 0.9];
     // boue et matière organique à la base
-    pb.add('props', stainGeo(), [0, 0.005, 0], [0, rand() * 3, 0], [sx * 1.35, 1, sz * 1.3], { color: 0x3b2f22 });
+    pb.add('props', stainGeo(), [0, 0.005, 0], [0, rand() * 3, 0], [sx * 1.15, 1, sz * 1.12], { color: 0x5a4332 });
     pb.add('props', lumpy('trash:mud', 2.7, 0.22), [0, 0, 0], [0, rand() * 6, 0], [sx * 0.92, sy * 0.62, sz * 0.9], { color: 0x2e251a });
     // sacs poubelle déformés, avec lambeaux déchirés
     for (let i = 0; i < (big ? 8 : 4); i++) {
       const [x, y, z] = spot();
       const r = 0.15 + rand() * 0.15;
-      const color = pick([0x1b1a1b, 0x1e2739, 0x282724, 0x1b1a1b]);
+      const color = pick([0x2f2e33, 0x31405c, 0x45423d, 0x2f2e33]);
       pb.add('props', lumpy(`trash:bag${i % 3}`, 1 + (i % 3) * 1.9, 0.38), [x, y * 0.8 + r * 0.3, z], tilt(), [r * (1 + rand() * 0.5), r * 0.75, r], { color });
       box(pb, 'props', r * 0.9, 0.008, r * 0.35, x + r * 0.8, y + 0.02, z, rand() * 6, undefined, color);
     }
@@ -860,7 +893,7 @@ export function instantiateArchetypes(
     }
     byChunk.forEach((list, c) => {
       arch.slots.forEach((geo, slot) => {
-        const im = new THREE.InstancedMesh(geo, slotMaterial(slot), list.length);
+        const im = new THREE.InstancedMesh(geo, archetypeMaterial(slot), list.length);
         list.forEach((p, i) => {
           tmpObj.position.set(p.x, p.y, p.z);
           tmpObj.rotation.set(0, p.yaw, 0);
@@ -894,11 +927,12 @@ export function instantiateArchetypes(
 export function archetypeGroup(arch: Archetype, tints: Record<string, number> = {}): THREE.Group {
   const g = new THREE.Group();
   arch.slots.forEach((geo, slot) => {
-    let mat = slotMaterial(slot);
+    let mat = archetypeMaterial(slot);
     const tint = tints[slot];
     if (tint !== undefined) {
       mat = (mat as THREE.MeshStandardMaterial).clone();
       (mat as THREE.MeshStandardMaterial).color.setHex(tint);
+      if (WALL_SLOTS.has(slot)) groundShade(mat); // clone() ne recopie pas onBeforeCompile
     }
     const m = new THREE.Mesh(geo, mat);
     m.castShadow = SHADOW_SLOTS.has(slot);

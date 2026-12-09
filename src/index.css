@@ -34,6 +34,53 @@
   box-shadow: 0 12px 32px -4px rgba(15, 10, 8, 0.65);
 }
 
+/* HUD en jeu : un seul style de panneau, un seul style de bouton */
+.hud {
+  background: rgba(30, 23, 19, 0.82);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  border-radius: 8px;
+}
+
+@layer components {
+  .hud-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.375rem;
+    padding: 0.375rem 0.625rem;
+    border-radius: 6px;
+    cursor: pointer;
+  }
+  .hud-btn:hover {
+    background: rgba(244, 237, 225, 0.14);
+  }
+  .pedal {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.25rem;
+    height: 2.75rem;
+    border-radius: 6px;
+    background: rgba(244, 237, 225, 0.12);
+    color: #F4EDE1;
+    font-size: 0.75rem;
+    font-weight: 700;
+    cursor: pointer;
+    touch-action: none;
+  }
+  .pedal:active {
+    background: #F4A236;
+    color: #221812;
+  }
+}
+
+button:focus-visible,
+input:focus-visible,
+select:focus-visible {
+  outline: 2px solid #F4A236;
+  outline-offset: 2px;
+}
+
 .guardakor-stripe {
   background-image: repeating-linear-gradient(
     -45deg,

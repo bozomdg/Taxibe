@@ -1,21 +1,11 @@
-import React, { useState } from 'react';
-import { Keyboard, Sparkles, Gauge, X } from 'lucide-react';
+import React from 'react';
+import { X } from 'lucide-react';
 import { TelemetryState } from './TaxibeCanvas3D';
 
 interface DrivingControlsCardProps {
   telemetry: TelemetryState;
-  assistMode: boolean;
-  onToggleAssist: () => void;
-  /** Commandes tactiles : embrayage, démarreur, starter, vitesses */
-  onTouchHold: (
-    key: 'clutch' | 'starter' | 'choke' | 'shiftUp' | 'shiftDown',
-    value: boolean
-  ) => void;
-  touchDriving: {
-    clutch: boolean;
-    starter: boolean;
-    choke: boolean;
-  };
+  open: boolean;
+  onClose: () => void;
 }
 
 const KEYS: { key: string; label: string }[] = [
@@ -37,6 +27,10 @@ const KEYS: { key: string; label: string }[] = [
   { key: 'L', label: 'Phares (Éteints → Croisement → Pleins phares)' },
   { key: 'K', label: 'Essuie-glaces (Arrêt → Lent → Rapide)' },
   { key: 'P', label: 'Basculer conduite manuelle / conduite assistée' },
+  { key: 'Entrée', label: 'Sortir du taxi-be (à l’arrêt) ou y remonter près de la portière ; à pied : Z/Q/S/D marcher, Maj courir, clic puis souris pour regarder' },
+  { key: 'F', label: 'À pied : acheter dans une épicerie (à chaque arrêt et dans les quartiers), ou maintenir pour faire le plein à une station GASOIL' },
+  { key: '4 / 5 / 6', label: 'Manger un mofo, boire de l’eau, verser un bidon de gasoil (à pied, près du taxi-be)' },
+  { key: 'V', label: 'Changer de caméra (3e personne → chauffeur → drone) ; en 3e personne, glisser la souris tourne la caméra' },
   { key: '1 / 2 / 3', label: 'Bière · Toka gasy · Cigarette (vue chauffeur)' }
 ];
 
@@ -76,121 +70,17 @@ function StartProcedure({ telemetry }: { telemetry: TelemetryState }) {
   );
 }
 
-export const DrivingControlsCard: React.FC<DrivingControlsCardProps> = ({
-  telemetry,
-  assistMode,
-  onToggleAssist,
-  onTouchHold,
-  touchDriving
-}) => {
-  const [open, setOpen] = useState(false);
-
-  const holdProps = (key: 'clutch' | 'starter' | 'choke') => ({
-    onMouseDown: () => onTouchHold(key, true),
-    onMouseUp: () => onTouchHold(key, false),
-    onMouseLeave: () => onTouchHold(key, false),
-    onTouchStart: () => onTouchHold(key, true),
-    onTouchEnd: () => onTouchHold(key, false)
-  });
-
+export const DrivingControlsCard: React.FC<DrivingControlsCardProps> = ({ telemetry, open, onClose }) => {
   return (
     <>
-      {/* Bandeau compact : toujours visible, au-dessus du HUD */}
-      <div className="fixed top-4 left-1/2 -translate-x-1/2 z-20 flex items-center gap-1.5 px-2 py-1.5 rounded-2xl hud-glass">
-        <button
-          onClick={() => setOpen(true)}
-          className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-white/10 hover:bg-white/20 text-[11px] font-bold text-[#FAF6F0] transition cursor-pointer"
-          title="Touches de conduite et procédure de démarrage"
-        >
-          <Keyboard className="w-3.5 h-3.5 text-[#F4A236]" />
-          <span className="hidden sm:inline">Touches & démarrage</span>
-        </button>
-
-        <button
-          onClick={(e) => {
-            e.currentTarget.blur();
-            onToggleAssist();
-          }}
-          className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-[11px] font-bold border transition cursor-pointer ${
-            assistMode
-              ? 'bg-[#34A853]/25 border-[#34A853]/60 text-[#86EFAC]'
-              : 'bg-[#E05A2B]/20 border-[#E05A2B]/60 text-[#FDBA74]'
-          }`}
-          title="Basculer entre conduite manuelle (My Summer Car) et conduite assistée (touche P)"
-        >
-          {assistMode ? <Sparkles className="w-3.5 h-3.5" /> : <Gauge className="w-3.5 h-3.5" />}
-          <span className="hidden sm:inline">{assistMode ? 'Aides : AUTO' : 'Aides : MANUELLE'}</span>
-          <span className="sm:hidden">{assistMode ? 'AUTO' : 'MANU'}</span>
-        </button>
-
-        {/* Poste de conduite tactile (mobile) */}
-        <div className="flex items-center gap-1 pl-1 border-l border-white/15">
-          <button
-            {...holdProps('clutch')}
-            className={`w-7 h-7 rounded-lg text-[10px] font-bold transition cursor-pointer ${
-              touchDriving.clutch || telemetry.clutchPercent > 55
-                ? 'bg-[#E05A2B] text-white'
-                : 'bg-white/10 text-[#FAF6F0]'
-            }`}
-            title="Embrayage (X)"
-          >
-            X
-          </button>
-          <button
-            {...holdProps('choke')}
-            className={`w-7 h-7 rounded-lg text-[10px] font-bold transition cursor-pointer ${
-              touchDriving.choke || telemetry.chokePercent > 40
-                ? 'bg-[#F4A236] text-[#1C1613]'
-                : 'bg-white/10 text-[#FAF6F0]'
-            }`}
-            title="Starter / choke (C)"
-          >
-            C
-          </button>
-          <button
-            {...holdProps('starter')}
-            className={`w-7 h-7 rounded-lg text-[10px] font-bold transition cursor-pointer ${
-              touchDriving.starter || telemetry.engineState === 'cranking'
-                ? 'bg-[#34A853] text-white'
-                : 'bg-white/10 text-[#FAF6F0]'
-            }`}
-            title="Démarreur / contact (I)"
-          >
-            I
-          </button>
-          <button
-            onMouseDown={() => onTouchHold('shiftUp', true)}
-            onMouseUp={() => onTouchHold('shiftUp', false)}
-            onMouseLeave={() => onTouchHold('shiftUp', false)}
-            onTouchStart={() => onTouchHold('shiftUp', true)}
-            onTouchEnd={() => onTouchHold('shiftUp', false)}
-            className="w-7 h-7 rounded-lg bg-white/10 hover:bg-white/20 text-[10px] font-bold transition cursor-pointer"
-            title="Monter un rapport (E)"
-          >
-            E
-          </button>
-          <button
-            onMouseDown={() => onTouchHold('shiftDown', true)}
-            onMouseUp={() => onTouchHold('shiftDown', false)}
-            onMouseLeave={() => onTouchHold('shiftDown', false)}
-            onTouchStart={() => onTouchHold('shiftDown', true)}
-            onTouchEnd={() => onTouchHold('shiftDown', false)}
-            className="w-7 h-7 rounded-lg bg-white/10 hover:bg-white/20 text-[10px] font-bold transition cursor-pointer"
-            title="Descendre un rapport / marche arrière (R)"
-          >
-            R
-          </button>
-        </div>
-      </div>
-
       {/* Panneau détaillé (overlay) */}
       {open && (
         <div
           className="fixed inset-0 z-40 flex items-center justify-center bg-black/55 backdrop-blur-sm p-4"
-          onClick={() => setOpen(false)}
+          onClick={onClose}
         >
           <div
-            className="w-[min(760px,calc(100vw-24px))] max-h-[86vh] overflow-y-auto rounded-2xl hud-glass p-4 text-[#FAF6F0]"
+            className="w-[min(760px,calc(100vw-24px))] max-h-[86vh] overflow-y-auto hud p-4 text-[#FAF6F0]"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-start justify-between gap-3">
@@ -204,7 +94,7 @@ export const DrivingControlsCard: React.FC<DrivingControlsCardProps> = ({
                 </p>
               </div>
               <button
-                onClick={() => setOpen(false)}
+                onClick={onClose}
                 className="p-1.5 rounded-lg bg-white/10 hover:bg-white/20 transition cursor-pointer shrink-0"
                 title="Fermer"
               >
@@ -230,12 +120,12 @@ export const DrivingControlsCard: React.FC<DrivingControlsCardProps> = ({
                 <div className="text-[#D6C7B8]">État moteur</div>
                 <div className="font-mono-num font-bold text-white">
                   {telemetry.engineState === 'running'
-                    ? 'EN MARCHE'
+                    ? 'En marche'
                     : telemetry.engineState === 'cranking'
-                      ? 'DÉMARREUR'
+                      ? 'Démarreur'
                       : telemetry.engineState === 'stalled'
-                        ? 'CALÉ'
-                        : 'COUPÉ'}
+                        ? 'Calé'
+                        : 'Coupé'}
                 </div>
               </div>
               <div className="rounded-xl bg-black/30 border border-white/10 p-2">

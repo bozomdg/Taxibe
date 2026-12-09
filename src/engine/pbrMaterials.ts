@@ -180,7 +180,7 @@ export function brickSet(): PbrTextureSet {
     // patine : salissures, efflorescences blanchâtres, coulures
     blotches(c, rand, W, H, 18, 30, 110, () => `rgba(40,25,15,${0.08 + rand() * 0.12})`);
     blotches(c, rand, W, H, 8, 20, 60, () => `rgba(235,225,205,${0.06 + rand() * 0.08})`);
-    rainStreaks(c, rand, W, H, 26, 0.16);
+    rainStreaks(c, rand, W, H, 10, 0.14);
   });
 }
 
@@ -200,15 +200,17 @@ export function stuccoSet(baseHex: string): PbrTextureSet {
     );
     grain(c, rand, W, H, 16000, 'rgba(255,255,245,0.16)', 'rgba(70,50,30,0.16)', 1.6);
     grain(h, rand, W, H, 16000, gray(190), gray(110), 1.6);
-    rainStreaks(c, rand, W, H, 34, 0.2);
-    rainStreaks(r, rand, W, H, 20, 0.12);
-    // écaillures révélant la brique sous l'enduit
-    for (let i = 0; i < 7; i++) {
+    // peu de coulures : répétées tuile après tuile, 34 par tuile faisaient des rayures régulières
+    rainStreaks(c, rand, W, H, 10, 0.15);
+    rainStreaks(r, rand, W, H, 8, 0.1);
+    // écaillures révélant la brique sous l'enduit : 0 à 2 par tuile, sinon le motif « à pois » se répète sur toute la ville
+    const flakes = Math.floor(rand() * 3);
+    for (let i = 0; i < flakes; i++) {
       const cx = rand() * W;
       const cy = rand() * H;
       const pts: [number, number][] = [];
       const n = 9;
-      const rad = 10 + rand() * 28;
+      const rad = 8 + rand() * 16;
       for (let k = 0; k < n; k++) {
         const a = (k / n) * Math.PI * 2;
         const rr = rad * (0.55 + rand() * 0.6);
@@ -220,9 +222,11 @@ export function stuccoSet(baseHex: string): PbrTextureSet {
         c.closePath();
       };
       path();
-      c.fillStyle = jitterHex('#9c4a30', rand, 0.2);
+      c.globalAlpha = 0.7;
+      c.fillStyle = jitterHex('#9a5a42', rand, 0.2);
       c.fill();
-      c.strokeStyle = 'rgba(250,240,220,0.7)';
+      c.globalAlpha = 1;
+      c.strokeStyle = 'rgba(250,240,220,0.3)';
       c.lineWidth = 1.5;
       c.stroke();
       h.beginPath();
@@ -696,7 +700,8 @@ export const matConcrete = () =>
 export const matGlass = (lit: boolean) =>
   cached(`glass:${lit}`, () => {
     const m = new THREE.MeshStandardMaterial({
-      color: lit ? 0x3a2c1c : 0x1c2a33,
+      // verre « métallique » : le reflet prend cette teinte ; quasi noire, les fenêtres faisaient des trous noirs
+      color: lit ? 0x5a4c3c : 0x4f5f6c,
       metalness: 0.85,
       roughness: 0.06,
       envMapIntensity: 1.6,

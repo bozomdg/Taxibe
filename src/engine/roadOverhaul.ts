@@ -19,11 +19,45 @@ import {
     tranoGasyArchetype
 } from './malagasyArchitecture';
 import { canvasMaterial, matAwning, matGranite, matPlain, matWood } from './pbrMaterials';
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 
 const rnd = (n: number) => {
     const x = Math.sin(n * 127.1 + 311.7) * 43758.5453;
     return x - Math.floor(x);
 };
+
+/**
+ * Couronne irrégulière et facettée : chaque sommet bouge selon sa position, donc les sommets
+ * dupliqués d'une même arête restent soudés. Le facettage casse l'aspect « boule en plastique ».
+ */
+export function roughenCrown(geo: THREE.BufferGeometry, amount = 0.2): THREE.BufferGeometry {
+    const p = geo.getAttribute('position');
+    const v = new THREE.Vector3();
+    for (let i = 0; i < p.count; i++) {
+        v.fromBufferAttribute(p, i);
+        v.multiplyScalar(1 + amount * Math.sin(v.x * 3.1 + v.y * 1.7) * Math.cos(v.z * 2.3 - v.y * 2.9));
+        p.setXYZ(i, v.x, v.y, v.z);
+    }
+    geo.computeVertexNormals();
+    return geo;
+}
+
+/**
+ * Houppier en touffes [x, y, z, rayon] cabossées puis fusionnées. La couleur de sommet porte une
+ * ombre par facette (dessous sombre entre yLo et yHi, facettes irrégulières) : matériau en vertexColors.
+ */
+export function puffCrown(puffs: [number, number, number, number][], scale: THREE.Vector3Tuple, yLo: number, yHi: number): THREE.BufferGeometry {
+    const parts = puffs.map(([px, py, pz, r]) => roughenCrown(new THREE.IcosahedronGeometry(r, 1)).scale(...scale).translate(px, py, pz));
+    const crown = mergeGeometries(parts) ?? parts[0];
+    const pos = crown.getAttribute('position');
+    const cols = new Float32Array(pos.count * 3);
+    for (let f = 0; f < pos.count; f += 3) {
+        const y = (pos.getY(f) + pos.getY(f + 1) + pos.getY(f + 2)) / 3;
+        cols.fill(0.6 + 0.45 * THREE.MathUtils.clamp((y - yLo) / (yHi - yLo), 0, 1) + 0.08 * Math.sin(f * 12.9898), f * 3, f * 3 + 9);
+    }
+    crown.setAttribute('color', new THREE.BufferAttribute(cols, 3));
+    return crown;
+}
 
 /**
  * Adoucit la route « dépliée » : garde le caractère des vrais virages GPS de tanaGeo
@@ -400,7 +434,8 @@ export function buildRoadOverhaul(
         const k = dirtAt(z);
         for (const side of [-1, 1]) {
             const r = rnd(z * 0.73 + side * 31.7);
-            if (r < 0.62 * k) drop(litterArchetype(Math.floor(r * 997) % LITTER_COUNT), z, side * (7.75 + rnd(z + side) * 1.5), 0.26, 0.8);
+            // décalage le long de la route et largeur variable : plus deux rangées au cordeau
+            if (r < 0.62 * k) drop(litterArchetype(Math.floor(r * 997) % LITTER_COUNT), z + (rnd(z * 2.1 + side) - 0.5) * 2.2, side * (7.0 + rnd(z + side) * 2.2), 0.26, 0.8);
             else if (r > 1 - 0.16 * k) drop(litterArchetype(LITTER_COUNT), z, side * 5.96, 0.047, 0);
         }
         if (z >= nextHeap && k > 0.3) {
@@ -649,14 +684,16 @@ export function buildRoadOverhaul(
     );
     // eucalyptus : fût clair, houppier allongé
     const trunks = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.18, 0.3, 11, 6), matPlain(0xcfc3b0, 0.85), trees.length);
-    const crowns = new THREE.InstancedMesh(new THREE.IcosahedronGeometry(2.6, 1), matPlain(0x56775a, 0.9), trees.length);
+    // 3 touffes cabossées plutôt qu'un ovoïde lisse (≈ 240 triangles par arbre au lieu de 80)
+    const euca = puffCrown([[0, 1.5, 0, 2.0], [1.1, -0.9, 0.5, 1.8], [-0.9, -1.4, -0.6, 1.7]], [1, 1.35, 1], -3.5, 4);
+    const crowns = new THREE.InstancedMesh(euca, matPlain(0x56775a, 0.9, 0, { vertexColors: true }), trees.length);
     trunks.castShadow = true;
     crowns.castShadow = true;
     trees.forEach((t, i) => {
         const p = terrainPoint(t.z, t.off);
         const sc = 0.8 + t.r * 4;
         put(trunks, i, new THREE.Vector3(p.x, p.y + 5.5 * sc, p.z), 0, sc, sc, sc);
-        put(crowns, i, new THREE.Vector3(p.x, p.y + 11.5 * sc, p.z), 0, sc, sc * 1.7, sc);
+        put(crowns, i, new THREE.Vector3(p.x, p.y + 11.5 * sc, p.z), t.r * 60, sc, sc, sc);
     });
     g.add(trunks, crowns);
 
