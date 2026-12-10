@@ -788,7 +788,10 @@ export function stepVehiclePhysics(
       if (drive.gearIndex > 0) {
         const rpmAtGear =
           (wheelOmega * Math.abs(totalRatioFor(spec, drive.gearIndex)) * 30) / Math.PI;
-        const wantsUp = rpmAtGear > 3300 && drive.gearIndex < 5;
+        // pied levé, la boîte passe dès 2 300 tr/min (la 1re ne hurlait plus à 3 000 tr/min au pas en ville),
+        // seulement si le rapport suivant reste au-dessus du rétrogradage (1 350 tr/min) : pas de pompage
+        const nextRpm = drive.gearIndex < 5 ? (rpmAtGear * spec.gearRatios[drive.gearIndex]) / spec.gearRatios[drive.gearIndex - 1] : 0;
+        const wantsUp = drive.gearIndex < 5 && (rpmAtGear > 3300 || (throttleAmount < 0.5 && rpmAtGear > 2300 && nextRpm > 1450));
         const wantsDown = rpmAtGear < 1350 && drive.gearIndex > 1;
         if (wantsUp || wantsDown) {
           // Comme une boîte pilotée : on débraye le temps du passage, sinon les
@@ -854,6 +857,12 @@ export function stepVehiclePhysics(
         : assistForwardBrake
           ? 0
           : throttleAmount;
+    // boîte assistée : comme un convertisseur de couple, le moteur plafonne vers 2 600 tr/min tant que le taxi-be
+    // n'avance pas (bloqué contre un obstacle, gaz à fond, il tapait le rupteur et le moteur cassait)
+    const assistGovernor =
+      assist && Math.abs(state.vForward) < 1.5 && drive.rpm > 2600
+        ? THREE.MathUtils.clamp(1 - (drive.rpm - 2600) / 400, 0, 1)
+        : 1;
 
     // Adhérence du train arrière (propulsion) : transfert de charge + revêtement.
     // Accélérer charge l'arrière (+), freiner le décharge (−).
@@ -868,7 +877,7 @@ export function stepVehiclePhysics(
     const driveStep = stepDrivetrain(
       drive,
       spec,
-      { throttle: drivetrainThrottle, clutch: clutchPedal, choke: chokeAmount, key: starterKey },
+      { throttle: drivetrainThrottle * assistGovernor, clutch: clutchPedal, choke: chokeAmount, key: starterKey },
       wheelOmega,
       maxTractionForce,
       state.fuelPercent > 0.02,

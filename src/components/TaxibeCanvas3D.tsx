@@ -19,7 +19,7 @@ import {
 } from '../engine/malagasyCharacters';
 import { buildTrafficVehicle, TrafficVehicleRig, TrafficVehicleType } from '../engine/malagasyVehicles';
 import { makeObb2D, type Obb2D, pointHitsObb2D, testObbOverlap } from '../engine/collision2d';
-import { applyTimeOfDay, matCarGlass, matCarPaint, matLamp, matPlain } from '../engine/pbrMaterials';
+import { applyTimeOfDay, clearLitWindows, matCarGlass, matCarPaint, matLamp, matPlain } from '../engine/pbrMaterials';
 import { updateCockpitArms } from '../engine/cockpitModel';
 import { PedestrianRagdoll } from '../engine/pedestrianRagdoll';
 import { buildRoadSignage, type SignSpec } from '../engine/roadSigns';
@@ -44,7 +44,7 @@ import {
   UrbanPollution
 } from '../engine/urbanPollution';
 import { getRouteFrame, quartierAt } from '../engine/tanaGeo';
-import { buildTanaCity } from '../engine/tanaCity';
+import { buildTanaCity, CITY_GROUND_Y } from '../engine/tanaCity';
 import { shapeRoad, clearRoadsideObjects, buildRoadOverhaul, makeTerrainSampler } from '../engine/roadOverhaul';
 import { WeatherSystem, type WeatherKind } from '../engine/weather';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
@@ -52,6 +52,8 @@ import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer
 import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
+import { SMAAPass } from 'three/examples/jsm/postprocessing/SMAAPass.js';
+import { N8AOPass } from 'n8ao';
 import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js';
 import {
   blurPx,
@@ -82,6 +84,27 @@ import {
 import { carHitsWalker, inZone, WALK, walkStep, type Walker } from '../engine/onFoot';
 import { addHours, advanceClock, CLOCK, dayKeys, dayLightAt, formatClock, isNight, newClock } from '../engine/gameClock';
 import { buildHome, carvePlot, chooseHomeZ, HOME, toWorld } from '../engine/home';
+import { buildSideStreet } from '../engine/sideStreet';
+import {
+  alignTo,
+  chooseJunction,
+  makeSideStreet,
+  netToWorld,
+  pickStreet,
+  planRoute,
+  roadYawOf,
+  STREET,
+  streetToWorld,
+  toLineFrame,
+  toStreetFrame,
+  whereOnNet,
+  wrapAngle,
+  type JunctionQuery,
+  type NavInfo,
+  type SideStreet,
+  type StreetNet
+} from '../engine/streets';
+import { drawMinimap, type MinimapData } from '../engine/minimap';
 import { writeSave, type SaveData } from '../engine/saveGame';
 import { createFirstPersonBody, updateFirstPersonBody, type Gesture } from '../engine/firstPersonBody';
 import { createEngineMode, type EngineTelemetry } from '../engine/engineMode';
@@ -229,6 +252,8 @@ export interface TelemetryState {
   fatigue: number;
   /** Distance (m, le long de la ligne) de la maison du chauffeur */
   homeMeters: number;
+  /** Itinéraire vers la destination choisie (N) : consigne, prochaine manœuvre et mètres jusqu'à elle */
+  nav: { target: string; text: string; meters: number; kind: NavInfo['kind'] } | null;
 }
 
 interface TaxibeCanvas3DProps {
@@ -260,12 +285,16 @@ interface TaxibeCanvas3DProps {
   assistMode: boolean;
   /** Filtre d'image façon PS2 / GTA SA (désactivé : rendu moderne inchangé) */
   ps2Filter?: boolean;
+  /** Ombres de contact (occlusion ambiante n8ao) ; coupées d'office si le GPU passe sous 40 i/s */
+  ambientOcclusion?: boolean;
   /** Achat demandé dans l'épicerie (le chauffeur doit être au comptoir) */
   shopRequest?: { id: number; item: ItemId } | null;
   /** Achat d'une pièce (ou recharge de la batterie) demandé au garage */
   garageRequest?: { id: number; part: PartId | 'recharge' } | null;
   /** Partie reprise depuis la sauvegarde (lue quand la scène se construit) */
   resume?: SaveData | null;
+  /** Canvas de la mini-carte, posé par le HUD ; la boucle de jeu y dessine */
+  minimapRef?: React.RefObject<HTMLCanvasElement | null>;
 }
 
 interface TrafficCar {
@@ -291,7 +320,15 @@ interface TrafficCar {
   accel: number;
   steer: number;
   wheelPhase: number;
+  /** caractère du conducteur, tiré au départ : temps inter-véhicules (s) et facteur d'accélération */
+  headway: number;
+  accelMul: number;
+  /** secondes passées arrêté juste derrière le taxi-be (coup de klaxon au-delà de 3 s) */
+  stuck: number;
 }
+
+/** Scooters et taxi-be : changent de voie et se rabattent plus sec que les autres. */
+const nimble = (type: TrafficVehicleType) => type === 'scooter' || type === 'sprinter' || type === 'bongo' || type === 'mercedes307';
 
 /** Entrées neutres quand personne n'est au volant (chauffeur dehors ou mort). */
 const NO_KEYS: Record<string, boolean> = {};
@@ -421,11 +458,15 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
   onTelemetryUpdate,
   assistMode,
   ps2Filter = false,
+  ambientOcclusion = true,
   shopRequest = null,
   garageRequest = null,
-  resume = null
+  resume = null,
+  minimapRef
 }) => {
   const mountRef = useRef<HTMLDivElement | null>(null);
+  const minimapPropRef = useRef(minimapRef);
+  minimapPropRef.current = minimapRef;
   // sauvegarde à reprendre, lue quand la scène se construit ; App la remet à null dès qu'on change de ligne,
   // de taxi-be ou d'heure de départ (la scène se reconstruit alors en nouvelle partie)
   const resumeRef = useRef(resume);
@@ -444,6 +485,8 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
   assistModeRef.current = assistMode;
   const ps2FilterRef = useRef(ps2Filter);
   ps2FilterRef.current = ps2Filter;
+  const ambientOcclusionRef = useRef(ambientOcclusion);
+  ambientOcclusionRef.current = ambientOcclusion;
 
   const onTelemetryRef = useRef(onTelemetryUpdate);
   onTelemetryRef.current = onTelemetryUpdate;
@@ -557,27 +600,47 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
     const skyDome = createSkyDome(line.skyTopHex, line.skyHorizonHex, isGolden);
     scene.add(skyDome);
 
-    // --- Post-processing : RenderPass + Bloom demi-résolution + Output (ACES/sRGB) ---
-    // (Sans GTAOPass ni MSAA 4x offscreen qui doublaient le coût géométrique et le fillrate.)
+    // --- Post-processing : scène + occlusion ambiante ½ rés. + Bloom ½ rés. + Output (ACES/sRGB) + SMAA ---
+    // (Sans GTAOPass ni MSAA 4x offscreen qui doublaient le coût géométrique et le fillrate : l'AO n8ao et le
+    //  SMAA les remplacent à moindre coût, docs/architecture/adr-0001-anticrenelage-et-occlusion-ambiante.md)
     const composer = new EffectComposer(renderer);
     composer.setPixelRatio(renderPixelRatio);
     composer.setSize(container.clientWidth, container.clientHeight);
     const renderPass = new RenderPass(scene, camera);
     composer.addPass(renderPass);
+    // l'AO rend la scène elle-même : le RenderPass ne sert plus qu'au filtre PS2 et au repli d'un GPU trop lent
+    const aoPass = new N8AOPass(scene, camera);
+    aoPass.configuration.gammaCorrection = false; // l'OutputPass convertit déjà en sRGB
+    aoPass.configuration.halfRes = true;
+    aoPass.configuration.aoRadius = 2;
+    aoPass.configuration.distanceFalloff = 1;
+    aoPass.configuration.intensity = 2.2;
+    aoPass.setQualityMode('Low');
+    // sans ça, n8ao parcourt toute la scène à chaque image et, voyant des vitres, la redessine 2 fois de plus
+    // (68 ms au lieu de 24 sur une GTX 1060) ; prix : les vitres qui écrivent la profondeur masquent l'AO derrière elles
+    aoPass.autoDetectTransparency = false;
+    composer.addPass(aoPass);
+    /** aoOn : le GPU suit (faux après le repli) ; aoWanted : réglage du joueur à l'image précédente */
+    let aoOn = true;
+    let aoWanted = true;
 
     const bloomPass = new UnrealBloomPass(
       new THREE.Vector2(
         Math.max(1, container.clientWidth >> 1),
         Math.max(1, container.clientHeight >> 1)
       ),
-      0.35,
+      // seuil au-dessus d'une carrosserie blanche éclairée par nos phares : seuls les lampes et le soleil débordent
+      0.25,
       0.4,
-      0.86
+      1.0
     );
     composer.addPass(bloomPass);
 
     const outputPass = new OutputPass();
     composer.addPass(outputPass);
+    // anticrénelage : les cibles du composer n'ont pas de MSAA (l'option antialias du renderer ne s'y applique pas)
+    const smaaPass = new SMAAPass();
+    composer.addPass(smaaPass);
     const ps2Pass = new ShaderPass(PS2_FILTER);
     ps2Pass.enabled = false;
     composer.addPass(ps2Pass);
@@ -707,6 +770,7 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
 
     // --- 5. BUILD DENSE, INTELLIGENT MALAGASY TRAFFIC ---
     const trafficCars: TrafficCar[] = [];
+    let lastTrafficHonkAt = -1e9;
     const densityBoost = Math.max(0.85, line.trafficDensity * 1.65);
     const numTraffic = Math.max(24, Math.floor((routeLength / 2400) * 28 * densityBoost));
     // Mix réaliste de Tana : taxis 2CV / 4L crème, taxibe concurrents, utilitaires, scooters, charrettes à zébus
@@ -729,6 +793,13 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
       // Conduite à droite : dir 1 → voie -x, dir -1 → voie +x ; deux-roues et charrettes serrent le trottoir
       const laneMag = carType === 'sarety' ? 4.3 : carType === 'scooter' ? 4.5 : 3.05;
       const baseLaneX = dir === 1 ? -laneMag : laneMag;
+      // chaque conducteur a son caractère (fixe d'une partie à l'autre) : vitesse ±15 %, 1,0 à 1,8 s derrière
+      // le véhicule de devant, accélération ×0,8 à ×1,25
+      const trait = (k: number) => {
+        const x = Math.sin((t + 1) * 12.9898 + k * 78.233) * 43758.5453;
+        return x - Math.floor(x);
+      };
+      const cruise = rig.baseSpeed * (0.85 + 0.3 * trait(1));
 
       trafficCars.push({
         zPos,
@@ -736,8 +807,8 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
         laneX: baseLaneX,
         baseLaneX,
         targetLaneX: baseLaneX,
-        baseSpeed: rig.baseSpeed,
-        currentSpeed: rig.baseSpeed,
+        baseSpeed: cruise,
+        currentSpeed: cruise,
         mass: rig.mass,
         rig,
         length: rig.length,
@@ -751,7 +822,10 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
         blink: 0,
         accel: 0,
         steer: 0,
-        wheelPhase: 0
+        wheelPhase: 0,
+        headway: 1.0 + 0.8 * trait(2),
+        accelMul: 0.8 + 0.45 * trait(3),
+        stuck: 0
       });
     }
 
@@ -1236,8 +1310,91 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
     );
     carvePlot(scene, home.frame);
     scene.add(home.group);
-    /** sol sous un piéton : la dalle plate de la parcelle, sinon la chaussée */
-    const groundY = (x: number, z: number) => (inZone({ x, z }, home.zone) ? home.frame.y : road.getRoadY(z));
+
+    // Monde ouvert (phase 3) : une ruelle en T sur la ligne, devant la maison (src/engine/streets.ts).
+    // shortcut: une seule ruelle, sur les seules lignes de Tana (colonnes 14/34/70 de leur terrain), en ajouter ici une fois ce carrefour validé en jeu.
+    const sideStreets: SideStreet[] = [];
+    if (routeFrame) {
+      const S = routeFrame.sectors;
+      const blocked: JunctionQuery['blocked'] = [];
+      if (tunnelEnd > tunnelStart) blocked.push({ from: tunnelStart, to: tunnelEnd, side: 0 });
+      if (line.id === 'ligne-119') blocked.push({ from: 0, to: S.avenueEnd, side: 0 });
+      if (line.hasLakeAnosy) blocked.push({ from: S.lakeStart, to: S.lakeEnd, side: S.lakeSide > 0 ? 1 : -1 });
+      if (line.id === 'ligne-194') blocked.push({ from: S.stadiumZ - 65, to: S.stadiumZ + 65, side: 1 });
+      // 67 Ha : la terre y couvre la bordure du trottoir à +0,285, elle percerait la rampe de la ruelle
+      (S.quartiers ?? []).forEach(([z, q], i, all) => {
+        if (q === '67ha') blocked.push({ from: z, to: all[i + 1]?.[0] ?? routeLength, side: 0 });
+      });
+      // sol visible : dans les creux du relief, la plaine de la ville ; la ruelle reste 0,45 m au-dessus
+      // (plus bas, la plaine recouvrait le pavé et le taxi-be jusqu'à mi-hauteur)
+      const visibleGround = (z: number, off: number) => Math.max(terrainAt(z, off).y, CITY_GROUND_Y + 0.45);
+      const j = chooseJunction({
+        road,
+        routeLength,
+        busy: [
+          ...stopVisuals.map((s) => ({ z: s.zPos, r: 55 })),
+          ...[...shops, ...pumps, ...garages].map((s) => ({ z: s.z, r: 32 })),
+          ...policeCheckpoints.map((c) => ({ z: c.zPos, r: 90 })),
+          { z: home.frame.z, r: 48 }
+        ],
+        blocked,
+        ground: visibleGround,
+        from: home.frame.z + 60
+      });
+      if (j) sideStreets.push(makeSideStreet(1, 'la ruelle', road, j.zJ, j.side, (s) => visibleGround(j.zJ, j.side * s)));
+    }
+    const net: StreetNet = { road, length: routeLength, streets: sideStreets };
+    const sideDecor = sideStreets.map((st) => buildSideStreet(scene, road, st, line.roadHex));
+    const walkZones = [home.zone, ...sideDecor.map((d) => d.zone)];
+    /** sol sous un piéton : la dalle plate de la parcelle, la ruelle, sinon la chaussée */
+    const groundY = (x: number, z: number) => {
+      if (inZone({ x, z }, home.zone)) return home.frame.y;
+      const d = sideDecor.find((sd) => inZone({ x, z }, sd.zone));
+      return d ? d.groundAt(x, z) : road.getRoadY(z);
+    };
+    /** rue où roule la physique (0 = la ligne) et biais de caméra qui absorbe le saut d'axe au carrefour */
+    let curStreet = 0;
+    let camYawBias = 0;
+
+    // Itinéraire (N) et mini-carte
+    const navTargets: { name: string; points: { street: number; s: number }[] }[] = [
+      { name: 'Maison', points: [{ street: 0, s: home.frame.z }] },
+      { name: 'Pompe à gasoil', points: pumps.map((p) => ({ street: 0, s: p.z })) },
+      { name: 'Épicerie', points: shops.map((p) => ({ street: 0, s: p.z })) },
+      { name: 'Garage', points: garages.map((p) => ({ street: 0, s: p.z })) },
+      ...sideStreets.map((st) => ({ name: `Placette de ${st.name}`, points: [{ street: st.id, s: STREET.placetteS - 10 }] }))
+    ].filter((t) => t.points.length > 0);
+    let navIndex = -1;
+    let nav: (NavInfo & { target: string; dest: { x: number; z: number } }) | null = null;
+    let navTimer = 0;
+    /** secondes d'affichage restantes de « Tu es arrivé » avant d'effacer l'itinéraire */
+    let navDoneT = 0;
+    /** consigne du GPS, en tutoiement comme le receveur */
+    const navText = (n: NavInfo) => {
+      const m = n.dist < 950 ? `${Math.max(10, Math.round(n.dist / 10) * 10)} m` : `${(n.dist / 1000).toFixed(1).replace('.', ',')} km`;
+      if (n.kind === 'arrive') return n.dist < 15 ? 'Tu es arrivé' : `Arrivée dans ${m}`;
+      if (n.kind === 'uturn') return `Demi-tour ${n.street ? 'sur la placette' : 'au terminus'} dans ${m}`;
+      const where = n.street ? `dans ${sideStreets[n.street - 1].name}` : 'sur la ligne';
+      return `${n.kind === 'left' ? 'À gauche' : 'À droite'} dans ${m}, ${where}`;
+    };
+    const minimap: MinimapData = {
+      line: Array.from({ length: Math.ceil(routeLength / 8) + 1 }, (_, i) => ({ x: road.getRoadX(i * 8), z: i * 8 })),
+      step: 8,
+      streets: sideStreets.map((st) => ({
+        from: streetToWorld(st, STREET.rampFrom, 0),
+        to: streetToWorld(st, STREET.placetteS, 0),
+        half: STREET.half,
+        r: STREET.placetteR
+      })),
+      pois: [
+        ...stopVisuals.map((s) => ({ x: road.getRoadX(s.zPos), z: s.zPos, kind: 'stop' as const })),
+        { x: home.frame.x, z: home.frame.z, kind: 'home' as const },
+        ...pumps.map((p) => ({ x: p.x, z: p.z, kind: 'pump' as const })),
+        ...garages.map((p) => ({ x: p.x, z: p.z, kind: 'garage' as const })),
+        ...shops.map((p) => ({ x: p.x, z: p.z, kind: 'shop' as const }))
+      ],
+      lineColor: line.bannerHex
+    };
 
     // Éclairage selon l'heure de l'horloge : ciel, soleil ou lune, vitrines, lampadaires et phares
     applyDaylight();
@@ -1272,6 +1429,14 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
       }
       if (e.code === 'KeyM' && !e.repeat) {
         pendingCycleWeather = true;
+      }
+      // N : destination suivante de l'itinéraire (maison, pompe, épicerie, garage, placette), puis aucune
+      if (e.code === 'KeyN' && !e.repeat && navTargets.length) {
+        navIndex = navIndex + 1 >= navTargets.length ? -1 : navIndex + 1;
+        nav = null;
+        navTimer = 0;
+        navDoneT = 0;
+        cockpitMessage = navIndex < 0 ? 'Itinéraire effacé.' : `Itinéraire : ${navTargets[navIndex].name}. N : destination suivante.`;
       }
       // Espace = frein à main (comme dans My Summer Car).
       if (e.code === 'Space') e.preventDefault();
@@ -1326,7 +1491,7 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
     let stopAlightCount = 0;
     let stopBoardCount = 0;
     let doorSlideOffset = 0;
-    let receveurMessage = `Ligne ${line.number} prête ! Moteur coupé : maintiens C (starter) et I (démarreur) pour lancer le taxibe — Mandrosoa tompoko ô !`;
+    let receveurMessage = `Ligne ${line.number} prête ! Moteur froid : maintiens X et C, puis I pour démarrer le taxi-be — Mandrosoa tompoko ô !`;
     let receveurMood: 'call' | 'board' | 'go' | 'warn' = 'call';
     let lastWhistleStopId = '';
     // Besoins et inventaire (src/engine/survival.ts) ; soif, stress et ivresse restent aussi
@@ -1464,6 +1629,9 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
       phys.z = b.z;
       phys.laneOffset = b.laneOffset;
       phys.routeDir = b.routeDir;
+      // garé dans une ruelle : on y reprend, la caisse dans l'axe où on l'a laissée
+      if (b.street && b.street <= sideStreets.length) curStreet = b.street;
+      if (b.yaw !== undefined) phys.headingRel = wrapAngle(b.yaw - roadYawOf(net, 0, phys.z, phys.routeDir));
       phys.fuelPercent = b.fuel;
       phys.suspensionHealth = b.suspension;
       phys.drivetrain.battery = b.battery;
@@ -1478,9 +1646,13 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
       walker.yaw = w.yaw;
       drowsy.lids = 1;
       drowsy.closedLeft = 1;
-      receveurMessage = `Ligne ${line.number} : le taxi-be attend dehors, vide. Bonne journée !`;
+      receveurMessage = `Ligne ${line.number} : le taxi-be attend dehors, vide. ${clock.hour >= 18 || clock.hour < 5 ? 'Bonne soirée' : 'Bonne journée'} !`;
       cockpitMessage = `${formatClock(clock)} — réveil à la maison. E : ouvrir la porte, Entrée près de la portière : prendre le volant.`;
     }
+    /** progression sur la ligne (arrêts, compteur) : gelée au carrefour tant qu'on roule dans une ruelle, où le cap,
+     *  perpendiculaire à la ligne, ferait basculer le sens d'une image à l'autre */
+    let lineZ = curStreet ? sideStreets[curStreet - 1].zJ : phys.z;
+    let lineDir = phys.routeDir;
 
     // --- POSTE DE CONDUITE INTERACTIF (clic souris en vue première personne) ---
     const cockpitControls = taxibe.cockpitControls;
@@ -1641,7 +1813,6 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
     const impactOrigin = new THREE.Vector3();
     const impactDir = new THREE.Vector3();
 
-    const wrapAngle = (a: number) => Math.atan2(Math.sin(a), Math.cos(a));
     /** Un à-coup par pavé franchi (~7 pavés/m), lissé entre deux pavés : [-1, 1]. */
     const cobbleNoise = (d: number, seed: number) => {
       const i = Math.floor(d);
@@ -1795,6 +1966,10 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
     };
 
     let lastTime = performance.now();
+    /** temps d'image moyen (ms), temps de jeu écoulé et durée sous 40 i/s : repli de l'occlusion ambiante */
+    let frameMsAvg = 1000 / 60;
+    let aoWarmMs = 0;
+    let aoSlowMs = 0;
     let hudAccumulator = 0;
     let animFrameId = 0;
     // Amplitude de secousse caméra (lavakas, trottoirs, collisions), amortie chaque frame.
@@ -1831,7 +2006,7 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
       }
       if (ev.needsChoke && now - lastChokeHintAt > 6000) {
         lastChokeHintAt = now;
-        cockpitMessage = 'Moteur froid : maintiens C (starter) pendant que tu lances le démarreur (I).';
+        cockpitMessage = 'Moteur froid : maintiens X et C, puis I pour démarrer.';
       }
       if (prevEngineHealth > 0.5 && phys.drivetrain.engineHealth <= 0.5) {
         soundEngine.playEngineBlow();
@@ -1847,6 +2022,7 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
     /** touches envoyées par window.game.press, relâchées après un pas */
     const pressed: string[] = [];
     const frame = (now: number, draw = true) => {
+      const frameMs = Math.min(now - lastTime, 250);
       const dt = Math.min((now - lastTime) / 1000, 0.05);
       lastTime = now;
 
@@ -1970,6 +2146,14 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
               crossing.rig,
               wrapAngle(Math.atan2(pedPlayerObb.cx - pedX, pedPlayerObb.cz - crossing.zPos) - crossing.group.rotation.y)
             );
+          } else if (
+            // taxi-be arrêté en travers du passage : on attend devant lui au lieu de le traverser
+            !uTurnActive &&
+            pointHitsObb2D(pedX - crossing.direction * 0.5, crossing.zPos, pedPlayerObb, 0.45) &&
+            !pointHitsObb2D(pedX, crossing.zPos, pedPlayerObb, 0.45)
+          ) {
+            crossing.startedAt += dt * 1000;
+            animatePersonIdle(crossing.rig, now / 1000);
           } else {
             animatePersonWalk(crossing.rig, progress * 16 * 2.7, 0.7);
           }
@@ -2051,7 +2235,16 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
             const step =
               agent.walkSpeed * dt *
               thinkPedestrian(agent.mind, pollution.env, pos.x, pos.y, agent.zPos, walkX, agent.dirZ, dt);
-            agent.zPos += agent.dirZ * step;
+            // taxi-be garé sur le trottoir : demi-tour devant lui au lieu de le traverser (à l'arrêt, ni la
+            // menace ni le choc ne réagissaient). Déjà dedans (il s'est garé sur nous), on continue pour en sortir.
+            const nextZ = agent.zPos + agent.dirZ * step;
+            const blocked =
+              step > 0 &&
+              !uTurnActive &&
+              pointHitsObb2D(road.getRoadX(nextZ) + walkX + agent.mind.dodge, nextZ, pedPlayerObb, 0.45) &&
+              !pointHitsObb2D(preX, agent.zPos, pedPlayerObb, 0.45);
+            if (blocked) agent.dirZ = agent.dirZ === 1 ? -1 : 1;
+            else agent.zPos = nextZ;
             if (agent.zPos < 28) {
               agent.zPos = 28;
               agent.dirZ = 1;
@@ -2138,6 +2331,12 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
         let totalYaw = 0;
         let activeRoadYaw = 0;
         let activeRoadPitch = 0;
+        // Dans une ruelle, la physique et le demi-tour roulent dans son repère (z = s, voie = l) ;
+        // phys reprend la projection sur la ligne à la fin de la section, pour tout le reste du jeu.
+        const curSt = curStreet > 0 ? sideStreets[curStreet - 1] : null;
+        if (curSt) toStreetFrame(net, curSt, phys);
+        const sroad = curSt ? curSt.query : road;
+        const slen = curSt ? STREET.turnLen : routeLength;
 
         if (!uTurnActive) {
           // Normal 4-wheel vehicle physics
@@ -2163,8 +2362,8 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
             },
             vehicle,
             line,
-            road,
-            potholes,
+            sroad,
+            curSt ? [] : potholes,
             passengersOnBoard,
             taxibe.wheelBase,
             taxibe.trackWidth,
@@ -2172,6 +2371,12 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
             dt,
             now
           );
+          // butées de la ruelle : le fond de la placette, et l'autre bord de la ligne si on la traverse tout droit
+          if (curSt && (phys.z > STREET.sMax || phys.z < STREET.sMin)) {
+            phys.z = THREE.MathUtils.clamp(phys.z, STREET.sMin, STREET.sMax);
+            phys.vForward *= 0.3;
+            stepRes.hitCurb = true;
+          }
 
           handleDriveFeedback(now, stepRes);
           {
@@ -2246,15 +2451,17 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
           }
 
           // Trigger smooth Terminus U-Turn instead of teleporting across the map
-          if (phys.routeDir === 1 && phys.z >= routeLength - 12) {
+          // (dans une ruelle : au fond, sur la placette, chauffeur au volant ; jamais à l'embouchure)
+          if (phys.routeDir === 1 && phys.z >= slen - 12 && (!curSt || driving)) {
             uTurnActive = true;
             uTurnProgress = 0;
             uTurnStartDir = 1;
-            uTurnAnchorZ = Math.min(routeLength - 8, phys.z);
+            uTurnAnchorZ = Math.min(slen - 8, phys.z);
             uTurnStartLane = phys.laneOffset;
-            uTurnTargetLane = 2.6;
-            activeStopIdForCycle = '';
-          } else if (phys.routeDir === -1 && phys.z <= 12) {
+            // la ruelle est étroite : on se range plus près de l'axe
+            uTurnTargetLane = curSt ? 1.7 : 2.6;
+            if (!curSt) activeStopIdForCycle = '';
+          } else if (!curSt && phys.routeDir === -1 && phys.z <= 12) {
             uTurnActive = true;
             uTurnProgress = 0;
             uTurnStartDir = -1;
@@ -2281,7 +2488,7 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
           phys.z = THREE.MathUtils.clamp(
             uTurnAnchorZ + uTurnStartDir * Math.sin(theta) * 5.2,
             2,
-            routeLength - 2
+            slen - 2
           );
           phys.vForward = 3.4;
           phys.vLateral = 0;
@@ -2311,14 +2518,14 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
           soundEngine.updateEngineHum(phys.rpm, 0.4, false, { running: true, load: 0.3 });
           soundEngine.setCranking(false);
 
-          const slopeX = road.getRoadSlopeX(phys.z);
+          const slopeX = sroad.getRoadSlopeX(phys.z);
           const startRoadYaw =
             uTurnStartDir === 1 ? Math.atan2(slopeX, 1) : Math.atan2(-slopeX, -1);
           activeRoadYaw = startRoadYaw + theta;
           totalYaw = activeRoadYaw;
 
-          const yBack = road.getRoadY(phys.z - 1.5 * uTurnStartDir);
-          const yFront = road.getRoadY(phys.z + 1.5 * uTurnStartDir);
+          const yBack = sroad.getRoadY(phys.z - 1.5 * uTurnStartDir);
+          const yFront = sroad.getRoadY(phys.z + 1.5 * uTurnStartDir);
           activeRoadPitch = -Math.atan2(((yFront - yBack) / 3.0) * Math.cos(theta), 1);
 
           if (uTurnProgress >= 1) {
@@ -2331,20 +2538,54 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
             phys.vLateral = 0;
             phys.vForward = 2.8;
 
-            resetStopsForDirection(nextDir);
-
-            if (nextDir === 1) {
-              lapCount += 1;
-              receveurMessage = `Tour ${lapCount} — Demi-tour effectué ! Direction ${line.stops[line.stops.length - 1]?.name ?? 'Terminus'
-                } !`;
+            if (curSt) {
+              receveurMessage = `Demi-tour sur la placette de ${curSt.name}, on redescend !`;
             } else {
-              const terminusName = line.stops[line.stops.length - 1]?.name ?? 'Terminus';
-              const originName = line.stops[0]?.name ?? 'Départ';
-              receveurMessage = `Terminus ${terminusName} ! Demi-tour terminé, cap sur ${originName} !`;
+              resetStopsForDirection(nextDir);
+
+              if (nextDir === 1) {
+                lapCount += 1;
+                receveurMessage = `Tour ${lapCount} — Demi-tour effectué ! Direction ${line.stops[line.stops.length - 1]?.name ?? 'Terminus'
+                  } !`;
+              } else {
+                const terminusName = line.stops[line.stops.length - 1]?.name ?? 'Terminus';
+                const originName = line.stops[0]?.name ?? 'Départ';
+                receveurMessage = `Terminus ${terminusName} ! Demi-tour terminé, cap sur ${originName} !`;
+              }
             }
             receveurMood = 'go';
             soundEngine.playKapokaRoa();
           }
+        }
+
+        // retour à la projection sur la ligne, puis changement de rue au carrefour
+        const busGroundY = sroad.getRoadY(phys.z);
+        if (curSt) {
+          activeRoadYaw += curSt.yaw;
+          totalYaw += curSt.yaw;
+          toLineFrame(net, curSt, phys, totalYaw);
+        }
+        if (!uTurnActive && sideStreets.length) {
+          const next = pickStreet(net, curStreet, road.getRoadX(phys.z) + phys.laneOffset, phys.z, totalYaw);
+          if (next !== curStreet) {
+            // le suivi de caméra (axe + 85 % de l'écart de cap) sauterait de 15 % du changement d'axe : le biais l'absorbe
+            const nextRoadYaw = roadYawOf(net, next, phys.z, alignTo(net, next, phys.z, totalYaw).dir);
+            camYawBias += 0.15 * wrapAngle(activeRoadYaw - nextRoadYaw);
+            activeRoadYaw = nextRoadYaw;
+            curStreet = next;
+            // ressortir dans l'autre sens vaut un demi-tour : les arrêts repartent pour ce sens, comme au terminus
+            if (next === 0 && curSt && phys.routeDir !== lineDir) {
+              resetStopsForDirection(phys.routeDir);
+              activeStopIdForCycle = '';
+              const toward = phys.routeDir === 1 ? line.stops[line.stops.length - 1]?.name ?? 'Terminus' : line.stops[0]?.name ?? 'Départ';
+              receveurMessage = `Demi-tour par ${curSt.name}, cap sur ${toward} !`;
+              receveurMood = 'go';
+            }
+          }
+        }
+        if (curStreet === 0) {
+          lineZ = phys.z;
+          lineDir = phys.routeDir;
         }
 
         // Besoins façon My Summer Car : tout s'achète, tout se consomme, 100 % de faim ou de soif tue.
@@ -2394,8 +2635,10 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
                   // bornes de validSave : un arrondi (gasoil à -0,0001 %) ne doit pas rendre la sauvegarde illisible
                   bus: {
                     z: Math.max(0, phys.z),
-                    laneOffset: clamp(phys.laneOffset, -20, 20),
+                    laneOffset: clamp(phys.laneOffset, -400, 400),
                     routeDir: phys.routeDir,
+                    street: curStreet,
+                    yaw: wrapAngle(taxibe.root.rotation.y),
                     fuel: clamp(phys.fuelPercent, 0, 100),
                     battery: clamp(phys.drivetrain.battery, 0, 100),
                     engineHealth: clamp(phys.drivetrain.engineHealth, 0, 100),
@@ -2597,7 +2840,7 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
 
         // Position & orient Player Taxibe rig
         const rX = road.getRoadX(phys.z);
-        const rY = road.getRoadY(phys.z);
+        const rY = busGroundY;
 
         // L’ivresse fait légèrement tanguer et zigzaguer le véhicule.
         const drunkK = intoxication / 100;
@@ -2672,7 +2915,7 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
               zMin: 4,
               zMax: routeLength - 4,
               tunnel: tunnelEnd > tunnelStart ? [tunnelStart, tunnelEnd] : null,
-              zones: [home.zone],
+              zones: walkZones,
               walls: home.walls()
             },
             {
@@ -2817,9 +3060,11 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
         }
 
         // Animation phares (faisceaux 3D + cônes volumétriques + halos + optiques GLB/procéduraux + témoin bleu)
-        const beamIntensity = headlightMode === 2 ? 220 : headlightMode === 1 ? 85 : 0;
-        const beamDistance = headlightMode === 2 ? 110 : 70;
-        const beamAngle = headlightMode === 2 ? Math.PI / 4.2 : Math.PI / 5.2;
+        // candelas pour une atténuation au carré de la distance (malagasyBusModels). Pleins phares : 1,3 × les codes,
+        // cône 30 % plus serré, portée × 1,6 ; à 3,9 × les codes, une camionnette blanche à 25 m devenait une tache aveuglante
+        const beamIntensity = headlightMode === 2 ? 884 : headlightMode === 1 ? 680 : 0;
+        const beamDistance = headlightMode === 2 ? 112 : 70;
+        const beamAngle = headlightMode === 2 ? Math.PI / 6 : Math.PI / 5.2;
         const beamTargetY = headlightMode === 2 ? 0.55 : 0.0;
         const beamTargetZ = taxibe.footprint.halfFront + (headlightMode === 2 ? 46 : 24);
         for (let bi = 0; bi < taxibe.headlightBeams.length; bi++) {
@@ -3048,8 +3293,11 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
 
         // Brake & Reverse lights
         const brakingActive = isBrake && !phys.isReversing && phys.vForward > 0.3;
-        taxibe.brakeLightMat.emissive.setHex(brakingActive ? 0xff1e1e : 0x450a0a);
-        taxibe.brakeLightMat.emissiveIntensity = brakingActive ? 1.8 : 0.35;
+        // veilleuses rouges dès que les phares sont allumés (le joueur voit l'arrière toute la nuit), plus vives au freinage
+        const tailOn = headlightMode > 0;
+        // veilleuse à 1,2 : à 2, la tonalité ACES la poussait vers l'orange
+        taxibe.brakeLightMat.emissive.setHex(brakingActive || tailOn ? 0xff1a0c : 0x450a0a);
+        taxibe.brakeLightMat.emissiveIntensity = brakingActive ? (tailOn ? 5 : 1.8) : tailOn ? 1.2 : 0.35;
         taxibe.reverseLightMat.emissive.setHex(phys.isReversing ? 0xffffff : 0x000000);
         taxibe.reverseLightMat.emissiveIntensity = phys.isReversing ? 1.5 : 0.0;
 
@@ -3195,6 +3443,17 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
           taxibe.footprint.halfBack
         );
         const blinkOn = Math.sin(now * 0.0095) > 0;
+        // emprise du taxi-be en travers de la ligne et le long d'elle : en travers (sortie de ruelle), il déborde
+        // dans la voie de sa demi-longueur, pas de sa demi-largeur
+        const playerRelYaw = playerYawActual - Math.atan2(road.getRoadSlopeX(phys.z), 1);
+        const playerHalfX =
+          Math.abs(Math.sin(playerRelYaw)) * playerHalfLenAvg + Math.abs(Math.cos(playerRelYaw)) * taxibe.footprint.halfWidth;
+        const playerHalfZ =
+          Math.abs(Math.cos(playerRelYaw)) * playerHalfLenAvg + Math.abs(Math.sin(playerRelYaw)) * taxibe.footprint.halfWidth;
+        // sur la chaussée (pas au fond d'une ruelle ni dans une cour)
+        const playerOnRoad = !uTurnActive && Math.abs(phys.laneOffset) < 6 + playerHalfX;
+        // pluie : plus d'écart et moins de vitesse (plein effet à partir de la pluie franche)
+        const wet = Math.min(1, weather.state.rain / 0.7);
 
         /** Voie opposée libre sur `dist` m devant `car` (véhicules en face, joueur, autre dépasseur). */
         const oncomingClear = (car: TrafficCar, dist: number) => {
@@ -3208,10 +3467,10 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
               return false;
             }
           }
-          if (!uTurnActive) {
+          if (playerOnRoad) {
             const rel = (phys.z - car.zPos) * car.dir;
             if (phys.routeDir !== car.dir && rel > -6 && rel < dist) return false;
-            if (Math.abs(phys.laneOffset - oppLane) < 2 && rel > -12 && rel < 30) return false;
+            if (Math.abs(phys.laneOffset - oppLane) < 0.9 + playerHalfX && rel > -12 && rel < 30) return false;
           }
           return true;
         };
@@ -3256,10 +3515,10 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
             }
           }
           // le taxibe du joueur (y compris arrêté à un arrêt : la file s'arrête derrière lui)
-          if (!uTurnActive && Math.abs(phys.laneOffset - car.laneX) < car.halfWidth + taxibe.footprint.halfWidth + 0.25) {
+          if (!uTurnActive && Math.abs(phys.laneOffset - car.laneX) < car.halfWidth + playerHalfX + 0.25) {
             const dzP = (phys.z - car.zPos) * car.dir;
             if (dzP > 0) {
-              const g = dzP - (car.length * 0.5 + playerHalfLenAvg);
+              const g = dzP - (car.length * 0.5 + playerHalfZ);
               if (g < gap) {
                 gap = g;
                 leadSpeed = phys.routeDir === car.dir ? Math.max(0, phys.vForward) : 0;
@@ -3302,7 +3561,8 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
             const tgt = car.overtakeTarget;
             const tgtZ = tgt === 'player' ? phys.z : tgt ? tgt.zPos : car.zPos;
             const tgtHalf = tgt === 'player' ? playerHalfLenAvg : tgt ? tgt.length * 0.5 : 0;
-            const passed = (tgtZ - car.zPos) * car.dir < -(tgtHalf + car.length * 0.5 + 5);
+            // scooters et taxi-be se rabattent sec, 2 m devant ; les autres laissent 5 m
+            const passed = (tgtZ - car.zPos) * car.dir < -(tgtHalf + car.length * 0.5 + (nimble(rig.type) ? 2 : 5));
             const inOpp = Math.abs(car.laneX - (car.dir === 1 ? 3.05 : -3.05)) < 0.4;
             car.blink = inOpp ? 0 : 1;
             if (passed || car.overtakeTimer <= 0 || !oncomingClear(car, 28 + v * 1.6)) {
@@ -3315,9 +3575,46 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
             car.blink = 0;
           }
 
+          // rabattement seulement si le taxi-be du joueur n'est pas à côté : un dépassement abandonné (voiture en
+          // face) se rabattait sur lui ; on garde l'écart, on finit de le passer s'il est arrêté ou déjà derrière,
+          // sinon on lève le pied pour repasser derrière. Entre voitures, la séparation des collisions suffit
+          // (attendre aussi derrière elles bloquait toute la file dans les deux sens).
+          const blockRel = (car.zPos - phys.z) * car.dir;
+          const blockSpeed = Math.max(0, phys.vForward);
+          const mergeBlocked =
+            car.overtake === 'back' &&
+            !uTurnActive &&
+            !curStreet &&
+            phys.routeDir === car.dir &&
+            Math.abs(phys.laneOffset - car.baseLaneX) < 2 &&
+            Math.abs(blockRel) < car.length * 0.5 + 3 + playerHalfLenAvg;
+
+          // une voiture à hauteur dans la voie où l'on se rabat (dépassement abandonné) : on attend sur l'axe et on
+          // finit de la passer ou on se cale derrière elle (même règle que pour le taxi-be ci-dessus). Se rabattre
+          // quand même la percutait de flanc ; attendre dans la voie d'en face bloquait les deux files.
+          let mergeBeside: TrafficCar | null = null;
+          let mergeBesideRel = 0;
+          if (car.overtake === 'back' && !mergeBlocked) {
+            for (const o of trafficCars) {
+              if (o === car || o.dir !== car.dir || Math.abs(o.laneX - car.baseLaneX) > 1.2) continue;
+              const rel = (car.zPos - o.zPos) * car.dir;
+              const half = (car.length + o.length) * 0.5;
+              // derrière elle, on voit plus loin quand on la rattrape vite
+              if (rel > -(half + 1 + Math.max(0, v - o.currentSpeed) * 1.2) && rel < half + 2) {
+                mergeBeside = o;
+                mergeBesideRel = rel;
+                break;
+              }
+            }
+          }
+
           let desiredLane = car.baseLaneX;
           if (car.overtake === 'pass') {
             desiredLane = car.dir === 1 ? 3.05 : -3.05;
+          } else if (mergeBlocked) {
+            desiredLane = car.laneX;
+          } else if (mergeBeside) {
+            desiredLane = 0;
           } else if (
             car.overtake === 'idle' &&
             honkScatterRef.current > 0 &&
@@ -3330,8 +3627,14 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
           car.targetLaneX = desiredLane;
 
           // 3. Vitesse : modèle IDM (distance de sécurité dynamique, freinage progressif jusqu'à l'arrêt)
-          const aMax = rig.type === 'sarety' ? 0.35 : rig.type === 'scooter' ? 2.2 : rig.mass > 1500 ? 1.15 : 1.6;
-          let v0 = car.baseSpeed * (car.overtake === 'pass' ? 1.3 : 1);
+          const aMax = (rig.type === 'sarety' ? 0.35 : rig.type === 'scooter' ? 2.2 : rig.mass > 1500 ? 1.15 : 1.6) * car.accelMul;
+          let v0 = car.baseSpeed * (car.overtake === 'pass' ? 1.3 : 1) * (1 - 0.15 * wet);
+          // déjà devant, ou à côté d'un véhicule presque arrêté : on finit de le passer ; sinon on repasse derrière
+          if (mergeBlocked) v0 = blockRel > 0 || blockSpeed < 2 ? Math.max(v0, car.baseSpeed) : Math.min(v0, Math.max(0, blockSpeed - 2));
+          if (mergeBeside) {
+            const sb = mergeBeside.currentSpeed;
+            v0 = mergeBesideRel > 0 || sb < 2 ? Math.max(v0, car.baseSpeed) : Math.min(v0, Math.max(0, sb - 2));
+          }
           for (const ph of potholes) {
             const rel = (ph.zPos - car.zPos) * car.dir;
             if (rel > 0 && rel < 26 && Math.abs(ph.xPos - car.laneX) < ph.radius + car.halfWidth) {
@@ -3348,7 +3651,7 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
           let acc = aMax * (1 - Math.pow(v / Math.max(0.5, v0), 4));
           if (gap < 140) {
             const dv = v - leadSpeed;
-            const sStar = 2.2 + Math.max(0, v * 1.2 + (v * dv) / (2 * Math.sqrt(aMax * 2.8)));
+            const sStar = 2.2 + Math.max(0, v * car.headway * (1 + 0.3 * wet) + (v * dv) / (2 * Math.sqrt(aMax * 2.8)));
             acc -= aMax * Math.pow(sStar / Math.max(0.3, gap), 2);
           }
           acc = THREE.MathUtils.clamp(acc, -9, aMax);
@@ -3356,9 +3659,18 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
           car.currentSpeed = Math.max(0, v + acc * dt);
           if (gap < 0.5) car.currentSpeed = Math.min(car.currentSpeed, leadSpeed * 0.5);
 
+          // arrêté juste derrière le taxi-be depuis plus de 3 s : coup de klaxon bref (un toutes les 8 s au plus, tous
+          // véhicules confondus), plus fort de près
+          car.stuck = lead === 'player' && car.currentSpeed < 0.5 && gap < 6 ? car.stuck + dt : 0;
+          if (car.stuck > 3 && now - lastTrafficHonkAt > 8000) {
+            lastTrafficHonkAt = now;
+            car.stuck = 0;
+            soundEngine.playKlaxon(0.06 + 0.06 * Math.max(0, 1 - distToPlayer / 40), 1.08 + (i % 4) * 0.05);
+          }
+
           // 4. Déplacement latéral (vitesse latérale bornée) + cap de braquage associé
           const prevLane = car.laneX;
-          const maxLat = (rig.type === 'sarety' ? 0.5 : 1.8) * dt;
+          const maxLat = (rig.type === 'sarety' ? 0.5 : nimble(rig.type) ? 2.6 : 1.8) * dt;
           car.laneX += THREE.MathUtils.clamp((car.targetLaneX - car.laneX) * Math.min(1, dt * 3), -maxLat, maxLat);
           const latV = (car.laneX - prevLane) / Math.max(dt, 1e-4);
           car.steer = THREE.MathUtils.lerp(car.steer, Math.atan2(latV, Math.max(1.5, car.currentSpeed)), Math.min(1, dt * 6));
@@ -3488,10 +3800,12 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
               const pDz = pPush * nz;
               const pDx = pPush * nx;
               phys.z = THREE.MathUtils.clamp(phys.z + pDz, 2, routeLength - 2);
+              // dans l'embouchure d'une ruelle, l'écart à l'axe de la ligne dépasse la chaussée : la physique de la ruelle le borne
+              const pushLaneMax = curStreet ? 400 : 9.5;
               phys.laneOffset = THREE.MathUtils.clamp(
                 phys.laneOffset + pDx - road.getRoadSlopeX(phys.z) * pDz,
-                -9.5,
-                9.5
+                -pushLaneMax,
+                pushLaneMax
               );
 
               const cDz = -cPush * nz;
@@ -3621,11 +3935,11 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
         const tSec = now / 1000;
         for (let s = 0; s < stopVisuals.length; s++) {
           const sv = stopVisuals[s];
-          const dzStop = Math.abs(sv.zPos - phys.z);
+          const dzStop = Math.abs(sv.zPos - lineZ);
           stopCrowds[s].visible = dzStop < 190;
           if (!sv.boardedThisLap && activeStopIdForCycle !== sv.stopId && dzStop < PERSON_ANIM_RADIUS) {
             // attente : transfert de poids, tête tournée vers le taxibe ; main levée quand il arrive (< 45 m)
-            const approaching = (sv.zPos - phys.z) * phys.routeDir > -4 && dzStop < 45 && !uTurnActive;
+            const approaching = (sv.zPos - lineZ) * lineDir > -4 && dzStop < 45 && !uTurnActive;
             sv.waitingRigs.forEach((rig, idx) => {
               if (!rig.group.visible) return;
               const toBus = Math.atan2(taxibe.root.position.x - rig.group.position.x, taxibe.root.position.z - rig.group.position.z);
@@ -3636,12 +3950,12 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
           }
 
           // Directional distance ahead along current leg
-          let distAhead = (sv.zPos - phys.z) * phys.routeDir;
+          let distAhead = (sv.zPos - lineZ) * lineDir;
           if (distAhead < -15) {
             distAhead =
-              phys.routeDir === 1
-                ? routeLength - phys.z + (routeLength - sv.zPos)
-                : phys.z + sv.zPos;
+              lineDir === 1
+                ? routeLength - lineZ + (routeLength - sv.zPos)
+                : lineZ + sv.zPos;
           }
           if (distAhead < minAheadDist) {
             minAheadDist = distAhead;
@@ -3663,7 +3977,7 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
 
           const onRightCurbside =
             phys.routeDir === 1 ? phys.laneOffset < -0.4 : phys.laneOffset > 0.4;
-          if (!uTurnActive && Math.abs(phys.z - sv.zPos) < 12.0 && onRightCurbside) {
+          if (!uTurnActive && curStreet === 0 && Math.abs(phys.z - sv.zPos) < 12.0 && onRightCurbside) {
             activeStop = sv;
           }
         }
@@ -3805,7 +4119,9 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
         orbitIdle += dt;
         if (mode !== 'chase') orbitYaw = 0;
         else if (orbitDragX === null && orbitIdle > 1.6) orbitYaw *= Math.exp(-2.5 * dt);
-        const roadFollowYaw = uTurnActive ? totalYaw : activeRoadYaw + phys.headingRel * 0.85;
+        // l'écart de cap pris sur totalYaw : phys.headingRel est la projection sur la ligne, fausse dans une ruelle
+        camYawBias *= Math.exp(-2.5 * dt);
+        const roadFollowYaw = uTurnActive ? totalYaw : activeRoadYaw + wrapAngle(totalYaw - activeRoadYaw) * 0.85 + camYawBias;
         const followYaw = mode === 'chase' ? roadFollowYaw + orbitYaw : roadFollowYaw;
 
         const targetNear = mode === 'cockpit' || onFoot ? 0.05 : 0.35;
@@ -4016,12 +4332,14 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
         );
 
         // Keep SkyDome, Sun & Shadow Frustum centered on player (le chauffeur, au volant ou à pied)
-        const fPos = onFoot ? _focus.set(walker.x, road.getRoadY(walker.z), walker.z) : pPos;
+        const fPos = onFoot ? _focus.set(walker.x, groundY(walker.x, walker.z), walker.z) : pPos;
         skyDome.position.copy(fPos);
         mountainsFar.position.set(fPos.x, fPos.y * 0.6, fPos.z);
         mountainsNear.position.set(fPos.x, fPos.y * 0.6, fPos.z);
         // Frustum d'ombre dynamique : centré un peu devant le joueur, texels alignés (pas de scintillement)
-        shadowCenter.set(fPos.x, fPos.y, fPos.z + (onFoot ? 0 : 16 * phys.routeDir));
+        // ombres centrées un peu devant le taxi-be, dans le sens de sa caisse (perpendiculaire à la ligne dans une ruelle)
+        const shadowAhead = onFoot ? 0 : 16;
+        shadowCenter.set(fPos.x + Math.sin(totalYaw) * shadowAhead, fPos.y, fPos.z + Math.cos(totalYaw) * shadowAhead);
         const texel = (2 * d) / dirLight.shadow.mapSize.width;
         shadowCenter.x = Math.round(shadowCenter.x / texel) * texel;
         shadowCenter.z = Math.round(shadowCenter.z / texel) * texel;
@@ -4034,12 +4352,41 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
         // disque solaire dans la direction réelle de la lumière
         sunMesh.position.copy(fPos).addScaledVector(sunDir, 420);
 
+        // --- ITINÉRAIRE (N) ET MINI-CARTE ---
+        // à pied, on part d'où l'on marche (ruelle si l'on est dans sa zone, sinon la ligne)
+        const navX = onFoot ? walker.x : road.getRoadX(phys.z) + phys.laneOffset;
+        const navZ = onFoot ? walker.z : phys.z;
+        const navYaw = onFoot ? walker.yaw : totalYaw;
+        navTimer -= dt;
+        if (navDoneT > 0) {
+          // arrivé : « Tu es arrivé » reste 3 s, puis l'itinéraire s'efface (sinon il renverrait vers le point dépassé)
+          navDoneT -= dt;
+          if (navDoneT <= 0) {
+            navIndex = -1;
+            nav = null;
+          }
+        } else if (navIndex >= 0 && navTimer <= 0) {
+          navTimer = 0.25;
+          const street = onFoot ? sideDecor.findIndex((d) => inZone(walker, d.zone)) + 1 : curStreet;
+          const here = whereOnNet(net, street, navX, navZ, navYaw);
+          const target = navTargets[navIndex];
+          nav = null;
+          for (const p of target.points) {
+            const r = planRoute(net, here, p);
+            if (r && (!nav || r.total < nav.total)) nav = { ...r, target: target.name, dest: netToWorld(net, p.street, p.s) };
+          }
+          if (nav?.kind === 'arrive' && nav.dist < 15) navDoneT = 3;
+        }
+        const mapCv = minimapPropRef.current?.current;
+        if (draw && mapCv) {
+          drawMinimap(mapCv, minimap, { x: navX, z: navZ, yaw: navYaw }, nav?.path ?? null, nav?.dest ?? null);
+        }
+
         // --- DISPATCH TELEMETRY TO REACT HUD ---
         hudAccumulator += dt;
         if (hudAccumulator >= 0.1) {
           hudAccumulator = 0;
-          const legDistance =
-            phys.routeDir === 1 ? Math.round(phys.z) : Math.round(routeLength - phys.z);
+          const legDistance = lineDir === 1 ? Math.round(lineZ) : Math.round(routeLength - lineZ);
           onTelemetryRef.current({
             speedKmh: Math.round(currentKmh),
             distanceMeters: Math.max(0, legDistance),
@@ -4106,7 +4453,8 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
             nearGarage,
             clock: formatClock(clock),
             fatigue: Math.round(needs.fatigue),
-            homeMeters: Math.round(Math.abs(home.frame.z - focusZ))
+            homeMeters: Math.round(Math.abs(home.frame.z - focusZ)),
+            nav: nav && { target: nav.target, text: navText(nav), meters: Math.round(nav.dist), kind: nav.kind }
           });
         }
       } else {
@@ -4115,6 +4463,27 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
       }
 
       ps2Pass.enabled = ps2FilterRef.current;
+      // le joueur la recoche : on lui redonne sa chance après un repli
+      if (ambientOcclusionRef.current && !aoWanted) {
+        aoOn = true;
+        aoWarmMs = aoSlowMs = 0;
+      }
+      aoWanted = ambientOcclusionRef.current;
+      // filtre PS2 : rendu nu et crénelé voulu ; sinon l'AO (si le joueur la garde et que le GPU suit) et le SMAA
+      aoPass.enabled = aoOn && aoWanted && !ps2Pass.enabled;
+      renderPass.enabled = !aoPass.enabled;
+      smaaPass.enabled = !ps2Pass.enabled;
+      if (draw && aoPass.enabled && !isPausedRef.current) {
+        // repli : sous 40 i/s en moyenne pendant 3 s (après 5 s de jeu, le temps de compiler les shaders),
+        // l'occlusion ambiante est coupée jusqu'à ce que le joueur la recoche
+        frameMsAvg += (frameMs - frameMsAvg) * 0.05;
+        aoWarmMs += frameMs;
+        aoSlowMs = aoWarmMs > 5000 && frameMsAvg > 25 ? aoSlowMs + frameMs : 0;
+        if (aoSlowMs > 3000) {
+          aoOn = false;
+          console.info(`Occlusion ambiante coupée : ${Math.round(1000 / frameMsAvg)} images/s en moyenne`);
+        }
+      }
       if (draw) composer.render();
       while (pressed.length) sendKey(pressed.pop()!, false);
     };
@@ -4164,8 +4533,34 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
           selected: engineMode.telemetry().selected,
           maint: JSON.parse(JSON.stringify(maint)),
           battery: phys.drivetrain.battery,
+          engineHealth: phys.drivetrain.engineHealth,
+          coolant: phys.drivetrain.coolantTemp,
+          // id : rang dans le trafic, pour suivre une voiture d'une image à l'autre
+          traffic: trafficCars.flatMap((c, id) =>
+            c.rig.root.visible
+              ? [{
+                  id, z: c.zPos, lane: c.laneX, dir: c.dir, v: c.currentSpeed, overtake: c.overtake, type: c.rig.type, blink: c.blink,
+                  // boîte orientée réelle (mesure des frôlements) : centre monde, cap, demi-largeur, avant et arrière
+                  x: c.rig.root.position.x, yaw: c.rig.root.rotation.y, hw: c.halfWidth, fe: c.frontExtent, be: c.backExtent
+                }]
+              : []
+          ),
+          // occlusion ambiante active (coupée par le filtre PS2 ou le repli sous 40 i/s)
+          ao: aoPass.enabled,
           money: ariaryEarned,
           roadX: road.getRoadX(onFoot ? walker.z : phys.z),
+          // phase 3 : rue courante (0 = la ligne), ruelles, itinéraire
+          street: curStreet,
+          line: { z: lineZ, dir: lineDir },
+          yaw: taxibe.root.rotation.y,
+          // boîte orientée du taxi-be (mêmes champs que le trafic)
+          busBox: { x: taxibe.root.position.x, z: taxibe.root.position.z, yaw: taxibe.root.rotation.y, hw: taxibe.footprint.halfWidth, fe: taxibe.footprint.halfFront, be: taxibe.footprint.halfBack },
+          // passants debout visibles (trottoir et passages), pour vérifier qu'ils ne traversent pas le taxi-be
+          peds: [...sidewalkAgents, ...pedestrianCrossings]
+            .filter((a) => a.group.visible && !a.hit)
+            .map((a) => ({ x: a.group.position.x, z: a.group.position.z })),
+          streets: sideStreets.map((st) => ({ id: st.id, name: st.name, zJ: st.zJ, side: st.side, x0: st.x0, z0: st.z0, yaw: st.yaw, py: st.py })),
+          nav: nav && { target: nav.target, kind: nav.kind, dist: nav.dist, total: nav.total, street: nav.street, text: navText(nav) },
           day: clock.day,
           hour: clock.hour,
           fatigue: needs.fatigue,
@@ -4247,6 +4642,7 @@ export const TaxibeCanvas3D: React.FC<TaxibeCanvas3DProps> = ({
       taxibe.windshieldRain.dispose();
       envRT.dispose();
       scene.environment = null;
+      clearLitWindows();
       composer.dispose();
       bloomPass.dispose();
       outputPass.dispose();

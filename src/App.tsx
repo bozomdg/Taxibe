@@ -63,18 +63,45 @@ function engineStatusOf(telemetry: TelemetryState): { label: string; classes: st
   }
 }
 
+/** Pictogramme de la consigne : la manœuvre elle-même (tout droit au-delà de 150 m), jamais la direction du point visé. */
+function NavIcon({ kind, meters }: { kind: NonNullable<TelemetryState['nav']>['kind']; meters: number }) {
+  const shape = meters > 150 ? 'ahead' : kind;
+  return (
+    <svg viewBox="0 0 24 24" className="h-7 w-7 shrink-0" aria-hidden="true" fill="#F4A236" stroke="#120c08" strokeWidth="1.2" strokeLinejoin="round">
+      {shape === 'arrive' ? (
+        <>
+          <path d="M5 22V3" fill="none" stroke="#F4A236" strokeWidth="2.4" strokeLinecap="round" />
+          <path d="M6 3.5h13l-3.5 4.5 3.5 4.5H6Z" />
+        </>
+      ) : shape === 'uturn' ? (
+        <>
+          <path d="M17 22V10a5 5 0 0 0-10 0v3" fill="none" stroke="#F4A236" strokeWidth="3.4" strokeLinecap="round" />
+          <path d="M2.5 12h9L7 19Z" />
+        </>
+      ) : (
+        <path
+          d="M12 2 20 14h-5.5v8h-5v-8H4Z"
+          transform={shape === 'left' ? 'rotate(-90 12 12)' : shape === 'right' ? 'rotate(90 12 12)' : undefined}
+        />
+      )}
+    </svg>
+  );
+}
+
 /** Alertes mécaniques prioritaires affichées dans le HUD. */
 function driveWarningsOf(telemetry: TelemetryState): DriveWarning[] {
   const out: DriveWarning[] = [];
-  if (telemetry.engineState === 'stalled') {
+  // une seule procédure de démarrage, la même que celle du receveur ; à pied, on n'est pas au volant
+  const cold = telemetry.coolantTemp < 45;
+  if (telemetry.engineState === 'stalled' && !telemetry.onFoot) {
     out.push({
-      text: 'Moteur calé : maintiens X + C puis I pour relancer',
+      text: `Moteur calé : maintiens X${cold ? ' et C' : ''}, puis I pour relancer`,
       level: 'danger'
     });
   }
-  if (telemetry.engineState === 'off' && telemetry.coolantTemp < 45) {
+  if (telemetry.engineState === 'off' && cold && !telemetry.onFoot) {
     out.push({
-      text: 'Moteur froid : maintiens X + C puis I pour démarrer',
+      text: 'Moteur froid : maintiens X et C, puis I pour démarrer',
       level: 'warn'
     });
   }
@@ -270,6 +297,7 @@ export function App() {
   // Conduite manuelle « My Summer Car » (false) ou conduite assistée (true)
   const [assistMode, setAssistMode] = useState<boolean>(false);
   const [ps2Filter, setPs2Filter] = useState(() => localStorage.getItem('taxibe-ps2') === '1');
+  const [ambientOcclusion, setAmbientOcclusion] = useState(() => localStorage.getItem('taxibe-ao') !== '0');
   const toggleAssist = () => setAssistMode((prev) => !prev);
   /** Gestionnaires d'un bouton à maintenir (souris et tactile). */
   const hold = (key: HoldKey) => {
@@ -370,8 +398,11 @@ export function App() {
     nearGarage: false,
     clock: 'Jour 1, 17:30',
     fatigue: FATIGUE.start,
-    homeMeters: 0
+    homeMeters: 0,
+    nav: null
   });
+  // la boucle de jeu dessine la mini-carte directement dans ce canvas (pas de rendu React par image)
+  const minimapRef = useRef<HTMLCanvasElement | null>(null);
 
   const handleTelemetryUpdate = useCallback((newState: TelemetryState) => {
     setTelemetry(newState);
@@ -484,9 +515,11 @@ export function App() {
         onTelemetryUpdate={handleTelemetryUpdate}
         assistMode={assistMode}
         ps2Filter={ps2Filter}
+        ambientOcclusion={ambientOcclusion}
         shopRequest={shopRequest}
         garageRequest={partsRequest}
         resume={resume}
+        minimapRef={minimapRef}
       />
 
       {/* À pied : point de visée et ce qu'on peut faire ici */}
@@ -682,6 +715,7 @@ export function App() {
         onMouseUp={(e) => (e.target as HTMLElement).closest('button')?.blur()}
       >
         <header className="pointer-events-none fixed inset-x-3 top-3 z-20 grid grid-cols-[auto_1fr_auto] items-start gap-3">
+          <div className="flex flex-col items-start gap-2">
           {/* Plaque de ligne peinte : numéro, prochain arrêt, boucle */}
           <button
             onClick={() => setIsGarageOpen(true)}
@@ -721,6 +755,29 @@ export function App() {
               })}
             </span>
           </button>
+
+          {/* Mini-carte tournée vers l'avant et consigne de l'itinéraire (N) ; masquées capot ouvert */}
+          {!telemetry.engine.view && (
+            <div className="pointer-events-none flex flex-col items-start gap-2 sm:flex-row">
+              <canvas
+                ref={minimapRef}
+                aria-hidden="true"
+                className="h-[112px] w-[112px] shrink-0 rounded-full shadow-lg sm:h-[148px] sm:w-[148px]"
+              />
+              {telemetry.nav ? (
+                <div className="hud flex max-w-[280px] items-center gap-2 px-2.5 py-1.5 text-[#F4EDE1]">
+                  <NavIcon kind={telemetry.nav.kind} meters={telemetry.nav.meters} />
+                  <span className="min-w-0">
+                    <span className="block text-sm font-bold leading-tight">{telemetry.nav.text}</span>
+                    <span className="block text-[11px] leading-tight text-[#C9BCAD]">vers {telemetry.nav.target} · N : changer</span>
+                  </span>
+                </div>
+              ) : (
+                <div className="hud px-2 py-1 text-[11px] text-[#C9BCAD]">N : itinéraire</div>
+              )}
+            </div>
+          )}
+          </div>
 
           {/* Messages du moment, empilés au centre (sous la plaque sur petit écran) */}
           <div className="order-last col-span-full flex min-w-0 flex-col items-center gap-2 md:order-none md:col-span-1">
@@ -882,6 +939,19 @@ export function App() {
                 />
                 Filtre rétro PS2 (image façon GTA San Andreas)
               </label>
+              <label className="flex items-center gap-2 text-xs cursor-pointer">
+                <input
+                  type="checkbox"
+                  data-act="ao"
+                  checked={ambientOcclusion}
+                  onChange={(e) => {
+                    setAmbientOcclusion(e.target.checked);
+                    localStorage.setItem('taxibe-ao', e.target.checked ? '1' : '0');
+                    e.target.blur();
+                  }}
+                />
+                Ombres de contact (plus joli, plus lourd pour la carte graphique)
+              </label>
             </div>
 
             <div hidden={panel !== 'vehicule'} className="space-y-3">
@@ -944,10 +1014,12 @@ export function App() {
             {caption && <p className="hud max-w-[420px] px-3 py-2 text-sm leading-snug text-[#F4EDE1]">{caption}</p>}
             <div className="pointer-events-auto flex flex-wrap items-center gap-2">
               <div className="hud flex gap-0.5 p-1 text-xs font-semibold text-[#F4EDE1]">
-                <button onClick={() => setHornTrigger((h) => h + 1)} className="hud-btn" title="Klaxonner (H)">
-                  <BellElectric className="h-4 w-4" />
-                  Klaxon
-                </button>
+                {!telemetry.onFoot && (
+                  <button onClick={() => setHornTrigger((h) => h + 1)} className="hud-btn" title="Klaxonner (H)">
+                    <BellElectric className="h-4 w-4" />
+                    Klaxon
+                  </button>
+                )}
                 <button onClick={() => soundEngine.playKapokaRoa()} className="hud-btn" title="Kapoka roa : deux coups sur la carrosserie">
                   <HandMetal className="h-4 w-4" />
                   Pak-pak
@@ -1001,6 +1073,9 @@ export function App() {
               </div>
             ))}
             <div className="hud pointer-events-auto px-3 py-2.5 text-[#F4EDE1] tabular-nums">
+              {/* à pied : pas de compteur ni d'embrayage, seulement les voyants et les besoins */}
+              {!telemetry.onFoot && (
+              <>
               <div className="flex items-end justify-between">
                 <div className="flex items-baseline gap-1.5">
                   <span className="text-5xl font-extrabold leading-none">{telemetry.speedKmh}</span>
@@ -1043,9 +1118,11 @@ export function App() {
                   </div>
                 </div>
               )}
+              </>
+              )}
 
               {/* voyants */}
-              <div className="mt-2 flex items-center gap-1 border-t border-white/10 pt-1.5 text-[11px] font-semibold">
+              <div className={`flex items-center gap-1 text-[11px] font-semibold ${telemetry.onFoot ? '' : 'mt-2 border-t border-white/10 pt-1.5'}`}>
                 <span className={`mr-auto ${engineStatus.classes}`}>
                   {engineStatus.label}
                   {telemetry.chokePercent > 0 && <span className="text-[#F4A236]">, starter</span>}

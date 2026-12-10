@@ -150,11 +150,18 @@ export function chooseHomeZ(q: SiteQuery): number {
  * halos de lampadaires déplacés sous le sol. Renvoie le nombre d'éléments retirés.
  */
 export function carvePlot(root: THREE.Object3D, f: HomeFrame): number {
-  root.updateMatrixWorld(true);
-  const inside = (x: number, z: number) => {
+  return carveWhere(root, (x, z) => {
     const p = toPlot(f, x, z);
     return p.a > HOME.yardFrom + 0.6 && p.a < HOME.carveA && Math.abs(p.l) < HOME.carveL;
-  };
+  });
+}
+
+/**
+ * Même retrait pour une zone quelconque (`inside` en x, z monde) : instances écrasées, points sous
+ * le sol, objets plus petits que `maxSize` masqués ; les plus grands (rubans de la route) restent.
+ */
+export function carveWhere(root: THREE.Object3D, inside: (x: number, z: number) => boolean, maxSize = 30): number {
+  root.updateMatrixWorld(true);
   const m = new THREE.Matrix4();
   const w = new THREE.Matrix4();
   const zero = new THREE.Matrix4().makeScale(0, 0, 0);
@@ -195,7 +202,7 @@ export function carvePlot(root: THREE.Object3D, f: HomeFrame): number {
       box.setFromObject(child);
       if (box.isEmpty()) continue;
       box.getSize(size);
-      if (size.x < 30 && size.z < 30) {
+      if (size.x < maxSize && size.z < maxSize) {
         box.getCenter(c);
         if (inside(c.x, c.z)) {
           child.visible = false;

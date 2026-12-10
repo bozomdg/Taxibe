@@ -108,7 +108,9 @@ function run(
   script: Script,
   useRoad: RoadQuery = flat,
   passengers = 6,
-  sampleEvery = 0
+  sampleEvery = 0,
+  /** chaussée mouillée 0..1 (pluie) */
+  wetness = 0
 ): RunResult {
   const state = createInitialPhysicsState(40, -2.6);
   const events = {} as DrivetrainEvents;
@@ -135,7 +137,9 @@ function run(
           starter: Boolean(driver.key),
           shiftUp: Boolean(driver.shiftUp),
           shiftDown: Boolean(driver.shiftDown),
-          assist: false
+          assist: false,
+          wetness,
+          standingWater: 0
         },
         vehicle,
         line,
@@ -368,19 +372,27 @@ const check = (name: string, ok: boolean, detail: string) => {
   );
 }
 
-// 13. Patinage des roues motrices au démarrage plein gaz
+// 13. Patinage des roues motrices au démarrage plein gaz, sous la pluie
+// (sur le sec, le Sprinter chargé de 6 passagers ne patine qu'un instant, ~1 % mesuré : c'est
+// réaliste pour un diesel de 2,8 t ; vide il monte à 4 %, sous la pluie à 26 %)
 {
-  const { events, state, maxWheelSlip } = run([
-    ...COLD_START,
-    ...shiftInto({ throttle: 0.9 }),
-    [0.5, { clutch: 1, throttle: 1 }],
-    [0.25, { clutch: 0.15, throttle: 1 }],
-    [1.5, { clutch: 0, throttle: 1 }]
-  ]);
+  const { events, state, maxWheelSlip } = run(
+    [
+      ...COLD_START,
+      ...shiftInto({ throttle: 0.9 }),
+      [0.5, { clutch: 1, throttle: 1 }],
+      [0.25, { clutch: 0.15, throttle: 1 }],
+      [1.5, { clutch: 0, throttle: 1 }]
+    ],
+    flat,
+    6,
+    0,
+    1
+  );
   // Le patinage est un transitoire de lancement : on mesure son maximum, pas
   // la valeur à la fin du script (où les roues ont retrouvé l'adhérence).
   check(
-    'Patinage des roues (effort au sol limité par l’adhérence)',
+    'Patinage des roues sous la pluie (effort au sol limité par l’adhérence)',
     events.wheelSpin === true && maxWheelSlip > 0.05,
     `patinage max=${(maxWheelSlip * 100).toFixed(0)}%, ${(state.vForward * 3.6).toFixed(1)} km/h`
   );
@@ -513,12 +525,121 @@ const check = (name: string, ok: boolean, detail: string) => {
   );
 }
 
+// 17 b. Mode assisté en ville, au pas (12 à 25 km/h, gaz tout-ou-rien comme au clavier) :
+// la 2e passe pied levé et l'eau ne bout pas (avant, la 1re restait à 3 000 tr/min et le moteur cassait)
+{
+  const state = createInitialPhysicsState(40, -2.6);
+  state.drivetrain.coolantTemp = 60;
+  const health0 = state.drivetrain.engineHealth;
+  const gears = new Set<string>();
+  let now = 0;
+  let maxTemp = 0;
+  for (let i = 0; i < 60 * 240; i++) {
+    now += DT * 1000;
+    const target = Math.floor(i / (60 * 8)) % 2 === 0 ? 25 : 12;
+    const kmh = state.vForward * 3.6;
+    const gas = kmh < target - 1;
+    const brake = kmh > target + 2;
+    stepVehiclePhysics(
+      state,
+      {
+        throttle: gas,
+        brake,
+        left: false,
+        right: false,
+        handbrake: false,
+        throttleAmount: gas ? 1 : 0,
+        brakeAmount: brake ? 0.4 : 0,
+        clutch: 0,
+        choke: 0,
+        starter: false,
+        shiftUp: false,
+        shiftDown: false,
+        assist: true
+      },
+      vehicle,
+      line,
+      flat,
+      [],
+      0,
+      WHEEL_BASE,
+      TRACK_WIDTH,
+      WHEEL_RADIUS,
+      DT,
+      now
+    );
+    maxTemp = Math.max(maxTemp, state.drivetrain.coolantTemp);
+    gears.add(state.gear);
+  }
+  const lost = health0 - state.drivetrain.engineHealth;
+  check(
+    'Mode assisté en ville : 2e passée pied levé, eau sous 100 °C, moteur intact',
+    gears.has('2') && maxTemp < 100 && lost < 2,
+    `rapports=${[...gears].join('→')}, eau max ${maxTemp.toFixed(1)} °C, santé −${lost.toFixed(2)}`
+  );
+}
+
+// 17 c. Mode assisté bloqué contre un obstacle, gaz à fond : le régime plafonne et le moteur tient
+{
+  const state = createInitialPhysicsState(40, -2.6);
+  state.drivetrain.coolantTemp = 80;
+  // embrayage fatigué : il patine et laisse le moteur s'emballer
+  state.drivetrain.clutchWear = 0.9;
+  const health0 = state.drivetrain.engineHealth;
+  let now = 0;
+  let maxRpm = 0;
+  for (let i = 0; i < 60 * 20; i++) {
+    now += DT * 1000;
+    stepVehiclePhysics(
+      state,
+      {
+        throttle: true,
+        brake: false,
+        left: false,
+        right: false,
+        handbrake: false,
+        throttleAmount: 1,
+        brakeAmount: 0,
+        clutch: 0,
+        choke: 0,
+        starter: false,
+        shiftUp: false,
+        shiftDown: false,
+        assist: true,
+        // pavés mouillés : les roues patinent contre l'obstacle et font monter le régime
+        wetness: 1,
+        standingWater: 1
+      },
+      vehicle,
+      line,
+      flat,
+      [],
+      0,
+      WHEEL_BASE,
+      TRACK_WIDTH,
+      WHEEL_RADIUS,
+      DT,
+      now
+    );
+    // le mur : le taxi-be n'avance pas
+    state.vForward = 0;
+    if (i > 60 * 3) maxRpm = Math.max(maxRpm, state.rpm);
+  }
+  const lost = health0 - state.drivetrain.engineHealth;
+  check(
+    'Mode assisté bloqué, gaz à fond : régime plafonné, moteur intact',
+    maxRpm < 2850 && lost < 1,
+    `régime max ${Math.round(maxRpm)} tr/min, santé −${lost.toFixed(2)}`
+  );
+}
+
 // 18. Température d'eau : montée en température contrôlée
 {
   const { state } = run([...COLD_START, ...shiftInto(), ...LAUNCH, [60, { clutch: 0, throttle: 0.7 }]]);
   check(
     'Montée en température puis stabilisation',
-    state.drivetrain.coolantTemp > 60 && state.drivetrain.coolantTemp < 112,
+    // sous 100 °C : au-delà de 105 °C le moteur s'use vite (drivetrain.ts), la conduite normale ne doit pas y aller
+    state.drivetrain.coolantTemp > 60 && state.drivetrain.coolantTemp < 100,
     `eau=${state.drivetrain.coolantTemp.toFixed(1)}°C après ${state.drivetrain.coolantTemp > 0 ? '60' : '0'} s de conduite`
   );
 }

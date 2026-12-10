@@ -19,6 +19,7 @@ import {
   PartBuilder,
   sharedGeo,
   SHOP_SIGNS,
+  staggerLitWindows,
   worldUV
 } from './pbrMaterials';
 
@@ -154,7 +155,7 @@ function groundShade<T extends THREE.Material>(m: T): T {
 }
 
 /** Matériau d'un slot d'archétype posé au sol (copie assombrie en pied pour les parois). */
-function archetypeMaterial(slot: string): THREE.Material {
+export function archetypeMaterial(slot: string): THREE.Material {
   if (!WALL_SLOTS.has(slot)) return slotMaterial(slot);
   let m = wallMats.get(slot);
   if (!m) wallMats.set(slot, (m = groundShade(slotMaterial(slot).clone())));
@@ -905,6 +906,7 @@ export function instantiateArchetypes(
         });
         im.instanceMatrix.needsUpdate = true;
         if (im.instanceColor) im.instanceColor.needsUpdate = true;
+        if (slot === 'glassLit') staggerLitWindows(im, list.map((p) => p.x * 0.37 + p.z * 1.13));
         im.castShadow = (opts.shadows ?? true) && SHADOW_SLOTS.has(slot);
         im.receiveShadow = true;
         parent.add(im);

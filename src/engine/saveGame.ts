@@ -19,11 +19,14 @@ export interface SaveData {
   needs: Needs;
   inventory: Inventory;
   maint: Maintenance;
-  /** taxi-be garé : position sur la ligne et état mécanique */
+  /** taxi-be garé : position projetée sur la ligne (z monde, écart à l'axe) et état mécanique */
   bus: {
     z: number;
     laneOffset: number;
     routeDir: 1 | -1;
+    /** rue où il est garé (0 ou absent : la ligne) et cap monde de la caisse ; absents des sauvegardes d'avant la phase 3 */
+    street?: number;
+    yaw?: number;
     fuel: number;
     battery: number;
     engineHealth: number;
@@ -116,10 +119,14 @@ export function validSave(raw: unknown): SaveData | null {
 
   const b = raw.bus;
   if (!isObj(b) || (b.routeDir !== 1 && b.routeDir !== -1)) return null;
+  // dans une ruelle, l'écart à l'axe de la ligne dépasse la chaussée (jusqu'à ~80 m)
+  const street = b.street === undefined ? undefined : num(b.street, 0, 16);
   const bus = {
     z: num(b.z, 0, 1e6),
-    laneOffset: num(b.laneOffset, -20, 20),
+    laneOffset: num(b.laneOffset, -400, 400),
     routeDir: b.routeDir,
+    street: street !== undefined && street !== null && !Number.isInteger(street) ? null : street,
+    yaw: b.yaw === undefined ? undefined : num(b.yaw, -10, 10),
     fuel: num(b.fuel, 0, 100),
     battery: num(b.battery, 0, 100),
     engineHealth: num(b.engineHealth, 0, 100),

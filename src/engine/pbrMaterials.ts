@@ -51,7 +51,8 @@ function toTexture(cv: HTMLCanvasElement, srgb: boolean): THREE.CanvasTexture {
   const t = new THREE.CanvasTexture(cv);
   t.wrapS = t.wrapT = THREE.RepeatWrapping;
   t.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
-  t.anisotropy = 4;
+  // sols vus en rasant (à pied, au volant) : à 4, ils devenaient flous puis granuleux à quelques mètres
+  t.anisotropy = 8;
   t.needsUpdate = true;
   return t;
 }
@@ -430,8 +431,9 @@ export function graniteSet(): PbrTextureSet {
 // ---------------------------------------------------------------------------
 // 5c. CHAUSSÉE : ASPHALTE USÉ ou PAVÉS (Haute-Ville) — largeur entière de la route
 // ---------------------------------------------------------------------------
-export function roadSet(baseHex: string, cobble: boolean): PbrTextureSet {
-  return makeSet(`road:${baseHex}:${cobble}`, 1024, 512, (c, h, r, rand, W, H) => {
+/** `edges` : poussière rouge et lignes de rive sur les bords (sans : motif raccordable dans tous les sens, ruelles). */
+export function roadSet(baseHex: string, cobble: boolean, edges = true): PbrTextureSet {
+  return makeSet(`road:${baseHex}:${cobble}${edges ? '' : ':nu'}`, 1024, 512, (c, h, r, rand, W, H) => {
     c.fillStyle = cobble ? '#57524c' : baseHex;
     c.fillRect(0, 0, W, H);
     h.fillStyle = gray(130);
@@ -543,7 +545,7 @@ export function roadSet(baseHex: string, cobble: boolean): PbrTextureSet {
       }
     }
     // poussière de latérite rouge sur les bas-côtés
-    for (const [x0, x1, flip] of [[0, 0.13, false], [0.87, 1, true]] as [number, number, boolean][]) {
+    for (const [x0, x1, flip] of (edges ? [[0, 0.13, false], [0.87, 1, true]] : []) as [number, number, boolean][]) {
       const g = c.createLinearGradient(W * x0, 0, W * x1, 0);
       g.addColorStop(flip ? 1 : 0, 'rgba(168,64,34,0.75)');
       g.addColorStop(flip ? 0 : 1, 'rgba(168,64,34,0)');
@@ -557,7 +559,7 @@ export function roadSet(baseHex: string, cobble: boolean): PbrTextureSet {
     }
     blotches(c, rand, W, H, 22, 20, 70, () => `rgba(160,62,32,${0.08 + rand() * 0.12})`);
     // lignes de rive blanches effacées
-    for (const ex of [0.045, 0.947]) {
+    for (const ex of edges ? [0.045, 0.947] : []) {
       for (let y = 0; y < H; y += 3) {
         c.fillStyle = `rgba(240,236,225,${0.25 + rand() * 0.35})`;
         c.fillRect(W * ex + (rand() - 0.5) * 2, y, 7, 3);
@@ -659,8 +661,8 @@ export const matWood = () => cached('wood', () => pbr(woodSet(), { bump: 1.2 }))
 export const matStone = () => cached('stone', () => pbr(stoneSet(), { bump: 2 }));
 export const matGranite = () => cached('granite', () => pbr(graniteSet(), { bump: 1.6 }));
 export const matShutter = () => cached('shutter', () => pbr(shutterMetalSet(), { bump: 1.2, metalness: 0.55 }));
-export const matRoad = (hex: string, cobble: boolean) =>
-  cached(`road:${hex}:${cobble}`, () => pbr(roadSet(hex, cobble), { bump: cobble ? 2.2 : 1.2 }));
+export const matRoad = (hex: string, cobble: boolean, edges = true) =>
+  cached(`road:${hex}:${cobble}${edges ? '' : ':nu'}`, () => pbr(roadSet(hex, cobble, edges), { bump: cobble ? 2.2 : 1.2 }));
 
 /** Peinture carrosserie avec vernis et légère patine (MeshPhysical clearcoat). */
 export const matCarPaint = (hex: number) =>
@@ -672,10 +674,12 @@ export const matCarPaint = (hex: number) =>
       bumpMap: set.bumpMap,
       bumpScale: 0.25,
       roughnessMap: set.roughnessMap,
-      roughness: 0.9,
-      metalness: 0.18,
+      // × la carte (0,31) ≈ 0,5 sous le vernis, peinture diélectrique : à 0,28 et métal 0,18, l'arrière plat d'une
+      // camionnette blanche renvoyait à nos phares ~6 fois leur lumière, un bloc blanc la nuit
+      roughness: 1.6,
+      metalness: 0,
       clearcoat: 0.55,
-      clearcoatRoughness: 0.28,
+      clearcoatRoughness: 0.45,
       envMapIntensity: 1.25
     });
   });
@@ -708,9 +712,60 @@ export const matGlass = (lit: boolean) =>
       emissive: lit ? 0xffa64a : 0x000000,
       emissiveIntensity: 0
     });
-    if (lit) litMaterials.push({ mat: m, intensity: 1.05 });
+    if (lit) {
+      litMaterials.push({ mat: m, intensity: 1.05 });
+      // couleur d'instance (staggerLitWindows) = lumière de la pièce : elle module l'émissif seul ; sur le diffus,
+      // une fenêtre éteinte ferait un trou noir en plein jour. Sans couleur d'instance, rien ne change.
+      m.onBeforeCompile = (s) => {
+        s.fragmentShader = s.fragmentShader
+          .replace('#include <color_fragment>', '')
+          .replace('#include <emissivemap_fragment>', '#include <emissivemap_fragment>\n#ifdef USE_COLOR\n\ttotalEmissiveRadiance *= vColor.rgb;\n#endif');
+      };
+    }
     return m;
   });
+
+/** Vitres éclairées instanciées (une instance par bâtiment) : seuil d'allumage et teinte par bâtiment. */
+const litWindowSets: { mesh: THREE.InstancedMesh; on: number[]; tint: THREE.Color[] }[] = [];
+const WINDOW_DARK = new THREE.Color(0, 0, 0);
+let windowsK = 0;
+
+function paintWindows(set: (typeof litWindowSets)[number]) {
+  set.on.forEach((on, i) => set.mesh.setColorAt(i, windowsK >= on ? set.tint[i] : WINDOW_DARK));
+  if (set.mesh.instanceColor) set.mesh.instanceColor.needsUpdate = true;
+}
+
+/**
+ * Fenêtres éclairées d'un InstancedMesh de vitres (`matGlass(true)`) : chaque bâtiment s'allume à son tour pendant
+ * la rampe du crépuscule (environ 1 sur 6 reste éteint) dans une teinte entre #FFC46B et #FFE3A8. Toutes allumées
+ * ensemble et du même jaune, elles faisaient un damier vu d'en haut. `seeds` : un nombre propre à chaque instance.
+ */
+export function staggerLitWindows(mesh: THREE.InstancedMesh, seeds: number[]): void {
+  const base = new THREE.Color(0xffa64a);
+  const warm = new THREE.Color(0xffc46b);
+  const pale = new THREE.Color(0xffe3a8);
+  const hash = (n: number) => {
+    const x = Math.sin(n * 127.1 + 311.7) * 43758.5453;
+    return x - Math.floor(x);
+  };
+  const set = {
+    mesh,
+    // seuil sur lightsOn (0 à 17 h, 1 à 17 h 30) ; au-delà de 1, la pièce reste noire toute la nuit
+    on: seeds.map((s) => 0.05 + hash(s) * 1.15),
+    // facteur appliqué à l'émissif orangé du verre (#FFA64A) pour obtenir la teinte voulue
+    tint: seeds.map((s) => {
+      const c = warm.clone().lerp(pale, hash(s * 7.7 + 1.3));
+      return c.setRGB(c.r / base.r, c.g / base.g, c.b / base.b);
+    })
+  };
+  litWindowSets.push(set);
+  paintWindows(set);
+}
+
+/** Oublie les fenêtres de la partie précédente (à la fermeture de la scène). */
+export function clearLitWindows(): void {
+  litWindowSets.length = 0;
+}
 
 /** Vitrage automobile semi-transparent (laisse voir l'habitacle). */
 export const matCarGlass = () =>
@@ -761,6 +816,8 @@ export function applyTimeOfDay(lightsOn: number) {
     mat.opacity = opacity * k;
     mat.visible = k > 0.02;
   }
+  windowsK = k;
+  litWindowSets.forEach(paintWindows);
 }
 
 // ---------------------------------------------------------------------------

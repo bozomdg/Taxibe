@@ -3,9 +3,10 @@ import type { TaxibeLine } from '../data/madagascarData';
 import { quartierAt, type RouteFrame, TANA_LANDMARKS } from './tanaGeo';
 import {
   createRovaPalace,
-  createMahamasinaStadium
+  createMahamasinaStadium,
+  JACARANDA_SHADES
 } from './malagasyWorld';
-import { makeTerrainSampler, puffCrown } from './roadOverhaul';
+import { CITY_GROUND_Y, makeTerrainSampler, puffCrown } from './roadOverhaul';
 import {
   apartmentArchetype,
   type Archetype,
@@ -47,7 +48,6 @@ interface LandmarkPlacement {
   cross: number;
 }
 
-const VIOLET_SHADES = [0x7c3aed, 0x8b5cf6, 0x9333ea, 0xa78bfa];
 const PARASOL_COLORS = [0xe05a2b, 0xf4a236, 0x2e8b57, 0x2563eb, 0xec4899];
 
 function buildLandmarkPlacer(frame: RouteFrame) {
@@ -464,12 +464,13 @@ function buildJacarandaTemplates(): {
   const trunk = new THREE.CylinderGeometry(0.22, 0.42, 4.2, 7);
   trunk.translate(0, 2.1, 0);
 
+  // touffe centrale réduite et lobes écartés : une seule grosse boule se lisait comme un champignon
   const puffs: [number, number, number, number][] = [
-    [0, 5.4, 0, 2.6],
-    [1.4, 4.8, 0.9, 2.0],
-    [-1.35, 5.0, -0.8, 2.05],
-    [0.45, 6.1, -0.85, 1.8],
-    [-0.6, 5.7, 1.05, 1.7]
+    [0, 5.6, 0, 1.9],
+    [1.7, 4.9, 0.9, 1.7],
+    [-1.6, 5.1, -0.9, 1.75],
+    [0.5, 6.4, -1.2, 1.5],
+    [-0.7, 6.0, 1.4, 1.45]
   ];
   // ombre par facette multipliée par la couleur d'instance
   return { trunk, crown: puffCrown(puffs, [1.2, 0.75, 1.2], 3.6, 7.0) };
@@ -719,6 +720,9 @@ function buildTanaUrbanFabric(
   return culled;
 }
 
+// la plaine de base est définie avec le relief (roadOverhaul), qui ne descend plus sous elle en ville
+export { CITY_GROUND_Y };
+
 /**
  * Construit toute la couche urbaine géoréférencée d'Antananarivo
  * et l'ajoute à la scène.
@@ -743,7 +747,7 @@ export function buildTanaCity(
     new THREE.MeshStandardMaterial({ color: new THREE.Color(line.groundHex).lerp(new THREE.Color(0x5f6a3a), 0.5), roughness: 0.96 })
   );
   ground.rotation.x = -Math.PI / 2;
-  ground.position.set(0, -1.35, frame.totalLength * 0.5);
+  ground.position.set(0, CITY_GROUND_Y, frame.totalLength * 0.5);
   group.add(ground);
 
   // ---------- 2. Tissu urbain tananarivien dense (briques rouges, murs en pierre, 67 Ha) ----------
@@ -779,8 +783,9 @@ export function buildTanaCity(
       const sx = 65 + ((i * 131) % 90);
       const sy = 18 + ((i * 197) % 34);
       const sz = 65 + ((i * 83) % 90);
-      // Collines rapprochées pour encadrer la vallée d'Antananarivo
-      const x = road.getRoadX(z) + side * (135 + ((i * 53) % 240));
+      // Collines rapprochées pour encadrer la vallée d'Antananarivo. Le pied reste à 89 m au moins de la route :
+      // centrées à 135 m pour un rayon jusqu'à 154 m, les grandes dressaient un dôme nu juste derrière les maisons.
+      const x = road.getRoadX(z) + side * (sx * 0.8 + 120 + ((i * 53) % 200));
       const y = road.getRoadY(z) - 3 - sy * 0.16 + sy * 0.5;
       dummy.position.set(x, y, z);
       dummy.scale.set(sx, sy, sz);
@@ -861,7 +866,7 @@ export function buildTanaCity(
       const i = Math.floor(z / 17);
       // rien devant le pavillon
       if (nearStop(z) || (i % 2 && Math.abs(z - (frame.totalLength - 150)) < 22)) continue;
-      pushTree(road.getRoadX(z) + (i % 2 ? 11.8 : -11.8), road.getRoadY(z), z, 0.9 + (i % 3) * 0.18, [0x4f7a3a, 0xb59a34, 0x8b5cf6, 0x3f6b34][i % 4]);
+      pushTree(road.getRoadX(z) + (i % 2 ? 11.8 : -11.8), road.getRoadY(z), z, 0.9 + (i % 3) * 0.18, [0x4f7a3a, 0xb59a34, JACARANDA_SHADES[0], 0x3f6b34][i % 4]);
     }
   } else if (line.id === 'ligne-194') {
     for (let z = S.campusFrom; z < frame.totalLength - 60; z += 48) {
@@ -977,7 +982,8 @@ export function buildTanaCity(
       dummy.updateMatrix();
       trunkMesh.setMatrixAt(i, dummy.matrix);
       crownMesh.setMatrixAt(i, dummy.matrix);
-      crownMesh.setColorAt(i, color.setHex(spot.color ?? VIOLET_SHADES[i % VIOLET_SHADES.length]));
+      // ±7° de teinte et ±0,04 de clarté par arbre, pour que deux voisins ne soient pas identiques
+      crownMesh.setColorAt(i, color.setHex(spot.color ?? JACARANDA_SHADES[i % JACARANDA_SHADES.length]).offsetHSL(Math.sin(i * 7.31) * 0.02, 0, Math.sin(i * 3.17) * 0.04));
     });
     trunkMesh.instanceMatrix.needsUpdate = true;
     crownMesh.instanceMatrix.needsUpdate = true;
@@ -985,6 +991,27 @@ export function buildTanaCity(
     trunkMesh.castShadow = true;
     crownMesh.castShadow = true;
     group.add(trunkMesh, crownMesh);
+
+    // tapis de pétales tombés, sur le trottoir (7,2 à 9,9 m de l'axe, 0,26 m au-dessus de la chaussée) : une ellipse
+    // le long de la rue sous les arbres en fleur du trottoir ; ailleurs le sol n'est pas connu ici
+    const petalSpots = treeSpots.filter((s) => (s.color === undefined || s.color === JACARANDA_SHADES[0]) && Math.abs(s.x - road.getRoadX(s.z)) < 9.9);
+    if (petalSpots.length > 0) {
+      const petals = new THREE.InstancedMesh(
+        new THREE.CircleGeometry(1, 14).rotateX(-Math.PI / 2),
+        new THREE.MeshStandardMaterial({ color: 0xa597da, roughness: 0.9, transparent: true, opacity: 0.5, depthWrite: false }),
+        petalSpots.length
+      );
+      petalSpots.forEach((spot, i) => {
+        const side = Math.sign(spot.x - road.getRoadX(spot.z));
+        dummy.position.set(road.getRoadX(spot.z) + side * 8.55, road.getRoadY(spot.z) + 0.285, spot.z);
+        dummy.rotation.set(0, Math.atan2(road.getRoadSlopeX(spot.z), 1), 0);
+        dummy.scale.set(1.25, 1, 2.6);
+        dummy.updateMatrix();
+        petals.setMatrixAt(i, dummy.matrix);
+      });
+      petals.receiveShadow = true;
+      group.add(petals);
+    }
   }
 
   // ---------- 7. Rova Manjakamiadana sur la crête d'Analamanga (visible sur toutes les lignes) ----------

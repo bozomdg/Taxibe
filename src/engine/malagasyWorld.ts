@@ -12,6 +12,7 @@ import { ArticulatedPersonRig, createArticulatedPerson, type PersonRole } from '
 import { hasOpenGutter, quartierAt, type Quartier, type TanaSectors } from './tanaGeo';
 import {
   type Archetype,
+  archetypeMaterial,
   AWNING_TINTS,
   BRICK_TINTS,
   commercialArchetype,
@@ -40,7 +41,7 @@ import {
   sharedGeo,
   worldUV
 } from './pbrMaterials';
-import { makeTerrainSampler, roughenCrown } from './roadOverhaul';
+import { CITY_GROUND_Y, makeTerrainSampler, roughenCrown } from './roadOverhaul';
 
 /** Indices fournis par la trame de route réelle d'Antananarivo (tanaGeo) */
 export interface TanaWorldHints {
@@ -196,17 +197,19 @@ const matPumpSign = () =>
     c.fillText('GASOIL', 128, 50);
   }, { roughness: 0.7 });
 
-/** Garage de pièces à côté d'une station : tôle, pneus empilés, bidons, établi avec un moteur ; tout en couleurs de sommets. */
-const garageGeo = () =>
-  sharedGeo('garage', () => {
+/** Garage de pièces à côté d'une station : murs et toit en tôle ondulée ('wall', 'roof'), pneus empilés, bidons,
+ *  établi avec un moteur ('g', en couleurs de sommets). */
+let garageParts: Map<string, THREE.BufferGeometry> | null = null;
+const garageSlots = (): Map<string, THREE.BufferGeometry> =>
+  (garageParts ??= (() => {
     const pb = new PartBuilder();
     const add = (g: THREE.BufferGeometry, pos: [number, number, number], color: number, rot: [number, number, number] = [0, 0, 0]) =>
       pb.add('g', g, pos, rot, [1, 1, 1], { color });
     // l'atelier est peu profond : le chauffeur à pied se tient à ~1 m devant les poteaux, pas dessous
     add(new THREE.BoxGeometry(2.0, 0.1, 3.4), [0.55, 0.05, 0], 0x8d8a84);
-    add(new THREE.BoxGeometry(0.12, 2.4, 3.4), [1.5, 1.25, 0], 0x9aa3a8);
-    for (const sz of [-1, 1]) add(new THREE.BoxGeometry(1.75, 2.4, 0.1), [0.62, 1.25, sz * 1.65], 0x8f989d);
-    add(new THREE.BoxGeometry(2.2, 0.06, 3.9), [0.6, 2.55, 0], 0x7a3f2b, [0, 0, 0.1]);
+    pb.add('wall', new THREE.BoxGeometry(0.12, 2.4, 3.4), [1.5, 1.25, 0], [0, 0, 0], [1, 1, 1], { uvTile: 1.2 });
+    for (const sz of [-1, 1]) pb.add('wall', new THREE.BoxGeometry(1.75, 2.4, 0.1), [0.62, 1.25, sz * 1.65], [0, 0, 0], [1, 1, 1], { uvTile: 1.2 });
+    pb.add('roof', new THREE.BoxGeometry(2.2, 0.06, 3.9), [0.6, 2.55, 0], [0, 0, 0.1], [1, 1, 1], { uvTile: 1.2 });
     for (const sz of [-1, 1]) add(new THREE.CylinderGeometry(0.05, 0.05, 2.5, 6), [-0.25, 1.25, sz * 1.7], 0x3a3a3a);
     // pneus empilés, bidons, établi et un moteur d'occasion dessus
     for (const [pz, n] of [[0.9, 4], [1.3, 3], [-1.15, 3]] as const) {
@@ -217,8 +220,8 @@ const garageGeo = () =>
     add(new THREE.BoxGeometry(0.7, 0.9, 1.5), [1.0, 0.55, 0.2], 0x7b5a3c);
     add(new THREE.BoxGeometry(0.5, 0.36, 0.8), [1.0, 1.2, 0.2], 0x74787a);
     add(new THREE.BoxGeometry(0.46, 0.08, 0.7), [1.0, 1.42, 0.2], 0xc2c6c9);
-    return pb.build().get('g')!;
-  });
+    return pb.build();
+  })());
 
 /** Panneau « GARAGE · PIÈCES » au-dessus de l'atelier. */
 const matGarageSign = () =>
@@ -487,18 +490,17 @@ function buildContinuousRoadAndTerrain(
   roadMesh.receiveShadow = true;
   worldGroup.add(roadMesh);
 
-  // Dashed center line
-  const dashCount = Math.floor(numSteps / 2);
+  // Ligne médiane à la française : tirets blanc cassé délavés de 3 m tous les 10 m, mats (pas d'émissif)
+  const dashCount = Math.floor((zEnd - zStart) / 10);
   const dashMesh = new THREE.InstancedMesh(
-    new THREE.PlaneGeometry(0.16, stepZ * 0.62),
-    // peinture délavée, mate (pas d'émissif)
-    matPlain(0xd9c08a, 0.92, 0, { transparent: true, opacity: 0.62, polygonOffset: true, polygonOffsetFactor: -2 }),
+    new THREE.PlaneGeometry(0.14, 3),
+    matPlain(0xe8e2d0, 0.92, 0, { transparent: true, opacity: 0.7, polygonOffset: true, polygonOffsetFactor: -2 }),
     dashCount
   );
   dashMesh.receiveShadow = true;
   const dummy = new THREE.Object3D();
   for (let i = 0; i < dashCount; i++) {
-    const z = zStart + i * 2 * stepZ + stepZ * 0.5;
+    const z = zStart + i * 10 + 1.5;
     const rx = road.getRoadX(z);
     const ry = road.getRoadY(z) + 0.065;
     const yaw = Math.atan2(road.getRoadSlopeX(z), 1);
@@ -815,6 +817,8 @@ function buildContinuousRoadAndTerrain(
           h =
             (hillNoise * 0.72 + ridgeLift) * distFactor +
             (line.id === 'ligne-194' ? 5.2 * distFactor : 0);
+          // en ville, jamais sous la plaine de base (même règle que makeTerrainSampler)
+          if (tana) h = Math.max(h, CITY_GROUND_Y + 0.3 - ry);
         }
       }
 
@@ -850,6 +854,8 @@ function buildContinuousRoadAndTerrain(
   terrainGeo.setIndex(tIdx);
   terrainGeo.computeVertexNormals();
   const terrainMesh = new THREE.Mesh(terrainGeo, terrainMat);
+  // retrouvé par nom pour aplanir le relief sous une ruelle (sideStreet.ts)
+  terrainMesh.name = 'terrain';
   terrainMesh.receiveShadow = true;
   worldGroup.add(terrainMesh);
 }
@@ -1007,14 +1013,16 @@ export function createRovaPalace(): THREE.Group {
   return rova;
 }
 
+/** Fleurs de jacaranda : lavande bleutée peu saturée (le violet vif #8B5CF6 est celui des graphiques). */
+export const JACARANDA_SHADES = [0x9a8bd3, 0x8e84cc, 0xa597da, 0x9388c9];
+
 /**
  * Branching Jacaranda Tree with sculpted trunk limbs & lush purple blossom crown.
  */
 export function createJacarandaTree(seed: number): THREE.Group {
   const tree = new THREE.Group();
   const trunkMat = matPlain(0x4a3525, 0.92);
-  const violetShades = [0x7c3aed, 0x8b5cf6, 0x9333ea, 0xa78bfa];
-  const blossomMat = matPlain(violetShades[seed % violetShades.length], 0.95);
+  const blossomMat = matPlain(JACARANDA_SHADES[seed % JACARANDA_SHADES.length], 0.95);
 
   const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.2, 0.42, 3.8, 8), trunkMat);
   trunk.position.y = 1.9;
@@ -1049,7 +1057,7 @@ export function createJacarandaTree(seed: number): THREE.Group {
 
   const carpet = new THREE.Mesh(
     new THREE.CircleGeometry(2.8, 12),
-    matPlain(0xa78bfa, 0.9, 0, { transparent: true, opacity: 0.45, depthWrite: false })
+    matPlain(0xa597da, 0.9, 0, { transparent: true, opacity: 0.45, depthWrite: false })
   );
   carpet.rotation.x = -Math.PI / 2;
   carpet.position.y = 0.08;
@@ -1602,7 +1610,17 @@ export function buildMalagasyWorld(
     placeAll(sign, pumps);
   }
   if (garages.length > 0) {
-    placeAll(new THREE.InstancedMesh(garageGeo(), matVertexColor(0.6), garages.length), garages);
+    const parts = garageSlots();
+    placeAll(new THREE.InstancedMesh(parts.get('g')!, matVertexColor(0.6), garages.length), garages);
+    // tôle ondulée des façades (assombrie au pied) : murs peints passés, toit rouillé
+    const walls = new THREE.InstancedMesh(parts.get('wall')!, archetypeMaterial('tole'), garages.length);
+    const roofs = new THREE.InstancedMesh(parts.get('roof')!, archetypeMaterial('tole'), garages.length);
+    garages.forEach((_, i) => {
+      walls.setColorAt(i, new THREE.Color([0x8fa8b8, 0x9cb59a, 0xc9b48a][i % 3]));
+      roofs.setColorAt(i, new THREE.Color(0xb0643c));
+    });
+    placeAll(walls, garages);
+    placeAll(roofs, garages);
     placeAll(
       new THREE.InstancedMesh(
         sharedGeo('garageSignBoard', () => new THREE.BoxGeometry(0.08, 0.5, 2.4).translate(-0.62, 2.95, 0)),

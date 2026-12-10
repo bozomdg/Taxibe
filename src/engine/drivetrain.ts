@@ -645,7 +645,10 @@ export function stepDrivetrain(
       fx.heatMult
     : 0;
   const airflow = THREE.MathUtils.clamp(Math.abs(wheelOmega * spec.wheelRadius) / 13, 0, 1);
-  const cooling = (0.016 + 0.011 * airflow) * Math.max(0, state.coolantTemp - AMBIENT_TEMP_C) * fx.coolMult;
+  // ventilateur du radiateur (entraîné par la courroie) : il prend le relais vers 90 °C, sinon l'eau passait
+  // 105 °C en ville au pas et le moteur cassait ; un radiateur ou une courroie usés (fx.coolMult) chauffent toujours
+  const fan = 0.022 * THREE.MathUtils.smoothstep(state.coolantTemp, 88, 98);
+  const cooling = (0.016 + 0.011 * airflow + fan) * Math.max(0, state.coolantTemp - AMBIENT_TEMP_C) * fx.coolMult;
   if (engineOn) {
     // alternateur : recharge selon le régime ; moteur tournant l'allumage et les phares tirent sur la batterie
     const charge = fx.chargePerSec * THREE.MathUtils.clamp(state.rpm / 1500, 0, 1);

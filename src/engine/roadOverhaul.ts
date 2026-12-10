@@ -274,13 +274,15 @@ export function buildRoadOverhaul(
     const gutterMat = matPlain(0x2c2723, 0.55, 0, { polygonOffset: true, polygonOffsetFactor: -1 }); // béton humide
     const edgeMat = matPlain(0x6e5e4e, 0.95, 0, { side: THREE.DoubleSide });
     // Accotements selon le quartier (ligne 119) : terre rouge aux 67 Ha, herbe sèche à Ankatso
+    // 512 px pour 3,5 m, grains fins à demi-contraste : en 256 px, vus à pied, les grains faisaient des carrés de 1 à 5 cm
     const ground = (key: string, base: string, specks: string[]) =>
-        canvasMaterial(key, 256, 256, (c, rand) => {
+        canvasMaterial(key, 512, 512, (c, rand) => {
             c.fillStyle = base;
-            c.fillRect(0, 0, 256, 256);
-            for (let i = 0; i < 4200; i++) {
+            c.fillRect(0, 0, 512, 512);
+            c.globalAlpha = 0.5;
+            for (let i = 0; i < 16800; i++) {
                 c.fillStyle = specks[i % specks.length];
-                c.fillRect(rand() * 256, rand() * 256, 1 + rand() * 4, 1 + rand() * 3);
+                c.fillRect(rand() * 512, rand() * 512, 1 + rand() * 3, 1 + rand() * 2);
             }
         }, { roughness: 0.98, side: THREE.DoubleSide });
     const dirtMat = ground('verge:dirt', '#96684a', ['#7d5138', '#b0825f', '#5e4130', '#a89a88']);
@@ -348,20 +350,7 @@ export function buildRoadOverhaul(
     ribbon(-120, L + 320, 9.9, 9.9, 0.26, edgeMat, 1, -0.45);
     ribbon(-120, L + 320, -9.9, -9.9, -0.45, edgeMat, 1, 0.26);
 
-    // 2. Double ligne jaune continue dans les zones sinueuses
-    const yellow = matPlain(0xc9a03a, 0.9, 0, { transparent: true, opacity: 0.7, polygonOffset: true, polygonOffsetFactor: -2 });
-    let runStart = -1;
-    for (let z = 20; z <= L + 6; z += 6) {
-        const on = z <= L && !is67Ha(z) && quartierAt(sectors, z) !== 'ankatso' && Math.abs(road.getRoadCurvature(z)) > 0.0018 && !nearStop(z, 30);
-        if (on && runStart < 0) runStart = z;
-        if (!on && runStart >= 0) {
-            if (z - runStart >= 30) {
-                ribbon(runStart, z, 0.3, 0.16, 0.08, yellow);
-                ribbon(runStart, z, -0.16, -0.3, 0.08, yellow);
-            }
-            runStart = -1;
-        }
-    }
+    // 2. (la double ligne jaune des virages est retirée : code nord-américain, à Tana le marquage est blanc ou absent)
 
     // 3. Rustines de bitume, fissures et plaques d'égout
     const nPatch = Math.floor(L / 14);
@@ -580,7 +569,8 @@ export function buildRoadOverhaul(
     body.castShadow = true;
     awning.castShadow = true;
     // couleurs passées par le soleil (pas de saturation néon)
-    const pal = [0xd9a07a, 0xe8c27c, 0x8fb0c9, 0x9fc29a, 0xd98c7a, 0xeadca0];
+    // (bleu un peu plus franc : le bleu passé #8FB0C9 se lisait comme un cube gris au couchant)
+    const pal = [0xd9a07a, 0xe8c27c, 0x6f9cc4, 0x9fc29a, 0xd98c7a, 0xeadca0];
     // le caniveau ouvert recule les kiosques ; une dalle l'enjambe
     const kioskOff = (z: number) => (openGutter(z) ? 11.6 : 11.2);
     const slabs = new THREE.InstancedMesh(new THREE.BoxGeometry(0.9, 0.07, 1.3), matPlain(0x77716a, 0.95), kiosks.length);
@@ -783,6 +773,9 @@ export function buildRoadOverhaul(
     };
 }
 
+/** Hauteur monde de la plaine de base des lignes de Tana (tanaCity) : là où le relief descend plus bas, c'est elle qu'on voit. */
+export const CITY_GROUND_Y = -1.35;
+
 /** Point exact sur le maillage du terrain (même formule de relief que malagasyWorld). */
 export function makeTerrainSampler(line: TaxibeLine, road: RoadQuery, sectors?: TanaSectors) {
     const tana = !!sectors;
@@ -804,7 +797,9 @@ export function makeTerrainSampler(line: TaxibeLine, road: RoadQuery, sectors?: 
         if (a <= 14 && hasOpenGutter(sectors, z)) return -0.12;
         if (line.hasRicePaddies && off < -12 && z > paddyStart && z < paddyEnd) return -1.8 - Math.min(3.8, (a - 14) * 0.055);
         const df = Math.min(1, (a - 10) / 55);
-        return (n * 0.72 + (a > 45 ? (a - 45) * 0.24 : 0)) * df + (line.id === 'ligne-194' ? 5.2 * df : 0);
+        const h = (n * 0.72 + (a > 45 ? (a - 45) * 0.24 : 0)) * df + (line.id === 'ligne-194' ? 5.2 * df : 0);
+        // en ville, jamais sous la plaine de base : elle recouvrait le bas des maisons posées dans les creux
+        return tana ? Math.max(h, CITY_GROUND_Y + 0.3 - road.getRoadY(z)) : h;
     };
     const terrainPoint = (zRaw: number, off: number) => {
         const zg = -120 + Math.round((zRaw + 120) / 6) * 6;

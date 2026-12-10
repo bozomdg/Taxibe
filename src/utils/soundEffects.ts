@@ -55,13 +55,13 @@ class TaxibeSoundEngine {
     triggerTap(0.12, 330);
   }
 
-  // Dual-tone Malagasy Taxibe horn
-  public playKlaxon() {
+  /** Klaxon deux tons ; `volume` et `pitch` servent aux klaxons des autres véhicules (plus loin, autre voiture). */
+  public playKlaxon(volume = 0.18, pitch = 1) {
     const ctx = this.getContext();
     if (!ctx) return;
 
     const now = ctx.currentTime;
-    const freqs = [370, 466.16];
+    const freqs = [370 * pitch, 466.16 * pitch];
     freqs.forEach((f) => {
       const osc = ctx.createOscillator();
       const gain = ctx.createGain();
@@ -74,8 +74,8 @@ class TaxibeSoundEngine {
       filter.frequency.setValueAtTime(1450, now);
 
       gain.gain.setValueAtTime(0.01, now);
-      gain.gain.linearRampToValueAtTime(0.18, now + 0.02);
-      gain.gain.setValueAtTime(0.18, now + 0.22);
+      gain.gain.linearRampToValueAtTime(volume, now + 0.02);
+      gain.gain.setValueAtTime(volume, now + 0.22);
       gain.gain.exponentialRampToValueAtTime(0.001, now + 0.34);
 
       osc.connect(filter);

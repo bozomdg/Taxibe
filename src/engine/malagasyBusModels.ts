@@ -1455,7 +1455,9 @@ export function buildMalagasyTaxibe(
     lamp.position.set(hx, grilleY, grilleZ + 0.008);
     chassis.add(lamp);
 
-    const beam = new THREE.SpotLight(0xfff4d6, 0, 75, Math.PI / 4.8, 0.6, 1.0);
+    // atténuation physique (carré de la distance) : en linéaire, une façade ou un véhicule blanc à 25 m
+    // recevait plus de lumière que sous le soleil de midi et devenait une tache blanche la nuit
+    const beam = new THREE.SpotLight(0xfff4d6, 0, 75, Math.PI / 4.8, 0.6, 2);
     beam.position.set(hx, grilleY, grilleZ + 0.06);
     beam.target.position.set(hx * 0.6, 0.0, grilleZ + 26);
     chassis.add(beam, beam.target);
@@ -1535,20 +1537,10 @@ export function buildMalagasyTaxibe(
     });
   });
 
-  // glace de rétroviseur sur la face -z (vers le conducteur) : reflète l'environnement au lieu d'une dalle noire
-  // reflet peint ciel / horizon / route : lisible à coup sûr, sans second rendu
-  // shortcut: image fixe, passer à une caméra de rétroviseur seulement si le joueur doit voir le trafic derrière
-  const mirrorCanvas = document.createElement('canvas');
-  mirrorCanvas.width = 4;
-  mirrorCanvas.height = 64;
-  const mirrorCtx = mirrorCanvas.getContext('2d')!;
-  const mirrorGrad = mirrorCtx.createLinearGradient(0, 0, 0, 64);
-  ([[0, '#9fb8d4'], [0.46, '#d9dde0'], [0.52, '#7a5445'], [1, '#4a4a4e']] as const).forEach(([o, c]) => mirrorGrad.addColorStop(o, c));
-  mirrorCtx.fillStyle = mirrorGrad;
-  mirrorCtx.fillRect(0, 0, 4, 64);
-  const mirrorTex = new THREE.CanvasTexture(mirrorCanvas);
-  mirrorTex.colorSpace = THREE.SRGBColorSpace;
-  const mirrorGlassMat = new THREE.MeshBasicMaterial({ map: mirrorTex });
+  // glace de rétroviseur sur la face -z (vers le conducteur) : métal poli qui reflète l'environnement de la scène,
+  // dont l'intensité suit le jour (applyDaylight) ; un reflet peint, non éclairé, restait clair en pleine nuit
+  // shortcut: reflet du ciel seulement, passer à une caméra de rétroviseur si le joueur doit voir le trafic derrière
+  const mirrorGlassMat = new THREE.MeshStandardMaterial({ color: 0xdfe4ea, metalness: 1, roughness: 0.1 });
   const housingMats = [trimMat, trimMat, trimMat, trimMat, trimMat, mirrorGlassMat];
   [-1, 1].forEach((side) => {
     const topArm = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.028, 0.028), trimMat);

@@ -630,9 +630,10 @@ const taxiLabelMat = () =>
   }, { emissive: 0x332200 });
 
 const TAXI_CREAM = [0xf3ead8, 0xf6eedc, 0xece0c8];
-const VAN_WHITE = [0xf2f0ea, 0xe8e6e0, 0xf6f2e8];
+// blancs plafonnés vers #E0E0E0 : plus clairs, ils saturaient sous les phares la nuit
+const VAN_WHITE = [0xe0ded8, 0xd8d6d0, 0xe2ded4];
 const COOP_COLORS = [0x1d7ec2, 0x2e8b57, 0xc0392b, 0xd98a1f, 0x6b4c8a];
-const UTILITY_COLORS = [0xf2f0ea, 0x2b5d9a, 0x3a6b45, 0x9a3b26, 0x8a8f94];
+const UTILITY_COLORS = [0xe0ded8, 0x2b5d9a, 0x3a6b45, 0x9a3b26, 0x8a8f94];
 const PLACARDS = ['119 ANKATSO', '194', '147', '133 ANALAKELY', '192'];
 
 /**
